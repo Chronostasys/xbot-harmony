@@ -26,9 +26,9 @@
 import {
   ICON_SM, INSET_CHIP_X, INSET_CHIP_Y, INSET_PILL_X, INSET_PILL_Y, MARKER_GLYPH, MARKER_GLYPH_DASHED,
   MARKER_SPINNER, RADIUS_CHIP, RADIUS_PILL, SPACE_XXS, STROKE_HAIRLINE, TYPE_CHIP,
-  colorOf, insetHairlineOf, typeOf,
+  colorOf, insetHairlineOf, surfaceFillOf, typeOf,
 } from '../core/design';
-import { ST_DONE } from '../core/toolstatus';
+import { ST_DONE, ST_ERROR } from '../core/toolstatus';
 import { AnsiSpan, ansiBgOf, ansiFgOf } from '../core/ansi';
 import { paletteOf } from '../core/theme';
 import {
@@ -123,7 +123,9 @@ export struct ToolPill {
           LoadingProgress().width(MARKER_SPINNER).height(MARKER_SPINNER).color(coreStatusColorOf(this.kind, this.themeId()))
         }
       }
-      .width(PILL_MARKER_SLOT).height(PILL_MARKER_SLOT)
+      .width(PILL_MARKER_SLOT + 4).height(PILL_MARKER_SLOT + 4)
+      .borderRadius(RADIUS_CHIP)
+      .backgroundColor(surfaceFillOf(paletteOf(this.themeId()), 'surface.well'))
       .flexShrink(0)
 
       if (toolCategoryOf(this.toolName).length > 0) {
@@ -216,7 +218,7 @@ export struct ToolPill {
     .borderRadius(RADIUS_PILL)
     .border({
       width: STROKE_HAIRLINE,
-      color: this.selected
+      color: this.selected || this.kind === ST_ERROR
         ? coreStatusColorOf(this.kind, this.themeId())
         : insetHairlineOf(paletteOf(this.themeId())),
     })

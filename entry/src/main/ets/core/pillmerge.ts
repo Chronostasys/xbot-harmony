@@ -151,6 +151,7 @@ export function mergeToolOnlyIterations<T extends PillIterationLike>(iters: read
   //   那一个（与执行顺序一致）。
   const deduped: T[] = [];
   const seen: Set<string> = new Set<string>();
+  const seenCrossIterSig: Set<string> = new Set<string>();
   for (let i = 0; i < out.length; i++) {
     const blk: T = out[i];
     const tools: readonly PillToolLike[] = blk.tools !== undefined && blk.tools !== null ? blk.tools : [];
@@ -160,31 +161,35 @@ export function mergeToolOnlyIterations<T extends PillIterationLike>(iters: read
     }
     const keep: PillToolLike[] = [];
     const local: Map<string, number> = new Map<string, number>();
+    const localSigs: string[] = [];
     for (let k = 0; k < tools.length; k++) {
       const t: PillToolLike = tools[k];
       const iter: number = t.iteration !== undefined && t.iteration !== null && t.iteration > 0 ? t.iteration : blk.iteration;
       let id: string;
       const cid: string = (t as PillToolLike & { readonly call_id?: string }).call_id !== undefined
         ? ((t as PillToolLike & { readonly call_id?: string }).call_id as string) : '';
-      // ⛔ **不做内容级去重**（用户 2026-10-29：「新工具完成后立刻从历史消失」）：
-      //   同名同参数/同输出的两次**真实调用**（grep、同名 FileReplace）会被误吞。
-      //   去重只认「同迭代 + 同 call_id」；宁可留重复，也绝不吞真调用。
-      if (cid.length > 0) {
-        // ⛔ **必须带迭代号**：`call_id` 可能跨迭代复用（服务端每迭代重新编号，如 `call_0`）
-        //   ⇒ 全局按 id 去重会把后面迭代的真工具删掉（用户 2026-10-28：「tool 不见了」）。
-        //   残留副本保留**原始迭代号** ⇒ 仍能被吸收（同号同 id）。
+      const isSyntheticCid: boolean = cid.length > 0 && /^\d+#\d+$/.test(cid);
+      const lbl: string = (t as PillToolLike & { readonly label?: string }).label !== undefined
+        ? ((t as PillToolLike & { readonly label?: string }).label as string) : '';
+      const n: number = local.get(`${iter}#${t.name}`) !== undefined
+        ? (local.get(`${iter}#${t.name}`) as number) : 0;
+      local.set(`${iter}#${t.name}`, n + 1);
+      const sig: string = `${iter}#${t.name}#${lbl}#${n}`;
+      if (cid.length > 0 && !isSyntheticCid) {
         id = `c:${iter}#${cid}`;
       } else {
-        const n: number = local.get(`${iter}#${t.name}`) !== undefined
-          ? (local.get(`${iter}#${t.name}`) as number) : 0;
-        local.set(`${iter}#${t.name}`, n + 1);
         id = `n:${iter}#${t.name}#${n}`;
       }
-      if (seen.has(id)) {
-        continue;      // 跨块重复（同一调用残留在两个迭代里）⇒ 丢弃后来的
+      // 跨块去重：同时识别「同 call_id」与「同 iter+name+label+序号（如 live 带真实 call_id、DB 回填无 call_id）」
+      if (seen.has(id) || seenCrossIterSig.has(sig)) {
+        continue;
       }
       seen.add(id);
+      localSigs.push(sig);
       keep.push(t);
+    }
+    for (let s = 0; s < localSigs.length; s++) {
+      seenCrossIterSig.add(localSigs[s]);
     }
     deduped.push({ ...blk, tools: keep } as T);
   }

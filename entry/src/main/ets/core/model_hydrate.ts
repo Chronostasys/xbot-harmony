@@ -85,6 +85,8 @@ interface WireHistoryTool {
   readonly args?: string;
   readonly call_id?: string;
   readonly callID?: string;
+  readonly exit_code?: number;
+  readonly exitCode?: number;
   readonly iteration?: number;
   readonly ui_mode?: string;
   readonly gen_chars?: number;
@@ -104,6 +106,7 @@ function toToolRecOf(t: WireHistoryTool, iteration: number, idx: number): ToolRe
       label: t.label !== undefined ? t.label : t.name,
       genChars: t.gen_chars !== undefined ? t.gen_chars : 0,
       elapsedMs: t.elapsed_ms !== undefined ? t.elapsed_ms : 0,
+      exitCode: t.exit_code !== undefined ? t.exit_code : t.exitCode,
     },
   };
 }
@@ -131,6 +134,7 @@ function wireIterToBlock(w: WireHistoryIteration): Block {
         label: t.label !== undefined ? t.label : t.name,
         genChars: t.gen_chars !== undefined ? t.gen_chars : 0,
         elapsedMs: t.elapsed_ms !== undefined ? t.elapsed_ms : 0,
+        exitCode: t.exit_code !== undefined ? t.exit_code : t.exitCode,
       },
     });
   }

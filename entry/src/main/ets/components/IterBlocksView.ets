@@ -373,6 +373,7 @@ export struct IterBlocksView {
    *     期间 pill 显示转圈（`popPendingSlot`）。取数失败也照常打开（不阻塞交互）。
    */
   private popReqGen: number = 0;
+  private popToolIdx: number = -1;
 
   private toggleToolPop(it: HistoryIteration, t: ToolProgress, ti: number): void {
     const key: string = this.pillKeyOf(it, t, ti);
@@ -383,6 +384,7 @@ export struct IterBlocksView {
     if (!opening) {
       this.popKey = '';
       this.popAt = '';
+      this.popToolIdx = -1;
       this.popPendingSlot = '';
       return;
     }
@@ -400,6 +402,7 @@ export struct IterBlocksView {
         //   **同步** `rebuildRows()` ⇒ 这里 `mergedBlocks()` 已是最新 ⇒ 直接打开。
         this.popKey = key;
         this.popAt = slot;
+        this.popToolIdx = ti;
         this.popPendingSlot = '';
       });
   }
@@ -459,8 +462,8 @@ export struct IterBlocksView {
         }
       }
     }
-    // 兜底：键漂移（老数据/极端竞态）时按 `turn:iter:name` 前缀找回**唯一**匹配；
-    // 多枚同名时取第一个（宁可展示近似项，也不能弹「暂无详情」的空壳）。
+    // 兜底：键漂移（老数据/极端竞态）时优先匹配 exact (turn:iter:name + popToolIdx)，
+    // 防止同迭代连续两次同名调用串内容；仅当索引越界时才退回首枚。
     const head: string = this.popKey.substring(0, this.popKey.indexOf('#'));
     let hit: ToolProgress | undefined = undefined;
     for (let i = 0; i < bs.length; i++) {
@@ -473,6 +476,9 @@ export struct IterBlocksView {
         const ownIter: number = t.iteration !== undefined && t.iteration !== null && t.iteration > 0
           ? t.iteration : it.iteration;
         if (`${this.toolKey(this.iters.turnID, ownIter, t.name)}` === head) {
+          if (k === this.popToolIdx) {
+            return t;
+          }
           if (hit === undefined) {
             hit = t;
           }

@@ -28,23 +28,29 @@ export interface ToolDetailLike {
   exit_code?: number;
   call_id?: string;
   iteration?: number;
+  turn_id?: number;
+  tool_index?: number;
 }
 
 const OVERLAY: Map<string, ToolDetailLike> = new Map<string, ToolDetailLike>();
 const MAX_ENTRIES: number = 512;
 
 /**
- * 工具**身份键**（跨帧稳定）：`迭代号 + call_id`；无 `call_id` 时退化为 `迭代号 + 名字 + label`。
- * 与渲染层去重键同源（`call_id` 跨迭代复用 ⇒ 必须带号）。
+ * 工具**身份键**（跨帧稳定，且隔离 turn 与同迭代连续同名调用）：
+ *   · 带真实 `call_id`（非合成 `iter#idx`）：`t:${turn}#c:${iter}#${cid}`；
+ *   · 合成 `call_id` 或无 `call_id`：`t:${turn}#n:${iter}#${idx}#${name}#${label}`。
  */
 export function detailKey(t: ToolDetailLike): string {
+  const turn: number = t.turn_id !== undefined && t.turn_id !== null && t.turn_id > 0 ? t.turn_id : 0;
   const iter: number = t.iteration !== undefined && t.iteration !== null && t.iteration > 0 ? t.iteration : 0;
   const cid: string = t.call_id !== undefined && t.call_id !== null ? t.call_id : '';
-  if (cid.length > 0) {
-    return `c:${iter}#${cid}`;
+  const isSyntheticCid: boolean = cid.length > 0 && /^\d+#\d+$/.test(cid);
+  if (cid.length > 0 && !isSyntheticCid) {
+    return `t:${turn}#c:${iter}#${cid}`;
   }
+  const idx: number = t.tool_index !== undefined && t.tool_index !== null && t.tool_index >= 0 ? t.tool_index : -1;
   const label: string = t.label !== undefined && t.label !== null ? t.label : '';
-  return `n:${iter}#${t.name}#${label}`;
+  return `t:${turn}#n:${iter}#${idx}#${t.name}#${label}`;
 }
 
 function pick(next: string | undefined, prev: string | undefined): string | undefined {
@@ -112,9 +118,13 @@ export function withToolDetail<T extends ToolDetailLike>(t: T): T {
   const detail: string | undefined = pick(t.detail, hit.detail);
   const summary: string | undefined = pick(t.summary, hit.summary);
   const hints: string | undefined = pick(t.tool_hints, hit.tool_hints);
-  if (args === t.args && detail === t.detail && summary === t.summary && hints === t.tool_hints) {
+  const exitCode: number | undefined = t.exit_code !== undefined ? t.exit_code : hit.exit_code;
+  const hitErr: boolean = hit.status === 'error' || hit.status === 'failed';
+  const status: string | undefined = hitErr ? hit.status : pick(t.status, hit.status);
+  if (args === t.args && detail === t.detail && summary === t.summary && hints === t.tool_hints
+    && exitCode === t.exit_code && status === t.status) {
     return t;
   }
-  const out: T = { ...t, args, detail, summary, tool_hints: hints };
+  const out: T = { ...t, args, detail, summary, tool_hints: hints, exit_code: exitCode, status };
   return out;
 }

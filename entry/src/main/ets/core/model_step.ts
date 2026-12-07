@@ -1287,6 +1287,8 @@ function onDetail(s: State, input: DetailInput): StepResult {
         exit_code: tr.state.exitCode,
         call_id: tr.call,
         iteration: tr.iteration,
+        turn_id: input.turn,
+        tool_index: k,
       });
     }
   }

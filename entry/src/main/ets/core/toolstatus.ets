@@ -73,8 +73,9 @@ export function toolStatusKind(status: string | undefined, exitCode: number | un
   //    killed 绕过（只护住后台任务一条路径）；但工具 pill / live 尾 / 消息行三条路径
   //    **直接**调 `toolStatusKind`（无预判）⇒ 被杀工具照样被误报「失败」——缺陷藏在单一真源里。
   if (raw === 'killed' || raw === 'aborted' || raw === 'cancelled') { return ST_KILLED; }
-  if (raw === 'error' || raw === 'failed') { return ST_ERROR; }
-  if (exitCode !== undefined && exitCode !== 0) { return ST_ERROR; }
+  if (raw === 'error' || raw === 'failed' || raw === 'fail' || raw === 'err'
+    || raw === 'timeout' || raw === 'timed_out' || raw === 'all-failed') { return ST_ERROR; }
+  if (exitCode !== undefined && exitCode !== null && exitCode !== 0) { return ST_ERROR; }
   if (raw === 'pending') { return ST_PENDING; }
   if (raw === 'generating') { return ST_GENERATING; }
   if (raw === 'running' || raw === 'executing') { return ST_RUNNING; }
