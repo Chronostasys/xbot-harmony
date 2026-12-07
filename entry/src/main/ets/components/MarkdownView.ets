@@ -117,6 +117,52 @@ export function inlineStyles(text: string, pal: Palette, mdTheme: string, baseCo
     () => computeInlineStyles(text, pal, mdTheme, baseColor));
 }
 
+/**
+ * AGY 淡入打字机尾羽：流式追赶期对最后一段纯文本末尾 ≤6 码点做两级柔和墨迹渐隐
+ * （`textPrimary` → `textSecondary` → `textMuted`），零额外 `.animation()`，
+ * 追平/结束时立即恢复全实色。
+ */
+export function applyTrailingFade(styles: MdInlineStyle[], pal: Palette): MdInlineStyle[] {
+  if (styles.length === 0) {
+    return styles;
+  }
+  const last: MdInlineStyle = styles[styles.length - 1];
+  if (last.mono || last.link.length > 0 || last.text.length === 0) {
+    return styles;
+  }
+  const runes: string[] = Array.from(last.text);
+  const out: MdInlineStyle[] = styles.slice(0, styles.length - 1);
+  const cloneWith = (txt: string, color: string): MdInlineStyle => {
+    const c: MdInlineStyle = new MdInlineStyle();
+    c.text = txt;
+    c.bold = last.bold;
+    c.italic = last.italic;
+    c.strike = last.strike;
+    c.mono = last.mono;
+    c.color = color;
+    c.bg = last.bg;
+    c.size = last.size;
+    c.underline = last.underline;
+    c.link = last.link;
+    return c;
+  };
+  const tailCut: number = Math.max(0, runes.length - 3);
+  const midCut: number = Math.max(0, runes.length - 6);
+  const head: string = runes.slice(0, midCut).join('');
+  const mid: string = runes.slice(midCut, tailCut).join('');
+  const tail: string = runes.slice(tailCut).join('');
+  if (head.length > 0) {
+    out.push(cloneWith(head, last.color));
+  }
+  if (mid.length > 0) {
+    out.push(cloneWith(mid, pal.textSecondary));
+  }
+  if (tail.length > 0) {
+    out.push(cloneWith(tail, pal.textMuted));
+  }
+  return out;
+}
+
 /** `inlineStyles` 的实际计算（只在缓存未命中时执行）。 */
 function computeInlineStyles(text: string, pal: Palette, mdTheme: string, baseColor?: string): MdInlineStyle[] {
   const spans: MdSpan[] = parseInlineCached(text);
@@ -282,14 +328,20 @@ export struct MarkdownView {
    * 避免半截 TeX 在底部堆成乱码；**已完成**的消息永远不裁（内容原样）。
    */
   @Prop streaming: boolean = false;
+  /** 打字机是否仍在逐字追赶（仅流式尾块为 true 时启用末尾柔光渐隐，追平即恢复实色）。 */
+  @Prop typing: boolean = false;
+
+  private blocksNow(): MdBlock[] {
+    return parseMarkdownCached(this.text, this.streaming);
+  }
 
   build() {
     // 块级节奏 = `MD_BLOCK_GAP`(8)（`core/design.ets`；旧凹口值 6）。web 靠 margin 折叠、原生
     // `Column.space` 不折叠 ⇒ 8 是与下方各块自身 margin 相加后最接近 `MarkdownRenderer` 的节奏。
     Column({ space: MD_BLOCK_GAP }) {
       // 走缓存：流式期间整行会反复重建，没缓存就要反复解析几百 KB（见 core/markdown.ets 注释）
-      ForEach(parseMarkdownCached(this.text, this.streaming), (b: MdBlock, idx: number) => {
-        this.Block(b, idx)
+      ForEach(this.blocksNow(), (b: MdBlock, idx: number) => {
+        this.Block(b, idx, idx === this.blocksNow().length - 1)
       }, (b: MdBlock, idx: number) => b.key + '@' + this.themeTick + '@' + this.mdThemeTick)
     }
     // 撑满父宽（助手正文）；`fitContent` ⇒ 随内容收窄（用户气泡，见该 @Prop 注释）。
@@ -298,7 +350,7 @@ export struct MarkdownView {
   }
 
   @Builder
-  Block(b: MdBlock, idx: number) {
+  Block(b: MdBlock, idx: number, isLast: boolean = false) {
     if (b.kind === MdBlockKind.Heading) {
       Text() {
         ForEach(parseInlineCached(b.text), (s: MdSpan) => {
@@ -410,7 +462,7 @@ export struct MarkdownView {
     } else if (b.kind === MdBlockKind.Table) {
       this.TableBlock(b)
     } else {
-      this.Inline(b.text, this.pal().textPrimary)
+      this.Inline(b.text, this.pal().textPrimary, this.streaming && this.typing && isLast)
       // 图片：xbot 的图片引用是 cookie 鉴权端点（ArkUI Image(url) 不带 cookie）
       // ⇒ 由页面取字节，AuthImage 负责解码/显示/缓存；点按交给查看器。
       ForEach(imagesIn(b.text), (src: string, k: number) => {
@@ -428,9 +480,13 @@ export struct MarkdownView {
   /** 段落/引用/列表项的行内渲染（零条件分支：样式全部预计算）。
    *  `baseColor` 透传给 `inlineStyles`（引用传 textSecondary，其余传 textPrimary）。 */
   @Builder
-  Inline(text: string, baseColor: string) {
+  Inline(text: string, baseColor: string, fadeTail: boolean = false) {
     Text() {
-      ForEach(inlineStyles(text, this.pal(), this.mdThemeNow(), baseColor), (s: MdInlineStyle) => {
+      ForEach(
+        fadeTail
+          ? applyTrailingFade(inlineStyles(text, this.pal(), this.mdThemeNow(), baseColor), this.pal())
+          : inlineStyles(text, this.pal(), this.mdThemeNow(), baseColor),
+        (s: MdInlineStyle) => {
         Span(s.text)
           .fontSize(this.sz(s.size))
           .fontColor(s.color)

@@ -480,7 +480,7 @@ return renderKind(t.status, t.exit_code, true);
       }
       this.timer = setInterval(() => {
         this.tick();
-      }, 50);
+      }, 33);
       return;
     }
     if (!on && this.timer >= 0) {
@@ -793,6 +793,7 @@ return renderKind(t.status, t.exit_code, true);
               mdTheme: this.mdTheme,
               // 在飞正文 = 流式：未闭合的 `$$`/`$` 尾部要裁掉（web `MarkdownRenderer.tsx:516` 同款）
               streaming: true,
+              typing: this.typingText(),
             })
           }
           // 打字机光标已移除（用户要求：光标单独占一行闪烁→去掉光标，打字机逐字显示即效果）
