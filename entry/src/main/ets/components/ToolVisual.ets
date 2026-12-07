@@ -24,9 +24,9 @@
  *    排队态的符号缩放呼吸是批次22 已定稿的**纯附加**，本波不动（要动先问）。
  */
 import {
-  INSET_CHIP_X, INSET_CHIP_Y, INSET_PILL_X, INSET_PILL_Y, MARKER_GLYPH, MARKER_GLYPH_DASHED,
+  ICON_SM, INSET_CHIP_X, INSET_CHIP_Y, INSET_PILL_X, INSET_PILL_Y, MARKER_GLYPH, MARKER_GLYPH_DASHED,
   MARKER_SPINNER, RADIUS_CHIP, RADIUS_PILL, SPACE_XXS, STROKE_HAIRLINE, TYPE_CHIP,
-  insetHairlineOf, typeOf,
+  colorOf, insetHairlineOf, typeOf,
 } from '../core/design';
 import { ST_DONE } from '../core/toolstatus';
 import { AnsiSpan, ansiBgOf, ansiFgOf } from '../core/ansi';
@@ -34,7 +34,8 @@ import { paletteOf } from '../core/theme';
 import {
   PILL_MARKER_SLOT, PILL_LIVE_GLOW_RADIUS,
   SHAPE_CHECK, SHAPE_CROSS, SHAPE_MINUS, SHAPE_RING,
-  chipBgOf, glowColorOf, markerShape, pillBgOf,
+  TOOL_CAT_AGENT, TOOL_CAT_EDIT, TOOL_CAT_READ, TOOL_CAT_SEARCH, TOOL_CAT_SHELL,
+  chipBgOf, glowColorOf, markerShape, pillBgOf, toolCategoryOf,
   pillTextColorOf as corePillTextColorOf, statusColorOf as coreStatusColorOf,
 } from '../core/toolvisual';
 
@@ -55,6 +56,8 @@ export function pillTextColorOf(kind: string, theme: string): string {
 export struct ToolPill {
   /** 展示文本（名称/标签，**不含**状态 badge —— 状态由 chip 表达）。 */
   @Prop label: string = '';
+  /** 工具原名（用于渲染类别语义图标，如 Shell / ApplyPatch / Read / Grep）。 */
+  @Prop toolName: string = '';
   /** 语义状态档：done / error / running / pending / killed（**由后端 status 判定**）。 */
   @Prop kind: string = ST_DONE;
   /** 状态 chip 文案（空 = 不渲染 —— 成功态安静）。 */
@@ -122,6 +125,26 @@ export struct ToolPill {
       }
       .width(PILL_MARKER_SLOT).height(PILL_MARKER_SLOT)
       .flexShrink(0)
+
+      if (toolCategoryOf(this.toolName).length > 0) {
+        SymbolGlyph(
+          toolCategoryOf(this.toolName) === TOOL_CAT_SHELL
+            ? $r('sys.symbol.chevron_right')
+            : (toolCategoryOf(this.toolName) === TOOL_CAT_EDIT
+              ? $r('sys.symbol.square_and_pencil')
+              : (toolCategoryOf(this.toolName) === TOOL_CAT_READ
+                ? $r('sys.symbol.doc_text')
+                : (toolCategoryOf(this.toolName) === TOOL_CAT_SEARCH
+                  ? $r('sys.symbol.magnifyingglass')
+                  : $r('sys.symbol.person_2'))))
+        )
+          .fontSize(ICON_SM)
+          .fontColor([this.selected
+            ? coreStatusColorOf(this.kind, this.themeId())
+            : colorOf(paletteOf(this.themeId()), 'iconMuted')])
+          .margin({ left: SPACE_XXS })
+          .flexShrink(0)
+      }
 
       if (this.labelSpans.length > 0) {
         // ANSI 逐 span 上色（对齐 web `AnsiText.tsx:205` 的消费点；判据与渲染同源 = `core/ansi`）。

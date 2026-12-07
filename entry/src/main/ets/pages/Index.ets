@@ -1023,6 +1023,7 @@ struct Index {
   @State sessQuery: string = '';
   /** 搜索框是否获得焦点（驱动边框高亮动画） */
   @State searchFocused: boolean = false;
+  @State drawerSearchOpen: boolean = false;
   /** 打开「⋯」操作菜单的会话 id（空=关闭） */
   @State sessMenuId: string = '';
   /** 删除二次确认的目标 id */
@@ -12432,17 +12433,50 @@ struct Index {
       // 层级：标题 = 本面板**唯一**「页标题级」（`type.title`，主航面档；见下）；「新建」= 次要动作文字
       // （`type.subhead` + accentSoft，⛔ 不用实心色块抢占层级）；关闭 = 44×44 热区。
       Row({ space: SPACE_XS }) {
-        // ⚠️ 2026-10-14（目标③「抽屉对标 Apple」）：标题档由 `type.headline`(17) 升到
-        //    **`type.title`**(21 semibold)。理由：抽屉是**主航面**（不是 sheet）—— Apple 的主航面
-        //    用 large title，而 sheet 用 inline title；此前抽屉与 4 个 sheet 页头同为 17 ⇒ 主航面
-        //    读起来"没有比自己打开的面板更高一级"。21 是本仓排版阶梯里**唯一**达 large 的页头档
-        //    （`design.ets:864`），且仍 **bold/≥18.66px** ⇒ 对比度地板语义不变（走 `textPrimary`）。
-        //    ⛔ 不是新造档：`Fallback.ets` 的页标题已用同一档。
-        Text(i18nT('会话'))
-          .fontSize(typeOf('type.title').size)
-          .fontWeight(typeOf('type.title').weight)
-          .fontColor(this.pal().textPrimary)
-          .layoutWeight(1)
+        // 品牌标识：xbot 徽标 + 字标（对齐 Web V3 Editorial 侧边栏品牌头）
+        Row({ space: SPACE_XS }) {
+          Row() {
+            Text('X')
+              .fontSize(typeOf('type.subhead').size)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.pal().onAccent)
+          }
+          .width(26).height(26)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .backgroundColor(this.barTint('accent'))
+          .borderRadius(RADIUS_CHIP)
+          Text('xbot')
+            .fontSize(typeOf('type.title').size)
+            .fontWeight(typeOf('type.title').weight)
+            .fontColor(this.pal().textPrimary)
+          Text(i18nT('会话'))
+            .fontSize(typeOf('type.caption').size)
+            .fontColor(this.barTint('muted'))
+            .margin({ top: 3 })
+        }
+        .alignItems(VerticalAlign.Center)
+        .layoutWeight(1)
+        // 搜索展开/收起开关（对齐 Web SessionSearchToggle，默认收起为列表腾出呼吸空间）
+        Row() {
+          SymbolGlyph($r('sys.symbol.magnifyingglass'))
+            .fontSize(ICON_LG)
+            .fontColor([this.drawerSearchOpen || this.sessQuery.length > 0
+              ? this.barTint('accent') : this.barTint('muted')])
+        }
+        .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+        .accessibilityText(i18nT('筛选会话…'))
+        .onClick(() => {
+          this.anim(() => {
+            this.drawerSearchOpen = !this.drawerSearchOpen;
+            if (!this.drawerSearchOpen && this.sessQuery.length > 0) {
+              this.sessQuery = '';
+            }
+          });
+        })
         // ── 「分组显示」= **视图选项**（全部折叠/全部展开）⇒ 归**顶栏**（Apple：视图/排序类选项在导航栏）
         //    2026-10-14（目标③）：原先它挤在**筛选条**里，与「分段维度」「渠道值」两个*筛选*控件并排
         //    ⇒ 三个等重胶囊让"筛选"与"视图"语义分不开、且把分段控件挤到只剩 65% 宽。移到顶栏后：
@@ -12486,14 +12520,18 @@ struct Index {
         //    导航栏动作键的光学重量（Apple 的 `+` 与标题同视觉量级）。
         Row({ space: SPACE_HAIR }) {
           SymbolGlyph($r('sys.symbol.plus'))
-            .fontSize(ICON_LG)
-            .fontColor([this.pal().accentSoft])
+            .fontSize(ICON_MD)
+            .fontColor([this.pal().accentText])
           Text(i18nT('新建'))
-            .fontSize(typeOf('type.subhead').size)
-            .fontColor(this.pal().accentSoft)
+            .fontSize(typeOf('type.caption').size)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.pal().accentText)
         }
-        .height(HIT_TARGET_MIN)
-        .padding({ left: SPACE_XS, right: SPACE_XS })
+        .height(SEG_PILL_H)
+        .padding({ left: SPACE_SM, right: SPACE_SM })
+        .backgroundColor(this.pal().accentDeep)
+        .border({ width: STROKE_HAIRLINE, color: this.barTint('rule') })
+        .borderRadius(RADIUS_PILL)
         .alignItems(VerticalAlign.Center)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .onClick(() => {
@@ -12519,11 +12557,7 @@ struct Index {
       .alignItems(VerticalAlign.Center)
       .padding({ bottom: SPACE_SM })
 
-      // ── 搜索：本地筛选（即时）+ 「搜索本会话消息」（服务端 /api/search）──────
-      // 输入面 = 浮层内的行面（`surface.overlayRow`）；命中区 44。
-      // 2026-10-12（对标 Apple 搜索框）：原裸 `TextInput` 无任何提示"这是搜索"⇒ 加**行内放大镜**
-      // （`magnifyingglass`）+ **清空键**（`xmark_circle_fill`，仅非空时出现；Apple `UISearchBar`
-      // 的 clear 同为条件出现）。容器改成 `Row` 承载图标 ⇒ `TextInput` 自身透明、去内边距。
+      if (this.drawerSearchOpen || this.sessQuery.length > 0) {
       Row({ space: SPACE_XS }) {
         // 命中层 44（透明）→ 视觉层 36（Apple 搜索框高度）：与同排 chip 同高 ⇒ 整条搜索带读成一排。
         // ⚠️ 清空键仍是**真实 44×44 布局盒**（`hit_target_gate` 只认链上 `HIT_TARGET_MIN`）；它比
@@ -12628,6 +12662,7 @@ struct Index {
         })
       }
       .width('100%').padding({ bottom: SPACE_SM })
+      }
 
       // ── 筛选工具条（**单行**；2026-10-12 目标③ 第二批）─────────────────────────
       // ① 分段控件**只装互斥选项**：原实现把「全部折叠/展开」的动作键塞进轨道当第 4 段 ⇒
@@ -12979,13 +13014,13 @@ struct Index {
                     // ⚡ 2026-10-20 丝滑动画：选中态背景色变化走缓动（原瞬变 ⇒ 选中会话时"啪"一下）
                     .animation(animBase())
                     .backgroundColor(this.isCurrentSession(s.chat_id)
-                      ? surfaceFillOf(this.pal(), 'surface.overlayRowHover')
+                      ? surfaceFillOf(this.pal(), 'surface.card')
                       : Color.Transparent)
                     .border({
-                      width: { left: this.isCurrentSession(s.chat_id) ? 3 : 0 },
-                      color: this.palOnce().accent,
+                      width: this.isCurrentSession(s.chat_id) ? STROKE_HAIRLINE : 0,
+                      color: this.barTint('rule'),
                     })
-                    .borderRadius(RADIUS_PILL)
+                    .borderRadius(RADIUS_CARD)
                     .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
                     .gesture(LongPressGesture().onAction(() => {
                       this.anim(() => {

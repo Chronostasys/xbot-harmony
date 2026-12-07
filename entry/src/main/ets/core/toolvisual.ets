@@ -27,6 +27,23 @@ export const PILL_LIVE_GLOW_RADIUS: number = 12;
 /** 状态标记槽边长（vp）——**恒定**是"所有 pill 的图标/名字左对齐"的前提（web 实测要求）。 */
 export const PILL_MARKER_SLOT: number = 14;
 
+/** 工具语义分类（供 ToolPill 渲染类别图标，对齐 Web V3 toolIcons.ts）。 */
+export const TOOL_CAT_SHELL: string = 'shell';
+export const TOOL_CAT_EDIT: string = 'edit';
+export const TOOL_CAT_READ: string = 'read';
+export const TOOL_CAT_SEARCH: string = 'search';
+export const TOOL_CAT_AGENT: string = 'agent';
+
+export function toolCategoryOf(name: string): string {
+  const n: string = name.trim();
+  if (n === 'Shell' || n === 'Bash' || n === 'Exec') { return TOOL_CAT_SHELL; }
+  if (n === 'ApplyPatch' || n === 'FileCreate' || n === 'FileReplace' || n === 'Write') { return TOOL_CAT_EDIT; }
+  if (n === 'Read') { return TOOL_CAT_READ; }
+  if (n === 'Grep' || n === 'Glob' || n === 'WebSearch' || n === 'WebFetch') { return TOOL_CAT_SEARCH; }
+  if (n.indexOf('SubAgent') >= 0 || n.indexOf('subagent') >= 0 || n.indexOf('bg_') === 0) { return TOOL_CAT_AGENT; }
+  return '';
+}
+
 // ── 形态档（marker shape）—— **判据**，组件据此选 glyph；测试据此断言"无色可辨" ──────
 // 为什么要独立成档（而不是让组件直接 `if (kind === …)` 分五个支）：
 //   · 组件的 `if` 分支是 ArkUI 文件（`run.sh` 不编译）⇒ 无法断言"六档的形态互不相同"；

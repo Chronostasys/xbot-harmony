@@ -808,6 +808,7 @@ return renderKind(t.status, t.exit_code, true);
                   // ⛔ 组件（@Prop 值变化通道）—— 带参 @Builder 会冻在第一帧（状态永不更新）。
                   ToolPill({
                     label: this.labelText(t),
+                    toolName: t.name,
                     // live pill 也逐 span 上色（与 committed 侧同款 ⇒ live/committed 视觉一致）
                     labelSpans: this.toolLabelSpans(t),
                     kind: this.kind(t),

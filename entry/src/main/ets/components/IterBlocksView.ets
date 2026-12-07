@@ -834,6 +834,7 @@ export struct IterBlocksView {
     Stack() {
       ToolPill({
         label: this.toolLabelText(t),
+        toolName: t.name,
         labelSpans: this.toolLabelSpans(t),
         kind: this.toolKind(t),
         chip: this.toolChip(t),

@@ -625,6 +625,9 @@ export struct ToolPopoverCard {
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
         Text(`+${f.adds}`).fontSize(typeOf(TYPE_CHIP).size).fontColor(this.pal().successText)
         Text(`−${f.dels}`).fontSize(typeOf(TYPE_CHIP).size).fontColor(this.pal().dangerText)
+        if (f.path.length > 0) {
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(ICON_SM).fontColor([colorOf(this.pal(), 'iconMuted')])
+        }
       }
       .width('100%').padding({ left: SP_2, right: SP_2, top: SP_1, bottom: SP_1 })
       .backgroundColor(surfaceFillOf(this.pal(), 'surface.well'))
@@ -766,7 +769,7 @@ export struct ToolPopoverCard {
               .fontWeight(FontWeight.Medium)
           }
           .padding({ left: SP_2, right: SP_2, top: SPACE_HAIR, bottom: SPACE_HAIR })
-          .backgroundColor(surfaceFillOf(this.pal(), 'surface.well')).borderRadius(RADIUS_CHIP)
+          .backgroundColor(this.pal().accentDeep).borderRadius(RADIUS_CHIP)
           .border({ width: STROKE_HAIRLINE, color: insetHairlineOf(this.pal()) })
           .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
           .onClick(() => {
@@ -785,6 +788,7 @@ export struct ToolPopoverCard {
         }
       }
       .width('100%')
+      Divider().strokeWidth(STROKE_HAIRLINE).color(insetHairlineOf(this.pal()))
       }
 
       // 转后台（仅**进行中的 Shell**）—— web `ShellRender:444-445` 的落点（终端卡之下）
