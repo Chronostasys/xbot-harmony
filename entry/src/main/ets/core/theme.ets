@@ -282,38 +282,37 @@ export function darkPalette(): Palette {
   return p;
 }
 
-/** 浅色（同角色、反相取值；对比度按 WCAG AA 目标约 4.5:1 选值）。 */
+/** 浅色（对齐 web V3 Warm Editorial Paper `#F9F7F3` 暖纸 + `#2563EB` 钴蓝主色；全角色过 WCAG AA）。 */
 export function lightPalette(): Palette {
   const p: Palette = new Palette();
-  p.appBg = '#F8FAFC';
-  p.surface = '#FFFFFF';
-  p.surfaceAlt = '#F1F5F9';
-  p.surfaceHi = '#E2E8F0';
-  p.textPrimary = '#0F172A';
-  p.textSecondary = '#475569';
-  p.textMuted = '#94A3B8';
-  p.foreground3 = '#BBBBBB';  // web light --foreground-3
-  p.accent = '#6D28D9';
-  p.accentHover = '#5B21B6';
+  p.appBg = '#F9F7F3';        // Warm Stone Paper（web V3 --bg-primary-src）
+  p.surface = '#FFFFFF';      // 纯白浮卡
+  p.surfaceAlt = '#F0EDE6';   // 暖石次级面（pill / 菜单行）
+  p.surfaceHi = '#E5E1D8';    // 悬停 / 选中
+  p.textPrimary = '#1C1917';  // Warm Charcoal Ink
+  p.textSecondary = '#57534E';// Warm Stone Secondary
+  p.textMuted = '#96918A';    // 暖灰元信息
+  p.foreground3 = '#C2BDB5';  // web light --foreground-3
+  p.accent = '#2563EB';       // Cobalt Ink（web V3 --accent）
+  p.accentHover = '#1D4ED8';  // web V3 --accent-hover
   p.accentSoft = '#1D4ED8';
   p.accentSoftFade = '#001D4ED8';
-  p.accentDeep = '#EDE9FE';
-  p.accentText = '#5B21B6';
+  p.accentDeep = '#E8F0FE';
+  p.accentText = '#1E40AF';
   p.onAccent = '#FFFFFF';
-  p.bubbleUser = '#5B3FE0';   // 品牌紫：与深色保持一致（两种主题下合法相同的 3 处之一）
-  p.border = '#E2E8F0';
-  p.borderStrong = '#CBD5E1';
-  p.success = '#047857';
-  p.successText = '#065F46';
-  p.warn = '#92400E';
-  p.warnBg = '#FEF3C7';
-  p.dangerBg = '#DC2626';
-  p.dangerText = '#B91C1C';
-  // web light `--status-*`（逐值对齐 index.css）
-  p.statusRunning = '#3388BB';
-  p.statusWaiting = '#E6A700';
-  p.statusIdle = '#6B6B6B';
-  p.statusError = '#D1242F';
+  p.bubbleUser = '#2563EB';   // Cobalt 用户气泡（替换旧紫色）
+  p.border = '#E7E3DC';       // 暖灰发丝
+  p.borderStrong = '#D4CFC6';
+  p.success = '#1B7A34';
+  p.successText = '#166534';
+  p.warn = '#9C5900';
+  p.warnBg = '#FFF4E5';
+  p.dangerBg = '#D92D20';
+  p.dangerText = '#B42318';
+  p.statusRunning = '#2563EB';
+  p.statusWaiting = '#9C5900';
+  p.statusIdle = '#78716C';
+  p.statusError = '#D70015';
   p.transparent = '#00000000';
   return p;
 }

@@ -117,6 +117,9 @@ export struct IterBlocksView {
   };
   onOpenSubAgent: (sessionKey: string) => void = (sessionKey: string) => {
   };
+  /** 打开原生文件预览器（页面注入 `openFiles + openFsFile`）。 */
+  onOpenFile: (path: string) => void = (path: string) => {
+  };
   onOpenGenui: (code: string, title: string) => void = (code: string, title: string) => {
   };
   onShareGenui: (code: string, title: string) => Promise<string> = (code: string, title: string): Promise<string> => {
@@ -565,6 +568,11 @@ export struct IterBlocksView {
       onCopy: (text: string, what: string) => {
         this.onCopy(text, what);
       },
+      onOpenFile: (path: string) => {
+        this.popKey = '';
+        this.popAt = '';
+        this.onOpenFile(path);
+      },
       onPromote: (callId: string) => {
         return this.onPromoteShell(callId);
       },
@@ -642,6 +650,12 @@ export struct IterBlocksView {
       theme: this.themeId(),
       onCopy: (text: string, what: string) => {
         this.onCopy(text, what);
+      },
+      onOpenFile: (path: string) => {
+        this.overIter = -1;
+        this.overGroup = 0;
+        this.overList = [];
+        this.onOpenFile(path);
       },
       onEnsure: (iter: number, name: string, toolIter?: number): Promise<void> => {
         // 子组件 await 后自增代数刷新自己（popup 子树只认真实状态变化）。

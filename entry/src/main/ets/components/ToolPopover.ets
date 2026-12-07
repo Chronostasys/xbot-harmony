@@ -266,6 +266,9 @@ export struct ToolPopoverCard {
   }
   onCopy: (text: string, what: string) => void = (text: string, what: string) => {
   };
+  /** 打开原生文件预览器（对齐 Web 端 Monaco FilePanel；页面注入 `openFiles + openFsFile`）。 */
+  onOpenFile: (path: string) => void = (path: string) => {
+  };
   /**
    * 「转后台」回调（页面注入；入参 = `tool_call_id`，出参 = 新后台任务 id，失败抛错）。
    * 未注入 ⇒ 走默认空实现 ⇒ 按钮点了不会有副作用（**但按钮本身仍会显示** ——
@@ -617,7 +620,8 @@ export struct ToolPopoverCard {
         // ⛔ **图标可见度**：同上 —— `textMuted` → `iconMuted`（图标专用档，≥3:1）。
         SymbolGlyph($r('sys.symbol.doc_text')).fontSize(ICON_SM).fontColor([colorOf(this.pal(), 'iconMuted')])
         Text(f.path.length > 0 ? f.path : i18nT('未命名文件'))
-          .fontSize(typeOf(TYPE_CHIP).size).fontFamily('monospace').fontColor(this.pal().textSecondary)
+          .fontSize(typeOf(TYPE_CHIP).size).fontFamily('monospace')
+          .fontColor(f.path.length > 0 ? this.pal().accentSoft : this.pal().textSecondary)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
         Text(`+${f.adds}`).fontSize(typeOf(TYPE_CHIP).size).fontColor(this.pal().successText)
         Text(`−${f.dels}`).fontSize(typeOf(TYPE_CHIP).size).fontColor(this.pal().dangerText)
@@ -625,6 +629,12 @@ export struct ToolPopoverCard {
       .width('100%').padding({ left: SP_2, right: SP_2, top: SP_1, bottom: SP_1 })
       .backgroundColor(surfaceFillOf(this.pal(), 'surface.well'))
       .border({ width: STROKE_HAIRLINE, color: insetHairlineOf(this.pal()) })
+      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+      .onClick(() => {
+        if (f.path.length > 0) {
+          this.onOpenFile(f.path);
+        }
+      })
 
       ForEach(tailLinesOfFile(f, MAX_DIFF_LINES), (ln: DiffLine, li: number) => {
         if (ln.kind === DIFF_HUNK) {
@@ -749,6 +759,20 @@ export struct ToolPopoverCard {
           .fontSize(FS_BODY).fontColor(this.pal().textPrimary).fontWeight(FontWeight.Medium)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
+        if (this.vm.path.length > 0) {
+          Row({ space: SP_1 }) {
+            SymbolGlyph($r('sys.symbol.doc_text')).fontSize(ICON_SM).fontColor([this.pal().accentText])
+            Text(i18nT('打开文件')).fontSize(typeOf(TYPE_CHIP).size).fontColor(this.pal().accentText)
+              .fontWeight(FontWeight.Medium)
+          }
+          .padding({ left: SP_2, right: SP_2, top: SPACE_HAIR, bottom: SPACE_HAIR })
+          .backgroundColor(surfaceFillOf(this.pal(), 'surface.well')).borderRadius(RADIUS_CHIP)
+          .border({ width: STROKE_HAIRLINE, color: insetHairlineOf(this.pal()) })
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .onClick(() => {
+            this.onOpenFile(this.vm.path);
+          })
+        }
         if (this.vm.status.length > 0) {
           Text(this.vm.status)
             .fontSize(typeOf(TYPE_CHIP).size).fontColor(this.vm.statusColor)
@@ -926,6 +950,8 @@ export struct ToolOverflowList {
   @Prop live: boolean = false;
   onCopy: (text: string, what: string) => void = (text: string, what: string) => {
   };
+  onOpenFile: (path: string) => void = (path: string) => {
+  };
   /**
    * 取一次详情（`iter` = 工具自带迭代号；页面按 (turn, iter) 打 `/api/iteration_detail`）。
    *
@@ -1076,6 +1102,7 @@ export struct ToolOverflowList {
                     theme: this.themeId(),
                     embedded: true,
                     onCopy: this.onCopy,
+                    onOpenFile: this.onOpenFile,
                   })
                 }
                 .width('100%')

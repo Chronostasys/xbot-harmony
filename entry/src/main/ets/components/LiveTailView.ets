@@ -116,13 +116,11 @@ export struct LiveTailView {
    *   旧实现只补 `t.blocks`；同时这条渲染路径（`LiveTailView` 自带 popup）**从不通知页面去拉详情**
    *   ⇒ 该 pill 恒无参数/输出。⇒ 打开浮层时回调页面（走 `toggleToolByKey` → `fetchIterationDetail`）。
    */
+  /** 打开原生文件预览器（页面注入 `openFiles + openFsFile`）。 */
+  onOpenFile: (path: string) => void = (path: string) => {
+  };
   onNeedDetail: (iter: number, name: string, toolIter?: number) => void = (iter: number, name: string, toolIter?: number) => {
   };
-  /** 异步详情确保：先 await 取回再开 popup，避免 bindPopup 首帧捕获空快照。 */
-  onEnsureDetailAsync: (iter: number, name: string, toolIter?: number) => Promise<void> =
-    (iter: number, name: string, toolIter?: number): Promise<void> => {
-      return Promise.resolve();
-    };
   onToolLongPress: (name: string) => void = (name: string) => {
   };
   /**
@@ -605,6 +603,10 @@ return renderKind(t.status, t.exit_code, true);
       onPromote: (callId: string) => {
         return this.onPromoteShell(callId);
       },
+      onOpenFile: (path: string) => {
+        this.popIdx = -1;
+        this.onOpenFile(path);
+      },
     })
   }
 
@@ -659,8 +661,11 @@ return renderKind(t.status, t.exit_code, true);
       live: true,
       // 打开即批量取详情（用户口径）；子组件 await 后自增代数刷新自己。
       onEnsure: (iter: number, name: string, toolIter?: number): Promise<void> => {
-        this.onEnsureToolDetailAsync(iter, name, toolIter);
-        return Promise.resolve();
+        return this.onEnsureToolDetailAsync(iter, name, toolIter);
+      },
+      onOpenFile: (path: string) => {
+        this.overOpen = false;
+        this.onOpenFile(path);
       },
     })
   }
@@ -830,7 +835,7 @@ return renderKind(t.status, t.exit_code, true);
                     return;
                   }
                   this.onNeedDetail(this.iteration, t.name, t.iteration);
-                  this.onEnsureDetailAsync(this.iteration, t.name, t.iteration)
+                  this.onEnsureToolDetailAsync(this.iteration, t.name, t.iteration)
                     .catch((): void => {
                     })
                     .then((): void => {

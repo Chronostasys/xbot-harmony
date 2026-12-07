@@ -5494,11 +5494,19 @@ struct Index {
       }
       // 原生 UI 占全屏 ⇒ 先收掉 web 面板（否则两层面板叠着，退回时用户会看到旧 web 页）。
       this.panelUrl = '';
-      this.openFiles();
-      // kind 由**同一判据** `fileKindOf` 推导（⛔ 组件/代理处不另判后缀）。
-      this.openFsFile(ev.text, fileKindOf(baseNameOf(ev.text), false));
+      this.openFileInViewer(ev.text);
       return;
     }
+  }
+
+  /** 打开原生文件预览器（Prism4j 语法高亮 / Markdown 预览 / 图片预览；对齐 Web Monaco FilePanel）。 */
+  private openFileInViewer(path: string): void {
+    const clean: string = path.trim();
+    if (clean.length === 0) {
+      return;
+    }
+    this.openFiles();
+    this.openFsFile(clean, fileKindOf(baseNameOf(clean), false));
   }
 
   /**
@@ -12027,6 +12035,9 @@ struct Index {
         onCopy: (text: string, what: string) => {
           this.copyText(text, what);
         },
+        onOpenFile: (path: string) => {
+          this.openFileInViewer(path);
+        },
         // B6：代码块「复制」反馈落点 = **品牌 toast**（`TOAST_KIND_COPY` ⇒ 文案「已复制」、时长 1200ms，
         // 与消息级复制**同一落点**/同一句）。⛔ 组件内不再用系统 `promptAction.showToast`。
         onToast: (msg: string) => {
@@ -12120,6 +12131,9 @@ struct Index {
         },
         onCopy: (text: string, what: string) => {
           this.copyText(text, what);
+        },
+        onOpenFile: (path: string) => {
+          this.openFileInViewer(path);
         },
         // B6：live 在飞正文里的代码块「复制」—— 落点 = 品牌 toast（同 committed 侧）。
         onToast: (msg: string) => {
@@ -12967,6 +12981,10 @@ struct Index {
                     .backgroundColor(this.isCurrentSession(s.chat_id)
                       ? surfaceFillOf(this.pal(), 'surface.overlayRowHover')
                       : Color.Transparent)
+                    .border({
+                      width: { left: this.isCurrentSession(s.chat_id) ? 3 : 0 },
+                      color: this.palOnce().accent,
+                    })
                     .borderRadius(RADIUS_PILL)
                     .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
                     .gesture(LongPressGesture().onAction(() => {

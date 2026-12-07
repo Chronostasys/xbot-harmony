@@ -25,7 +25,8 @@
  */
 import {
   INSET_CHIP_X, INSET_CHIP_Y, INSET_PILL_X, INSET_PILL_Y, MARKER_GLYPH, MARKER_GLYPH_DASHED,
-  MARKER_SPINNER, RADIUS_CHIP, RADIUS_PILL, SPACE_XXS, TYPE_CHIP, typeOf,
+  MARKER_SPINNER, RADIUS_CHIP, RADIUS_PILL, SPACE_XXS, STROKE_HAIRLINE, TYPE_CHIP,
+  insetHairlineOf, typeOf,
 } from '../core/design';
 import { ST_DONE } from '../core/toolstatus';
 import { AnsiSpan, ansiBgOf, ansiFgOf } from '../core/ansi';
@@ -190,6 +191,12 @@ export struct ToolPill {
     .padding({ left: INSET_PILL_X, right: INSET_PILL_X, top: INSET_PILL_Y, bottom: INSET_PILL_Y })
     .backgroundColor(pillBgOf(this.kind, this.selected, this.themeId()))
     .borderRadius(RADIUS_PILL)
+    .border({
+      width: STROKE_HAIRLINE,
+      color: this.selected
+        ? coreStatusColorOf(this.kind, this.themeId())
+        : insetHairlineOf(paletteOf(this.themeId())),
+    })
     .clip(true)
     .shadow({
       radius: this.live ? PILL_LIVE_GLOW_RADIUS : 0,

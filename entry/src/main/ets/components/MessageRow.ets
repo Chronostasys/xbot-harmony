@@ -186,6 +186,9 @@ export struct MessageRowView {
   /** 复制文本（页面对接系统剪贴板；组件不做 IO/系统调用） */
   onCopy: (text: string, what: string) => void = (text: string, what: string) => {
   };
+  /** 打开原生文件预览器（页面注入 `openFiles + openFsFile`）。 */
+  onOpenFile: (path: string) => void = (path: string) => {
+  };
   /** 复制反馈落地（页面品牌 toast；**透传**给两处 `MarkdownView` 与本组件的 `LiveTailView`）。 */
   onToast: (msg: string) => void = () => {
   };
@@ -443,6 +446,9 @@ export struct MessageRowView {
         onEnsureToolDetailAsync: (iter: number, name: string, toolIter?: number): Promise<void> => {
           return this.onEnsureToolDetailAsync(iter, name, toolIter);
         },
+        onOpenFile: (path: string) => {
+          this.onOpenFile(path);
+        },
         onOpenSubAgent: (k: string) => {
           this.onOpenSubAgent(k);
         },
@@ -562,8 +568,11 @@ export struct MessageRowView {
         onNeedDetail: (iter: number, name: string, toolIter?: number) => {
           this.onToggleTool(iter, name, toolIter);
         },
-        onEnsureDetailAsync: (iter: number, name: string, toolIter?: number): Promise<void> => {
+        onEnsureToolDetailAsync: (iter: number, name: string, toolIter?: number): Promise<void> => {
           return this.onEnsureToolDetailAsync(iter, name, toolIter);
+        },
+        onOpenFile: (path: string) => {
+          this.onOpenFile(path);
         },
         // B6：live 在飞正文里的代码块复制 —— 落点**透传**页面品牌 toast。
         onToast: this.onToast,

@@ -120,7 +120,7 @@ eq('两条口径对合法值一致', normalizeAccentOrNull('#abc'), normalizeAcc
   setAppAccent('');
   const DARK_BASE: Palette = paletteOf('dark');
   eq('未设置覆盖 ⇒ dark.accent = 主题本色 #7C5CFF', paletteOf('dark').accent, '#7C5CFF');
-  eq('未设置覆盖 ⇒ light.accent = 主题本色 #6D28D9', paletteOf('light').accent, '#6D28D9');
+  eq('未设置覆盖 ⇒ light.accent = 主题本色 #2563EB', paletteOf('light').accent, '#2563EB');
 
   setAppAccent('#059669');
   eq('设置后 ⇒ **经 paletteOf** 拿到叠加（dark）', paletteOf('dark').accent, '#059669');
@@ -140,7 +140,7 @@ eq('两条口径对合法值一致', normalizeAccentOrNull('#abc'), normalizeAcc
   eq('记忆化：覆盖变化 ⇒ 换对象（不串味）', paletteOf('dark') !== before, true);
 
   eq('清空覆盖 ⇒ 回到主题本色', paletteOf('dark').accent, '#7C5CFF');
-  eq('清空覆盖 ⇒ light 也回到本色', paletteOf('light').accent, '#6D28D9');
+  eq('清空覆盖 ⇒ light 也回到本色', paletteOf('light').accent, '#2563EB');
   // 垃圾值：与 Index 的 `accentHex()` 同口径（回落 DEFAULT_ACCENT，视为"显式设置"）
   setAppAccent('zzz');
   eq('垃圾值 ⇒ 回落 DEFAULT_ACCENT（与 Index.accentHex 同口径）', paletteOf('dark').accent, DEFAULT_ACCENT);
