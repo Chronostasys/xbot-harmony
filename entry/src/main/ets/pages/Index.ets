@@ -234,6 +234,7 @@ import { WebSubAgentProgress } from '../core/chattypes';
 import { EMPTY_BLOCKS } from '../core/render';
 import { detailIterationOf, toolNeedsDetail } from '../core/toolmerge';
 import { detailTargets } from '../core/toolfetch';
+import { DetailFlightGate } from '../core/detailflight';
 import { withAlpha } from '../core/bubble';
 // 实况窗（Live View Kit）：判据/文案在 `core/liveview.ets`（纯逻辑，可脱机单测），
 // 系统调用在 `components/LiveViewBridge.ets`（全仓唯一 `@kit.LiveViewKit` 引用点）。
@@ -605,8 +606,8 @@ struct Index {
   @State toastState: ToastState = emptyToast();
   /** SSE 全量录制开关（用户 2026-10-21：「日志旁边给个开关，dump 全 sse，一个不漏」）。 */
   @StorageLink('sseRecord') sseRecord: boolean = true;
-  /** 详情拉取的 in-flight 去重键（`turnID:iteration`；web AgentPanel 同语义）。 */
-  private detailInFlight: Set<string> = new Set<string>();
+  /** 详情拉取的 in-flight 合并闸门（共享并 await 同一 Promise，防止并发调用 0ms 跳过）。 */
+  private detailInFlight: DetailFlightGate = new DetailFlightGate();
   /**
    * **拉详情失败待重试**的 `turn:iter` 集合（用户 2026-10-28：「永远禁止看不到详情」）。
    *
@@ -4751,11 +4752,18 @@ struct Index {
    *     重建 `oldest_id`（用户口径"清除状态重新拉 api"），而不是永远卡在静默 return 上；
    *   · 真实失败 ⇒ toast 可读原因（同一入口可再试：头部项仍是那个点击出口）。
    */
+  private loadMoreCooldownUntilMs: number = 0;
+
   private async loadMore(): Promise<void> {
     const store: ChatStore | null = this.store;
     if (store === null) {
       return;
     }
+    const now: number = Date.now();
+    if (this.loadingMoreRows || now < this.loadMoreCooldownUntilMs) {
+      return;
+    }
+    this.loadMoreCooldownUntilMs = now + 450;
     // ⛔ 2026-10-21（state-gate-11-7 确证）：`loadMore` 只快照了 store，await 之后却用
     //   **新页面状态**：切会话瞬间触发上拉分页 ⇒ A 的分页结果去 `widenRowWindow()`
     //   （读写的是 B 的 `rows/rowLimit`）⇒ B 的行窗口被莫名拉大（滚动手感/性能变化）；
@@ -4961,15 +4969,9 @@ struct Index {
       }
       const itNum: number = detailIterationOf(t.iteration, iter);
       const key: string = `${row.turnID}:${itNum}`;
-      if (this.detailInFlight.has(key)) {
-        continue;
-      }
-      this.detailInFlight.add(key);
-      try {
+      await this.detailInFlight.run(key, async (): Promise<void> => {
         await store.fetchIterationDetail(row.turnID, itNum);
-      } finally {
-        this.detailInFlight.delete(key);
-      }
+      });
     }
   }
 
@@ -5039,20 +5041,14 @@ struct Index {
         continue;
       }
       const flight: string = `${row.turnID}:${want}`;
-      if (this.detailInFlight.has(flight)) {
-        continue;
-      }
-      this.detailInFlight.add(flight);
-      try {
+      await this.detailInFlight.run(flight, async (): Promise<void> => {
         const got: HistoryIteration | null = await store.fetchIterationDetail(row.turnID, want);
         if (got === null) {
           this.detailMissed.add(flight);
         } else {
           this.detailMissed.delete(flight);
         }
-      } finally {
-        this.detailInFlight.delete(flight);
-      }
+      });
     }
   }
 
@@ -5121,11 +5117,7 @@ struct Index {
     }
     const itNum: number = detailIterationOf(t.iteration, it.iteration);
     const flight: string = `${row.turnID}:${itNum}`;
-    if (this.detailInFlight.has(flight)) {
-      return;
-    }
-    this.detailInFlight.add(flight);
-    try {
+    await this.detailInFlight.run(flight, async (): Promise<void> => {
       const got: HistoryIteration | null = await store.fetchIterationDetail(row.turnID, itNum);
       if (got === null) {
         // 未落库/网络失败 ⇒ 记账，等 idle 后补拉（见 `detailMissed` 的注释）
@@ -5133,9 +5125,7 @@ struct Index {
       } else {
         this.detailMissed.delete(flight);
       }
-    } finally {
-      this.detailInFlight.delete(flight);
-    }
+    });
   }
 
   // ── AskUser ───────────────────────────────────────────────────────────────

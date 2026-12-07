@@ -241,7 +241,7 @@ const HOST_SITES: HostSite[] = [
   new HostSite('5 TodoPanel goal 徽标', 'accentText', hostTodoBadge),
 ];
 ok('★③ 宿主面清单冻结 = 5 处', HOST_SITES.length === 5, `got ${HOST_SITES.length}`);
-ok('★③ ALL_THEMES 覆盖 5 主题', ALL_THEMES.length === 5, `got ${ALL_THEMES.length}`);
+ok('★③ ALL_THEMES 覆盖 6 主题', ALL_THEMES.length === 6, `got ${ALL_THEMES.length}`);
 
 console.log('  · ★③ 逐处三主题实算（改后 role 档 = AA_TEXT 4.5）：');
 for (let i = 0; i < HOST_SITES.length; i++) {

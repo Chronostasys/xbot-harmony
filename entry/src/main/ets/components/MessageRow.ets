@@ -562,6 +562,9 @@ export struct MessageRowView {
         onNeedDetail: (iter: number, name: string, toolIter?: number) => {
           this.onToggleTool(iter, name, toolIter);
         },
+        onEnsureDetailAsync: (iter: number, name: string, toolIter?: number): Promise<void> => {
+          return this.onEnsureToolDetailAsync(iter, name, toolIter);
+        },
         // B6：live 在飞正文里的代码块复制 —— 落点**透传**页面品牌 toast。
         onToast: this.onToast,
         // 转后台：live 侧 pill 的浮层里出现「转后台」条（透传页面 RPC 回调）。

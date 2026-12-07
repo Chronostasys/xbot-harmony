@@ -22,7 +22,7 @@ import {
 } from '../core/toolshell';
 import { AnsiSpan, ansiBgOf, ansiFgOf, ansiPaletteOf, ansiSpansIfAny, hasAnsi } from '../core/ansi';
 import { statusColorOf } from './ToolVisual';
-import { fileArgFields, FileArgFields, isFileTool, langFromPath, pathFromLabel } from '../core/toolargs';
+import { applyPatchPrimaryPath, fileArgFields, FileArgFields, isFileTool, langFromPath, pathFromLabel } from '../core/toolargs';
 import {
   HlSpan, K_COMMENT, K_DIFF_ADD, K_DIFF_DEL, K_FUNC, K_KEYWORD, K_NUMBER, K_OP, K_PROP,
   K_PUNCT, K_STRING, K_TAG, K_TYPE, highlightCode, prismLangName,
@@ -186,7 +186,13 @@ export function toolDetailVM(t: ToolProgress | undefined, statusColor: string, s
   const rawArgs: string = t.args !== undefined ? t.args : '';
   if (isFileTool(t.name) || rawArgs.indexOf('"content"') >= 0) {
     const f: FileArgFields = fileArgFields(rawArgs);
-    vm.path = f.path.length > 0 ? f.path : pathFromLabel(vm.title);
+    const structuredFiles: string[] | undefined = parseStructuredDiffHints(hints)?.files;
+    const patchPath: string = t.name === 'ApplyPatch'
+      ? (structuredFiles !== undefined && structuredFiles.length > 0
+        ? structuredFiles[0]
+        : applyPatchPrimaryPath(rawArgs, vm.summary))
+      : '';
+    vm.path = patchPath.length > 0 ? patchPath : (f.path.length > 0 ? f.path : pathFromLabel(vm.title));
     vm.content = f.content;
     vm.contentLang = langFromPath(vm.path);
   }

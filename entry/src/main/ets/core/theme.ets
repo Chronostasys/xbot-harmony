@@ -109,9 +109,11 @@ export const THEME_AURORA: string = 'aurora';
 export const THEME_NEBULA: string = 'nebula';
 /** 极简白（**原生独享**，无 web 对应）：纯白画布 + 中性灰阶 + 极淡发丝 + 低透明扩散柔影。 */
 export const THEME_PORCELAIN: string = 'porcelain';
+/** 暖纸编辑版（对齐 web V3 Warm Editorial Paper `#FAF9F6` + Cobalt Ink `#2563EB`）。 */
+export const THEME_EDITORIAL: string = 'editorial';
 
 /** 全部内置主题（测试用；顺序 = 展示顺序）。 */
-export const ALL_THEMES: string[] = [THEME_DARK, THEME_LIGHT, THEME_AURORA, THEME_NEBULA, THEME_PORCELAIN];
+export const ALL_THEMES: string[] = [THEME_DARK, THEME_LIGHT, THEME_AURORA, THEME_NEBULA, THEME_PORCELAIN, THEME_EDITORIAL];
 
 // ════════════════════════════════════════════════════════════════════════════
 // 强调色叠加（2026-10-11 从 `core/accent.ets` **下沉**到本文件）
@@ -504,6 +506,41 @@ export function porcelainPalette(): Palette {
   return p;
 }
 
+/** 暖纸编辑版色板（对齐 web V3 Warm Editorial Paper `#FAF9F6` + Cobalt Ink `#2563EB`）。 */
+export function editorialPalette(): Palette {
+  const p: Palette = new Palette();
+  p.appBg = '#F9F7F3';        // Warm Stone Paper（web V3 暖纸画布）
+  p.surface = '#FFFFFF';      // 纯白浮卡（白度差 + 极淡暖发丝）
+  p.surfaceAlt = '#F0EDE6';   // 暖石次级面（pill / 菜单行，与 chip 拉开 ≥1.025 层级差）
+  p.surfaceHi = '#E5E1D8';    // 悬停 / 选中
+  p.textPrimary = '#1C1917';  // Warm Charcoal Ink
+  p.textSecondary = '#57534E';// Warm Stone Secondary
+  p.textMuted = '#96918A';    // 弱元信息（压暖纸 ≥2.8:1 且与 textSecondary 拉开层级）
+  p.foreground3 = '#C2BDB5';  // 最弱装饰层级
+  p.accent = '#2563EB';       // Cobalt Ink（web V3 --accent）
+  p.accentHover = '#1D4ED8';  // web V3 --accent-hover
+  p.accentSoft = '#1D4ED8';   // 链接/可点文字（白/暖纸全 ≥6.0:1）
+  p.accentSoftFade = '#001D4ED8';
+  p.accentDeep = '#E8F0FE';   // 徽标/标签浅底
+  p.accentText = '#1E40AF';   // 强调文字（深一档）
+  p.onAccent = '#FFFFFF';
+  p.bubbleUser = '#2563EB';   // Cobalt 用户气泡
+  p.border = '#E7E3DC';       // 暖灰发丝
+  p.borderStrong = '#D4CFC6'; // 次要按钮描边
+  p.success = '#1B7A34';
+  p.successText = '#166534';
+  p.warn = '#9C5900';
+  p.warnBg = '#FFF4E5';
+  p.dangerBg = '#D92D20';
+  p.dangerText = '#B42318';
+  p.statusRunning = '#2563EB';
+  p.statusWaiting = '#9C5900';
+  p.statusIdle = '#78716C';
+  p.statusError = '#D70015';
+  p.transparent = '#00000000';
+  return p;
+}
+
 /**
  * 主题 → Palette / Effects / Surfaces 的**记忆化**（纯缓存：语义零改动）。
  *
@@ -598,7 +635,8 @@ function buildPalette(theme: string): Palette {
   if (name === THEME_LIGHT) { return lightPalette(); }
   if (theme === THEME_AURORA) { return auroraPalette(); }
   if (theme === THEME_NEBULA) { return nebulaPalette(); }
-  if (theme === THEME_PORCELAIN) { return porcelainPalette(); }
+  if (name === THEME_PORCELAIN) { return porcelainPalette(); }
+  if (name === THEME_EDITORIAL) { return editorialPalette(); }
   return darkPalette();
 }
 
@@ -639,6 +677,7 @@ export function normalizeTheme(v: string | undefined): string {
   if (name === THEME_AURORA) { return THEME_AURORA; }
   if (name === THEME_NEBULA) { return THEME_NEBULA; }
   if (name === THEME_PORCELAIN) { return THEME_PORCELAIN; }
+  if (name === THEME_EDITORIAL) { return THEME_EDITORIAL; }
   return THEME_DARK;
 }
 
@@ -648,13 +687,14 @@ export function themeLabel(theme: string): string {
   if (theme === THEME_AURORA) { return '极光'; }
   if (theme === THEME_NEBULA) { return '星云'; }
   if (theme === THEME_PORCELAIN) { return '极简白'; }
+  if (theme === THEME_EDITORIAL) { return '暖纸'; }
   return '深色';
 }
 
 /** 该主题是否「深色系」（决定强调色的 hover 方向：深色系变亮 / 浅色系变暗，对齐 web）。
- *  浅色系 = light + porcelain；未知主题一律算深色（与 normalizeTheme 的回落一致）。 */
+ *  浅色系 = light + porcelain + editorial；未知主题一律算深色（与 normalizeTheme 的回落一致）。 */
 export function isDarkThemeName(theme: string): boolean {
-  return theme !== THEME_LIGHT && theme !== THEME_PORCELAIN;
+  return theme !== THEME_LIGHT && theme !== THEME_PORCELAIN && theme !== THEME_EDITORIAL;
 }
 
 /** 该主题是否「浅色系」—— `isDarkThemeName` 的反面。 */

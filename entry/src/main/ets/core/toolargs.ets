@@ -95,7 +95,33 @@ export function fileArgFields(argsJson: string): FileArgFields {
   return out;
 }
 
+/** 从 ApplyPatch 的 args/summary 提取首个目标文件路径。 */
+export function applyPatchPrimaryPath(argsJson: string, summary: string): string {
+  const src: string = `${summary}\n${argsJson}`;
+  const lines: string[] = src.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i].trim();
+    if (line.indexOf('M ') === 0 || line.indexOf('A ') === 0 || line.indexOf('D ') === 0 || line.indexOf('R ') === 0) {
+      const rest: string = line.substring(2).trim();
+      const arrow: number = rest.indexOf(' -> ');
+      const target: string = arrow >= 0 ? rest.substring(arrow + 4).trim() : rest;
+      if (target.length > 0) { return target; }
+    }
+    const updateIdx: number = line.indexOf('*** Update File: ');
+    const addIdx: number = line.indexOf('*** Add File: ');
+    const delIdx: number = line.indexOf('*** Delete File: ');
+    if (updateIdx >= 0 || addIdx >= 0 || delIdx >= 0) {
+      const colon: number = line.lastIndexOf(': ');
+      if (colon >= 0) {
+        const target: string = line.substring(colon + 2).replace(/"$/, '').trim();
+        if (target.length > 0) { return target; }
+      }
+    }
+  }
+  return '';
+}
+
 /** 该工具名是否是「文件类」（浮层按语言高亮其内容）。 */
 export function isFileTool(name: string): boolean {
-  return name === 'FileCreate' || name === 'FileReplace' || name === 'Write' || name === 'Read';
+  return name === 'ApplyPatch' || name === 'FileCreate' || name === 'FileReplace' || name === 'Write' || name === 'Read';
 }

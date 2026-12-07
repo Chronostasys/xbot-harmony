@@ -118,6 +118,11 @@ export struct LiveTailView {
    */
   onNeedDetail: (iter: number, name: string, toolIter?: number) => void = (iter: number, name: string, toolIter?: number) => {
   };
+  /** 异步详情确保：先 await 取回再开 popup，避免 bindPopup 首帧捕获空快照。 */
+  onEnsureDetailAsync: (iter: number, name: string, toolIter?: number) => Promise<void> =
+    (iter: number, name: string, toolIter?: number): Promise<void> => {
+      return Promise.resolve();
+    };
   onToolLongPress: (name: string) => void = (name: string) => {
   };
   /**
@@ -167,6 +172,7 @@ export struct LiveTailView {
   @State visReason: number = 0;
   /** 当前**浮层**对应的 live pill 下标（-1 = 无）—— 对齐 web：点 pill 弹浮层，不内联展开。 */
   @State popIdx: number = -1;
+  private popReqGen: number = 0;
   /** "+N" 溢出浮层开关。 */
   @State overOpen: boolean = false;
   /** 打开「+N」浮层那一刻捕获的 hidden 快照（浮层只渲染它；徽标在打开期间也用它 ⇒ 两者恒等）。 */
@@ -815,13 +821,24 @@ return renderKind(t.status, t.exit_code, true);
                 .clip(true)
                 .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
                 .onClick(() => {
-                  // 点 pill **弹浮层**（对齐 web），再点同枚 = 关闭。
+                  // 点 pill **弹浮层**（对齐 web），再点同枚 = 关闭；先等详情取回再打开。
                   const opening: boolean = this.popIdx !== i;
-                  this.popIdx = opening ? i : -1;
-                  if (opening) {
-                    // 在飞 pill 的详情可能只在服务端（提交帧是轻快照）⇒ 通知页面按需拉取。
-                    this.onNeedDetail(this.iteration, t.name, t.iteration);
+                  this.popReqGen++;
+                  const myGen: number = this.popReqGen;
+                  if (!opening) {
+                    this.popIdx = -1;
+                    return;
                   }
+                  this.onNeedDetail(this.iteration, t.name, t.iteration);
+                  this.onEnsureDetailAsync(this.iteration, t.name, t.iteration)
+                    .catch((): void => {
+                    })
+                    .then((): void => {
+                      if (this.popReqGen !== myGen) {
+                        return;
+                      }
+                      this.popIdx = i;
+                    });
                 })
                 .bindPopup(this.popIdx === i, {
                   builder: this.ToolPopBody,

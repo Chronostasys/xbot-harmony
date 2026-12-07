@@ -369,10 +369,14 @@ export struct IterBlocksView {
    *   ⇒ 点击时先 `await` 该迭代的详情（页面 → `/api/iteration_detail`），取回后**再**打开；
    *     期间 pill 显示转圈（`popPendingSlot`）。取数失败也照常打开（不阻塞交互）。
    */
+  private popReqGen: number = 0;
+
   private toggleToolPop(it: HistoryIteration, t: ToolProgress, ti: number): void {
     const key: string = this.pillKeyOf(it, t, ti);
     const slot: string = this.slotOf(it, ti);
     const opening: boolean = this.popAt !== slot;
+    this.popReqGen++;
+    const myGen: number = this.popReqGen;
     if (!opening) {
       this.popKey = '';
       this.popAt = '';
@@ -386,6 +390,9 @@ export struct IterBlocksView {
       .catch((): void => {
       })
       .then((): void => {
+        if (this.popReqGen !== myGen) {
+          return;
+        }
         // ⛔ 严禁轮询（用户 2026-11-18 批注）：`store.fetchIterationDetail` 现在在 `pushEvent` 后
         //   **同步** `rebuildRows()` ⇒ 这里 `mergedBlocks()` 已是最新 ⇒ 直接打开。
         this.popKey = key;
