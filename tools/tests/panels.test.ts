@@ -252,11 +252,14 @@ eq('灵动岛：2 个后台任务 + 14s 耗时',
   ], 0, false, '', nowRef),
   '2 个后台任务运行中 · 14s');
 eq('灵动岛：1 个子代理运行中', dynamicIslandLabel([], 1, false, '', nowRef), '1 个子代理运行中');
+eq('灵动岛：1 个后台任务直接显示命令名 + 耗时',
+  dynamicIslandLabel([{ id: '1', status: 'running', command: 'npm run dev', started_at: '2026-12-07T10:00:06Z' }], 0, false, '', nowRef),
+  'npm run dev · 8s');
 eq('灵动岛：后台任务 + 子代理合并计数',
   dynamicIslandLabel([{ id: '1', status: 'running', started_at: '2026-12-07T10:00:04Z' }], 2, true, 'tool', nowRef),
   '3 个任务运行中 · 10s');
-eq('灵动岛：工具执行中', dynamicIslandLabel([], 0, true, 'tool', nowRef), '工具执行中…');
-eq('灵动岛：一般运行中', dynamicIslandLabel([], 0, true, '', nowRef), '运行中…');
+eq('灵动岛：仅前台普通对话运行中 ⇒ 隐藏（不冗余干扰）', dynamicIslandLabel([], 0, true, 'tool', nowRef), '');
+eq('灵动岛：一般前台运行中 ⇒ 隐藏', dynamicIslandLabel([], 0, true, '', nowRef), '');
 
 if (fail > 0) { console.log(`  panels: ${pass} passed, ${fail} failed`); process.exit(1); }
 console.log(`  panels: ${pass} passed, 0 failed`);

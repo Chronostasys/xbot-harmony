@@ -7404,63 +7404,6 @@ struct Index {
       .borderWidth({ bottom: STROKE_HAIRLINE }).borderColor(hairlineOf(this.pal()))
       .id('xbot-header')
 
-      // ── V4 顶部灵动状态岛（Dynamic Island）：后台任务 / 子代理 / 工具执行中居中浮出 ──
-      if (this.dynamicIslandText().length > 0) {
-        Row() {
-          Row({ space: SPACE_XS }) {
-            // 静态语义状态点（钴蓝运行态；遵守 inflight-single-source 铁律，不加循环动效）
-            Row()
-              .width(SPACE_XXS + SPACE_HAIR)
-              .height(SPACE_XXS + SPACE_HAIR)
-              .borderRadius(RADIUS_FULL)
-              .backgroundColor(paletteOf(this.themeName).statusRunning)
-            Text(this.dynamicIslandText())
-              .fontSize(typeOf('type.caption').size)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(paletteOf(this.themeName).textPrimary)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .constraintSize({ maxWidth: '80%' })
-            SymbolGlyph($r('sys.symbol.chevron_right'))
-              .fontSize(ICON_SM)
-              .fontColor([paletteOf(this.themeName).textMuted])
-          }
-          .padding({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XS, bottom: SPACE_XS })
-          .constraintSize({ minHeight: HIT_TARGET_MIN })
-          .backgroundColor(surfaceFillOf(paletteOf(this.themeName), 'surface.card'))
-          .borderRadius(RADIUS_FULL)
-          .border({
-            width: STROKE_HAIRLINE,
-            color: {
-              top: specularRimOf(paletteOf(this.themeName)),
-              left: hairlineOf(paletteOf(this.themeName)),
-              right: hairlineOf(paletteOf(this.themeName)),
-              bottom: hairlineOf(paletteOf(this.themeName)),
-            },
-          })
-          .shadow({
-            radius: shadowRadiusOf(paletteOf(this.themeName), 'pill'),
-            color: elevationColorOf(paletteOf(this.themeName), ELEV_RAISED),
-            offsetX: 0,
-            offsetY: SPACE_HAIR,
-          })
-          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-          .accessibilityText(i18nT('运行中…'))
-          .onClick(() => {
-            if (this.runningBgAndAgentCount() > 0) {
-              this.openPanels();
-            } else {
-              this.anim(() => {
-                this.showStatus = true;
-              });
-            }
-          })
-        }
-        .width('100%')
-        .justifyContent(FlexAlign.Center)
-        .padding({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XS, bottom: SPACE_XXS })
-      }
-
       // 加载失败且列表为空 ⇒ 明确提示 + 重试（网络/代理故障时界面必须自解释）
       if (this.rows.length === 0 && this.loadErr.length > 0) {
         Column({ space: 8 }) {
@@ -7973,6 +7916,57 @@ struct Index {
           // 同一族；此前是"啪"地出现/消失（`Toast` 早已有过渡，本处却漏了 ⇒ 观感不一致）。
           // 静息态 = 组件自身属性 = **可见** ⇒ fail-safe（门禁 ⑨；⛔ 不用 `.opacity(cond ? 1 : 0)`）。
           .transition(fadeTransition())
+        }
+        // ── V4 顶部灵动状态岛（仅后台 Shell / 子代理运行中悬浮于列表顶，不挤占高度）──
+        if (this.dynamicIslandText().length > 0) {
+          Row() {
+            Row({ space: SPACE_XS }) {
+              Row()
+                .width(SPACE_XXS + SPACE_HAIR)
+                .height(SPACE_XXS + SPACE_HAIR)
+                .borderRadius(RADIUS_FULL)
+                .backgroundColor(paletteOf(this.themeName).statusRunning)
+              Text(this.dynamicIslandText())
+                .fontSize(typeOf('type.caption').size)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(paletteOf(this.themeName).textPrimary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: '76%' })
+              SymbolGlyph($r('sys.symbol.chevron_right'))
+                .fontSize(ICON_SM)
+                .fontColor([paletteOf(this.themeName).textMuted])
+            }
+            .padding({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XS, bottom: SPACE_XS })
+            .constraintSize({ minHeight: HIT_TARGET_MIN })
+            .backgroundColor(surfaceFillOf(paletteOf(this.themeName), 'surface.card'))
+            .borderRadius(RADIUS_FULL)
+            .border({
+              width: STROKE_HAIRLINE,
+              color: {
+                top: specularRimOf(paletteOf(this.themeName)),
+                left: hairlineOf(paletteOf(this.themeName)),
+                right: hairlineOf(paletteOf(this.themeName)),
+                bottom: hairlineOf(paletteOf(this.themeName)),
+              },
+            })
+            .shadow({
+              radius: shadowRadiusOf(paletteOf(this.themeName), 'pill'),
+              color: elevationColorOf(paletteOf(this.themeName), ELEV_RAISED),
+              offsetX: 0,
+              offsetY: SPACE_HAIR,
+            })
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+            .accessibilityText(i18nT('后台任务运行中'))
+            .onClick(() => {
+              this.openPanels();
+            })
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Center)
+          .padding({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XS })
+          .align(Alignment.Top)
+          .hitTestBehavior(HitTestMode.Transparent)
         }
       }
       .layoutWeight(1).width('100%')
