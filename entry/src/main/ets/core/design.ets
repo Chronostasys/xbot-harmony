@@ -437,6 +437,11 @@ export function hairlineOf(p: Palette): string {
   return surfacesOf(p).hairline;
 }
 
+/** 顶部 1px 镜面高光边（深色 = 白@12% `#1FFFFFFF`；浅色 = 结构性发丝 `hairline`）。 */
+export function specularRimOf(p: Palette): string {
+  return surfacesOf(p).specularRim;
+}
+
 /** 内嵌凹槽色（代码块 / chip / 终端 / diff 行底）。 */
 export function wellOf(p: Palette): string {
   return surfacesOf(p).sunken;

@@ -9,8 +9,8 @@
 declare const process: { exit: (c: number) => void };
 
 import {
-  DIFF_ADD, DIFF_CTX, DIFF_DEL, DIFF_HUNK, DiffFile, DiffLine,
-  extractDiffSource, hasDiffBody, parseUnifiedDiff, splitHunk,
+  DIFF_ADD, DIFF_CTX, DIFF_DEL, DIFF_HUNK, DiffFile, DiffLine, DiffStats,
+  extractDiffSource, extractDiffStats, hasDiffBody, isDiffEditTool, parseUnifiedDiff, splitHunk,
 } from '../../entry/src/main/ets/core/diffparse';
 
 let pass = 0, fail = 0;
@@ -114,6 +114,29 @@ eq('结构化 JSON diff 被 hasDiffBody 识别', hasDiffBody(jsonHints), true);
 const jsonFiles = parseUnifiedDiff(extractDiffSource(jsonHints), ['/opt/custom/guide.md']);
 eq('结构化 JSON diff 路径精确保留', jsonFiles[0].path, '/opt/custom/guide.md');
 eq('结构化 JSON diff 增行统计正确', jsonFiles[0].adds, 1);
+
+// ── extractDiffStats（V4 工具胶囊尾部 +N -M 统计）────────────────────────────────
+eq('ApplyPatch 是编辑类工具', isDiffEditTool('ApplyPatch'), true);
+eq('Edit 是编辑类工具', isDiffEditTool('Edit'), true);
+eq('Shell 不是编辑类工具', isDiffEditTool('Shell'), false);
+
+const stJson: DiffStats = extractDiffStats('ApplyPatch', jsonHints);
+eq('ApplyPatch 结构化 JSON diff adds=1', stJson.adds, 1);
+eq('ApplyPatch 结构化 JSON diff dels=0', stJson.dels, 0);
+
+const fencedMulti = '```diff\n--- a/a.ts\n+++ b/a.ts\n@@ -1,3 +1,4 @@\n-old1\n-old2\n+new1\n+new2\n+new3\n ctx\n```';
+const stFenced: DiffStats = extractDiffStats('Edit', fencedMulti);
+eq('Edit 围栏 diff adds=3', stFenced.adds, 3);
+eq('Edit 围栏 diff dels=2', stFenced.dels, 2);
+
+const stShell: DiffStats = extractDiffStats('Shell', fencedMulti);
+eq('非编辑工具（Shell）返回 0/0', [stShell.adds, stShell.dels], [0, 0]);
+
+const stSummary: DiffStats = extractDiffStats('FileReplace', '', '', 'Updated file (+13 -3)');
+eq('summary 兜底提取 +13 -3', [stSummary.adds, stSummary.dels], [13, 3]);
+
+const stEmpty: DiffStats = extractDiffStats('ApplyPatch', '', '', 'no diff here');
+eq('无 diff 内容返回 0/0', [stEmpty.adds, stEmpty.dels], [0, 0]);
 
 console.log(`  diffparse: ${pass} passed, ${fail} failed`);
 process.exit(fail > 0 ? 1 : 0);

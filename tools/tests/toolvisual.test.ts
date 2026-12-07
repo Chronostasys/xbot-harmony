@@ -12,8 +12,8 @@
 declare const process: { exit: (c: number) => void };
 
 import {
-  PILL_LIVE_GLOW_RADIUS, chipBgOf, effectsMemo, glowColorOf, paletteMemo, pillBgOf,
-  pillTextColorOf, pillVisual, statusColorOf,
+  PILL_LIVE_GLOW_RADIUS, TOOL_CAT_EDIT, chipBgOf, effectsMemo, glowColorOf, paletteMemo, pillBgOf,
+  pillTextColorOf, pillVisual, statusColorOf, timelineNodeKind, timelineRailColorOf, toolCategoryOf,
 } from '../../entry/src/main/ets/core/toolvisual';
 import { ALL_THEMES, THEME_DARK, THEME_PORCELAIN, isLightPalette } from '../../entry/src/main/ets/core/theme';
 import {
@@ -30,8 +30,8 @@ function eq(name: string, got: unknown, want: unknown): void {
 // ── ① 记忆化：同一主题同一对象（稳态零构造）────────────────────────────────
 eq('paletteMemo 同主题同对象', paletteMemo(THEME_DARK) === paletteMemo(THEME_DARK), true);
 eq('effectsMemo 同主题同对象', effectsMemo(THEME_DARK) === effectsMemo(THEME_DARK), true);
-eq('paletteMemo 值正确（dark.surfaceAlt）', paletteMemo(THEME_DARK).surfaceAlt, '#14141C');
-eq('paletteMemo 值正确（dark.surfaceHi）', paletteMemo(THEME_DARK).surfaceHi, '#1D1D28');
+eq('paletteMemo 值正确（dark.surfaceAlt）', paletteMemo(THEME_DARK).surfaceAlt, '#181C28');
+eq('paletteMemo 值正确（dark.surfaceHi）', paletteMemo(THEME_DARK).surfaceHi, '#22283A');
 // 记忆化后 `statusColorOf` 仍等价于旧口径（值不变）
 eq('statusColorOf(done,dark) = successText', statusColorOf(ST_DONE, THEME_DARK),
   paletteMemo(THEME_DARK).successText);
@@ -94,6 +94,19 @@ eq('pillVisual 与 statusColorRole 同源（档 → 色 只经一条链）',
   statusColorRole(ST_PENDING), ROLE_MUTED);
 eq('角色枚举存在（danger/success/muted/accent 四档）',
   [ROLE_DANGER, ROLE_SUCCESS, ROLE_MUTED, ROLE_ACCENT].length, 4);
+
+// ── ⑥ V4 1px 精密时间线节点语义 + 轨道色 ──────────────────────────────────────
+eq('Edit 归属编辑类别', toolCategoryOf('Edit'), TOOL_CAT_EDIT);
+eq('MultiEdit 归属编辑类别', toolCategoryOf('MultiEdit'), TOOL_CAT_EDIT);
+eq('时间线：全成功 ⇒ done', timelineNodeKind([ST_DONE, ST_DONE]), ST_DONE);
+eq('时间线：含失败 ⇒ error', timelineNodeKind([ST_DONE, ST_ERROR]), ST_ERROR);
+eq('时间线：含运行中优先于失败 ⇒ running', timelineNodeKind([ST_ERROR, ST_RUNNING]), ST_RUNNING);
+eq('时间线：含生成中 ⇒ running', timelineNodeKind([ST_DONE, ST_GENERATING]), ST_RUNNING);
+eq('时间线：仅排队与完成 ⇒ pending', timelineNodeKind([ST_DONE, ST_PENDING]), ST_PENDING);
+for (let ti = 0; ti < ALL_THEMES.length; ti++) {
+  const th: string = ALL_THEMES[ti];
+  eq(`[${th}] 轨道色非空且以 # 开头`, timelineRailColorOf(th).charAt(0), '#');
+}
 
 console.log(`  toolvisual: ${pass} passed, ${fail} failed`);
 process.exit(fail > 0 ? 1 : 0);

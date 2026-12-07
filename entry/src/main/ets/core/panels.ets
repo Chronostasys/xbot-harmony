@@ -1076,3 +1076,50 @@ export function queueListHeight(count: number): number {
   }
   return h > QUEUE_LIST_MIN_H ? h : QUEUE_LIST_MIN_H;
 }
+
+/**
+ * 顶部灵动状态岛（V4 Dynamic Island）文案：
+ * 汇总运行中的后台任务、子代理或活跃工具阶段；全部空闲时返回空串（灵动岛隐藏）。
+ */
+export function dynamicIslandLabel(
+  bgTasks: BgTask[],
+  runningSubAgents: number,
+  busy: boolean,
+  busyPhase: string,
+  nowMs: number,
+): string {
+  let runBg: number = 0;
+  let earliestMs: number = 0;
+  for (let i = 0; i < bgTasks.length; i++) {
+    if (bgTaskRunning(bgTasks[i])) {
+      runBg++;
+      const s: string | undefined = bgTasks[i].started_at;
+      if (s !== undefined && s.length > 0) {
+        const ts: number = Date.parse(s);
+        if (!isNaN(ts) && ts > 0 && (earliestMs === 0 || ts < earliestMs)) {
+          earliestMs = ts;
+        }
+      }
+    }
+  }
+  const agents: number = runningSubAgents > 0 ? runningSubAgents : 0;
+  const totalBg: number = runBg + agents;
+  const elapsedSec: number = earliestMs > 0 && nowMs >= earliestMs ? Math.floor((nowMs - earliestMs) / 1000) : 0;
+  const elapsedSuffix: string = elapsedSec > 0 ? ` · ${elapsedSec}s` : '';
+  if (runBg > 0 && agents > 0) {
+    return `${totalBg} 个任务运行中${elapsedSuffix}`;
+  }
+  if (runBg > 0) {
+    return `${runBg} 个后台任务运行中${elapsedSuffix}`;
+  }
+  if (agents > 0) {
+    return `${agents} 个子代理运行中`;
+  }
+  if (busy && busyPhase.length > 0) {
+    return busyPhase === 'tool' ? '工具执行中…' : (busyPhase === 'compacting' ? '整理上下文…' : '运行中…');
+  }
+  if (busy) {
+    return '运行中…';
+  }
+  return '';
+}

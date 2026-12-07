@@ -239,3 +239,53 @@ export function splitHunk(text: string): HunkParts {
   p.rest = text.substring(idx + 2).trim();
   return p;
 }
+
+/** Diff 增删行数统计（供工具胶囊尾部展示 `+N -M` 紧凑统计）。 */
+export class DiffStats {
+  adds: number = 0;
+  dels: number = 0;
+}
+
+/** 是否为文件编辑/补丁类工具（展示 `+N -M` 统计的白名单）。 */
+export function isDiffEditTool(toolName: string): boolean {
+  const n: string = toolName.trim();
+  return n === 'ApplyPatch' || n === 'Edit' || n === 'MultiEdit'
+    || n === 'FileReplace' || n === 'FileCreate' || n === 'Write';
+}
+
+/**
+ * 从编辑/补丁工具的 `tool_hints` / `detail` / `summary` 中轻量提取 `+added / -removed` 行数。
+ * 优先解析 unified diff（结构化 JSON 或 ```diff 围栏），回退匹配 summary/detail 中的 `+N -M` 片段。
+ * 非编辑工具或无 diff 内容时返回 `{ adds: 0, dels: 0 }`。
+ */
+export function extractDiffStats(toolName: string, hints?: string, detail?: string, summary?: string): DiffStats {
+  const out: DiffStats = new DiffStats();
+  if (!isDiffEditTool(toolName)) {
+    return out;
+  }
+  const srcCandidate: string = (hints !== undefined && hints.length > 0)
+    ? hints
+    : ((detail !== undefined && detail.length > 0) ? detail : '');
+  if (srcCandidate.length > 0 && hasDiffBody(srcCandidate)) {
+    const src: string = extractDiffSource(srcCandidate);
+    const files: DiffFile[] = parseUnifiedDiff(src);
+    for (let i = 0; i < files.length; i++) {
+      out.adds += files[i].adds;
+      out.dels += files[i].dels;
+    }
+    if (out.adds > 0 || out.dels > 0) {
+      return out;
+    }
+  }
+  const fallback: string = (summary !== undefined && summary.length > 0)
+    ? summary
+    : (detail !== undefined ? detail : '');
+  if (fallback.length > 0) {
+    const m: RegExpExecArray | null = /(?:^|[\s(,])(\+\d+)\s*[/,\s]\s*(-\d+)(?:$|[\s),])/.exec(fallback);
+    if (m !== null) {
+      out.adds = parseInt(m[1].substring(1), 10);
+      out.dels = parseInt(m[2].substring(1), 10);
+    }
+  }
+  return out;
+}

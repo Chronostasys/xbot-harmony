@@ -9,7 +9,7 @@ import {
   queueListHeight, QUEUE_LIST_MIN_H, QUEUE_LIST_MAX_H, QUEUE_ROW_H,
   durationText, fmtHHMM, KillBgTaskParams, runnerPrimary, runnerSubText, runnerTone, scheduleText,
   SubAgentRow, subagentPrimary, subagentSubText, subagentTone,
-  PANEL_POLL_ACTIVE_MS, PANEL_POLL_IDLE_MS, panelPollMs,
+  PANEL_POLL_ACTIVE_MS, PANEL_POLL_IDLE_MS, panelPollMs, dynamicIslandLabel,
   TONE_ERROR, TONE_MUTED, TONE_SUCCESS,
 } from '../../entry/src/main/ets/core/panels';
 
@@ -241,6 +241,22 @@ eq('轮询：两者都在跑 ⇒ 2s（取更快者，不许被静息项压回去
   panelPollMs([{ id: 'a', status: 'running' }], [subRun]), PANEL_POLL_ACTIVE_MS);
 eq('轮询：常量与 web 字面量一致（2s/30s，⛔ 不许自造周期）',
   [PANEL_POLL_ACTIVE_MS, PANEL_POLL_IDLE_MS], [2000, 30000]);
+
+// ── V4 顶部灵动状态岛（dynamicIslandLabel）──────────────────────────────────────
+const nowRef: number = Date.parse('2026-12-07T10:00:14Z');
+eq('灵动岛：全部空闲 ⇒ 空串（隐藏）', dynamicIslandLabel([], 0, false, '', nowRef), '');
+eq('灵动岛：2 个后台任务 + 14s 耗时',
+  dynamicIslandLabel([
+    { id: '1', status: 'running', started_at: '2026-12-07T10:00:00Z' },
+    { id: '2', status: 'started', started_at: '2026-12-07T10:00:05Z' },
+  ], 0, false, '', nowRef),
+  '2 个后台任务运行中 · 14s');
+eq('灵动岛：1 个子代理运行中', dynamicIslandLabel([], 1, false, '', nowRef), '1 个子代理运行中');
+eq('灵动岛：后台任务 + 子代理合并计数',
+  dynamicIslandLabel([{ id: '1', status: 'running', started_at: '2026-12-07T10:00:04Z' }], 2, true, 'tool', nowRef),
+  '3 个任务运行中 · 10s');
+eq('灵动岛：工具执行中', dynamicIslandLabel([], 0, true, 'tool', nowRef), '工具执行中…');
+eq('灵动岛：一般运行中', dynamicIslandLabel([], 0, true, '', nowRef), '运行中…');
 
 if (fail > 0) { console.log(`  panels: ${pass} passed, ${fail} failed`); process.exit(1); }
 console.log(`  panels: ${pass} passed, 0 failed`);

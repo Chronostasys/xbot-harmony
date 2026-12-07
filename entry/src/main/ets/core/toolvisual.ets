@@ -16,10 +16,10 @@
  */
 import { Palette, paletteOf, Effects, effectsOf, isLightPalette } from './theme';
 import {
-  ROLE_DANGER, ROLE_MUTED, ROLE_SUCCESS, ST_DONE, ST_ERROR, ST_KILLED, ST_PENDING,
+  ROLE_DANGER, ROLE_MUTED, ROLE_SUCCESS, ST_DONE, ST_ERROR, ST_GENERATING, ST_KILLED, ST_PENDING, ST_RUNNING,
   statusColorRole,
 } from './toolstatus';
-import { surfaceFillOf } from './design';
+import { hairlineOf, surfaceFillOf } from './design';
 
 /** 在飞 pill 的柔影半径（vp）—— 浅色系用它把"在飞"读作悬浮卡片而非发光体。 */
 export const PILL_LIVE_GLOW_RADIUS: number = 12;
@@ -37,7 +37,7 @@ export const TOOL_CAT_AGENT: string = 'agent';
 export function toolCategoryOf(name: string): string {
   const n: string = name.trim();
   if (n === 'Shell' || n === 'Bash' || n === 'Exec') { return TOOL_CAT_SHELL; }
-  if (n === 'ApplyPatch' || n === 'FileCreate' || n === 'FileReplace' || n === 'Write') { return TOOL_CAT_EDIT; }
+  if (n === 'ApplyPatch' || n === 'Edit' || n === 'MultiEdit' || n === 'FileCreate' || n === 'FileReplace' || n === 'Write') { return TOOL_CAT_EDIT; }
   if (n === 'Read') { return TOOL_CAT_READ; }
   if (n === 'Grep' || n === 'Glob' || n === 'WebSearch' || n === 'WebFetch') { return TOOL_CAT_SEARCH; }
   if (n.indexOf('SubAgent') >= 0 || n.indexOf('subagent') >= 0 || n.indexOf('bg_') === 0) { return TOOL_CAT_AGENT; }
@@ -191,4 +191,28 @@ export function pillVisual(kind: string, live: boolean, selected: boolean,
     glowColor: glowColorOf(kind, live, theme),
   };
   return v;
+}
+
+/**
+ * 多步工具时间线节点语义档（1px 精密时间线轨道）：
+ * 任一步运行/生成中 ⇒ running（钴蓝）；否则任一步失败 ⇒ error（玫瑰红）；
+ * 否则任一步排队 ⇒ pending；否则 ⇒ done（翡翠绿）。
+ */
+export function timelineNodeKind(kinds: string[]): string {
+  let hasError: boolean = false;
+  let hasPending: boolean = false;
+  for (let i = 0; i < kinds.length; i++) {
+    const k: string = kinds[i];
+    if (k === ST_RUNNING || k === ST_GENERATING) { return ST_RUNNING; }
+    if (k === ST_ERROR) { hasError = true; }
+    if (k === ST_PENDING) { hasPending = true; }
+  }
+  if (hasError) { return ST_ERROR; }
+  if (hasPending) { return ST_PENDING; }
+  return ST_DONE;
+}
+
+/** 1px 精密时间线轨道色（与结构性发丝同源，零硬编码色）。 */
+export function timelineRailColorOf(theme: string): string {
+  return hairlineOf(paletteMemo(theme));
 }

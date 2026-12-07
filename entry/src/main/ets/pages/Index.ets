@@ -40,11 +40,12 @@ import { MSG_BLOCK_SENTINEL_H } from '../core/rowsview';
 // 抽屉重排：尺度/层级/材质一律走语义令牌层（⛔ 不新增字面量；`surfaceFillOf`/`hairlineOf`/
 // `typeOf` 是唯一出口）。色值一律经 `this.pal()`（`surfaceFillOf` 的 role 是**带点**的语义面名）。
 import {
-  GAP_BLOCK, HIT_TARGET_MIN, ICON_LG, ICON_MD, ICON_SM, ICON_XL, INSET_ROW_X,
+  ELEV_RAISED, GAP_BLOCK, HIT_TARGET_MIN, ICON_LG, ICON_MD, ICON_SM, ICON_XL, INSET_ROW_X,
   MARKER_GUTTER,
-  PRESS_OPACITY, PRESS_SCALE, RADIUS_CARD, RADIUS_CHIP, RADIUS_PILL, RADIUS_SHEET, SHEET_ACTION_GLYPH, SPACE_HAIR, SPACE_LG, SPACE_MD,
-  SPACE_SM, SPACE_XL, SPACE_XS, SPACE_XXL, SPACE_XXS, STROKE_HAIRLINE, STROKE_RAIL, colorOf, hairlineOf,
-  insetHairlineOf, SHEET_WIDTH, surfaceFillOf, typeOf,
+  PRESS_OPACITY, PRESS_SCALE, RADIUS_CARD, RADIUS_CHIP, RADIUS_FULL, RADIUS_PILL, RADIUS_SHEET, SHEET_ACTION_GLYPH,
+  SPACE_HAIR, SPACE_LG, SPACE_MD,
+  SPACE_SM, SPACE_XL, SPACE_XS, SPACE_XXL, SPACE_XXS, STROKE_HAIRLINE, STROKE_RAIL, colorOf, elevationColorOf,
+  hairlineOf, insetHairlineOf, SHEET_WIDTH, specularRimOf, surfaceFillOf, typeOf,
 } from '../core/design';
 import { isUnauthorized, loadErrHint, loadErrTitle, needsRelogin, needsSessionRefresh } from '../core/autherr';
 import {
@@ -52,7 +53,7 @@ import {
 } from '../core/sessionops';
 import {
   BgTask, bgTaskLeadCode, bgTaskMetaText, bgTaskOutputText, bgTaskPrimary, bgTaskRunning, bgTaskStatusText, bgTaskSubText,
-  sortBgTasksActiveFirst,
+  dynamicIslandLabel, sortBgTasksActiveFirst,
   cmdOneLine,
   bgTaskTone, CronJob, cronMessageText, cronPrimary, cronSubText, cronTargetText, fmtDateTime,
   RunnerRow, runnerPrimary, runnerSubText, runnerTone, scheduleText,
@@ -7403,6 +7404,63 @@ struct Index {
       .borderWidth({ bottom: STROKE_HAIRLINE }).borderColor(hairlineOf(this.pal()))
       .id('xbot-header')
 
+      // ── V4 顶部灵动状态岛（Dynamic Island）：后台任务 / 子代理 / 工具执行中居中浮出 ──
+      if (this.dynamicIslandText().length > 0) {
+        Row() {
+          Row({ space: SPACE_XS }) {
+            // 静态语义状态点（钴蓝运行态；遵守 inflight-single-source 铁律，不加循环动效）
+            Row()
+              .width(SPACE_XXS + SPACE_HAIR)
+              .height(SPACE_XXS + SPACE_HAIR)
+              .borderRadius(RADIUS_FULL)
+              .backgroundColor(paletteOf(this.themeName).statusRunning)
+            Text(this.dynamicIslandText())
+              .fontSize(typeOf('type.caption').size)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(paletteOf(this.themeName).textPrimary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: '80%' })
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(ICON_SM)
+              .fontColor([paletteOf(this.themeName).textMuted])
+          }
+          .padding({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XS, bottom: SPACE_XS })
+          .constraintSize({ minHeight: HIT_TARGET_MIN })
+          .backgroundColor(surfaceFillOf(paletteOf(this.themeName), 'surface.card'))
+          .borderRadius(RADIUS_FULL)
+          .border({
+            width: STROKE_HAIRLINE,
+            color: {
+              top: specularRimOf(paletteOf(this.themeName)),
+              left: hairlineOf(paletteOf(this.themeName)),
+              right: hairlineOf(paletteOf(this.themeName)),
+              bottom: hairlineOf(paletteOf(this.themeName)),
+            },
+          })
+          .shadow({
+            radius: shadowRadiusOf(paletteOf(this.themeName), 'pill'),
+            color: elevationColorOf(paletteOf(this.themeName), ELEV_RAISED),
+            offsetX: 0,
+            offsetY: SPACE_HAIR,
+          })
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .accessibilityText(i18nT('运行中…'))
+          .onClick(() => {
+            if (this.runningBgAndAgentCount() > 0) {
+              this.openPanels();
+            } else {
+              this.anim(() => {
+                this.showStatus = true;
+              });
+            }
+          })
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+        .padding({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XS, bottom: SPACE_XXS })
+      }
+
       // 加载失败且列表为空 ⇒ 明确提示 + 重试（网络/代理故障时界面必须自解释）
       if (this.rows.length === 0 && this.loadErr.length > 0) {
         Column({ space: 8 }) {
@@ -8377,18 +8435,30 @@ struct Index {
       }
       .width('100%')
       .constraintSize({ minHeight: 56 })
-      .padding({ left: SP_1, right: SP_1 })
-      // 输入面 = 语义面 `surface.input`；**静息 = 结构性发丝**（浅色系靠它立边），
-      // **聚焦才描边 `accent`**（⛔ 静息不描 accent）。圆角 = `RADIUS_CARD`（对齐样张 ①）。
+      .padding({ left: SPACE_XXS, right: SPACE_XXS, top: SPACE_XXS, bottom: SPACE_XXS })
+      // V4 悬浮指令坞（Floating Command Dock）：抬升圆角卡 + 1px 顶部镜面高光边 + 弥散柔影 + 底部留白
       .backgroundColor(surfaceFillOf(this.pal(), 'surface.input'))
-      .borderRadius(RADIUS_CARD)
+      .borderRadius(RADIUS_SHEET)
       // ⚡ 2026-10-20 丝滑动画：获焦时边框 accent 色缓动（与侧边栏搜索框聚焦动画同语义）
       .animation(animBase())
       .border({
         width: STROKE_HAIRLINE,
-        color: this.composerFocused ? this.pal().accent : hairlineOf(this.pal()),
+        color: this.composerFocused
+          ? this.pal().accent
+          : {
+              top: specularRimOf(paletteOf(this.themeName)),
+              left: hairlineOf(paletteOf(this.themeName)),
+              right: hairlineOf(paletteOf(this.themeName)),
+              bottom: hairlineOf(paletteOf(this.themeName)),
+            },
       })
-      .margin({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_2 })
+      .shadow({
+        radius: shadowRadiusOf(paletteOf(this.themeName), 'raised'),
+        color: elevationColorOf(paletteOf(this.themeName), ELEV_RAISED),
+        offsetX: 0,
+        offsetY: SPACE_HAIR,
+      })
+      .margin({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XS, bottom: SPACE_SM })
       .id('xbot-composer')
       // ⛔ 实测底部栏高度 ⇒ 供 `Toast` 让位（提示浮在输入框上方，不压住用户正在打的字）。
       .onAreaChange((oldArea: Area, newArea: Area) => {
@@ -9731,6 +9801,33 @@ struct Index {
    */
   private bgTasksSorted(): BgTask[] {
     return sortBgTasksActiveFirst(this.bgTasks);
+  }
+
+  /** 运行中的后台任务 + 子代理总数（用于决定灵动状态岛点击打开运行面板还是会话状态面板）。 */
+  private runningBgAndAgentCount(): number {
+    let n: number = 0;
+    for (let i = 0; i < this.bgTasks.length; i++) {
+      if (bgTaskRunning(this.bgTasks[i])) {
+        n++;
+      }
+    }
+    for (let i = 0; i < this.subagents.length; i++) {
+      if (this.subagents[i].running === true || this.subagents[i].status === 'running') {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  /** V4 顶部灵动状态岛文案（纯逻辑在 `core/panels.dynamicIslandLabel`；空闲返回空串隐藏）。 */
+  private dynamicIslandText(): string {
+    let runAgents: number = 0;
+    for (let i = 0; i < this.subagents.length; i++) {
+      if (this.subagents[i].running === true || this.subagents[i].status === 'running') {
+        runAgents++;
+      }
+    }
+    return dynamicIslandLabel(this.bgTasks, runAgents, this.busy, this.busyPhase, Date.now());
   }
 
   /**

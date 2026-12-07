@@ -243,41 +243,39 @@ export function withAccent(p: Palette, hex: string, isDark: boolean): Palette {
   return next;
 }
 
-/** 深空仪表盘（dark）：**单一紫色系** + 每级约 8% 的真实亮度阶梯。
- *  设计纪律：底色与主色同色相（紫），不再 navy 底配紫主色；
- *  accentSoft 走紫（原先的浅蓝 #93C5FD 是蓝紫打架的根源）；
- *  border 与 surfaceHi 必须区分（原先是同一个 #1F2937）。 */
+/** 黑曜石镜面暗黑（Obsidian Specular Dark · V4 Precision）：
+ *  `#090A0F` 深黑曜石画布 + `#131620`/`#181C28` 抬升卡片 + 钴蓝 `#3B82F6` 主色 +
+ *  翡翠 `#34D399` 成功 + 玫瑰 `#FB7185` 错误；顶部 1px 镜面高光边见 `Surfaces.specularRim`（`#1FFFFFFF`）。 */
 export function darkPalette(): Palette {
   const p: Palette = new Palette();
-  p.appBg = '#0B0B0E';        // L0 画布（最深）
-  p.surface = '#0E0E14';      // L1 面板
-  p.surfaceAlt = '#14141C';   // L2 卡片 / 胶囊
-  p.surfaceHi = '#1D1D28';    // L3 悬停 / 选中
-  p.textPrimary = '#EDEDF2';
-  p.textSecondary = '#9A9AAB';
-  p.textMuted = '#63636F';
-  p.foreground3 = '#4F4F4F';   // web dark --foreground-3（最弱一档）
-  p.accent = '#7C5CFF';       // 唯一主色（紫）
-  p.accentHover = '#8F73FF';
-  p.accentSoft = '#B9A7FF';   // 紫系浅色（次级图标/文字统一用它）
-  p.accentSoftFade = '#00B9A7FF';
-  p.accentDeep = '#2A1F5C';   // 轨道/底色填充
-  p.accentText = '#C9BCFF';
+  p.appBg = '#090A0F';        // L0 黑曜石画布（最深）
+  p.surface = '#131620';      // L1 面板 / 悬浮卡
+  p.surfaceAlt = '#181C28';   // L2 次级卡片 / 胶囊
+  p.surfaceHi = '#22283A';    // L3 悬停 / 选中
+  p.textPrimary = '#F1F5F9';
+  p.textSecondary = '#94A3B8';
+  p.textMuted = '#64748B';
+  p.foreground3 = '#475569';
+  p.accent = '#3B82F6';       // Cobalt 500
+  p.accentHover = '#60A5FA';
+  p.accentSoft = '#60A5FA';   // 钴蓝浅色（次级图标/文字）
+  p.accentSoftFade = '#0060A5FA';
+  p.accentDeep = '#172554';   // 轨道/徽标深钴底
+  p.accentText = '#BFDBFE';
   p.onAccent = '#FFFFFF';
-  p.bubbleUser = '#5B3FE0';
-  p.border = '#20202B';       // 发丝线（可见但安静）
-  p.borderStrong = '#2E2E3C';
-  p.success = '#3DD68C';
-  p.successText = '#86EFC4';
-  p.warn = '#E8B44A';
-  p.warnBg = '#241C0E';
-  p.dangerBg = '#B03A3A';
-  p.dangerText = '#FF7B7B';
-  // web dark `--status-*`（逐值对齐 index.css）
-  p.statusRunning = '#3388BB';
-  p.statusWaiting = '#E6A700';
-  p.statusIdle = '#858585';
-  p.statusError = '#F48771';
+  p.bubbleUser = '#2563EB';   // Cobalt 600（白字对比度 ≥ 5.1:1）
+  p.border = '#23293A';       // 发丝线（可见但克制）
+  p.borderStrong = '#333C54';
+  p.success = '#34D399';      // Emerald 400
+  p.successText = '#34D399';
+  p.warn = '#FBBF24';         // Amber 400
+  p.warnBg = '#291D0A';
+  p.dangerBg = '#BE123C';     // Rose 700
+  p.dangerText = '#FB7185';   // Rose 400
+  p.statusRunning = '#38BDF8';
+  p.statusWaiting = '#FBBF24';
+  p.statusIdle = '#64748B';
+  p.statusError = '#F43F5E';
   p.transparent = '#00000000';
   return p;
 }
@@ -1326,6 +1324,8 @@ export class Surfaces {
   sunken: string = '';
   /** 玻璃拟态面的基色（`Effects.glassBg` 的派生源，见 `glassBaseOf`）。 */
   glassBase: string = '';
+  /** 顶部 1px 镜面高光边（V4 Obsidian Specular Dark = 白 @12% `#1FFFFFFF`；浅色系回落 `hairline`）。 */
+  specularRim: string = '';
 }
 
 /**
@@ -1404,6 +1404,7 @@ function buildSurfaces(p: Palette): Surfaces {
   // 下沉内容面：**逐公式等价**于旧的"elev1 阴影色当底色"（同一公式 + 同一合成底 `surface`）
   s.sunken = compositeOver(legacyElev1Of(p), p.surface);
   s.glassBase = glassBaseOf(p);
+  s.specularRim = isLightPalette(p) ? s.hairline : alphaHex('#FFFFFF', 0.12);
   return s;
 }
 
@@ -1423,7 +1424,7 @@ export function surfacesOf(p: Palette): Surfaces {
 
 /** 面 token 是否完整（穷尽性守卫，与 `effectsComplete` 同一纪律）。 */
 export function surfacesComplete(s: Surfaces): boolean {
-  if (s.hairline.length === 0 || s.sunken.length === 0 || s.glassBase.length === 0) { return false; }
+  if (s.hairline.length === 0 || s.sunken.length === 0 || s.glassBase.length === 0 || s.specularRim.length === 0) { return false; }
   return true;
 }
 

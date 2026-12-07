@@ -26,7 +26,8 @@ import { BUBBLE, withAlpha } from '../core/bubble';
 import { R_LG, R_MD, SP_1, SP_2, SP_3, FS_CAPTION, FS_META } from '../core/tokens';
 import {
   ELEV_OVERLAY, GAP_PILL, INSET_PILL_Y, PILL_HALF_W, POPOVER_W, POPOVER_W_OVERFLOW, STROKE_HAIRLINE, structuralRuleOf,
-  PRESS_OPACITY, RADIUS_CARD, RADIUS_FULL, SPACE_HAIR, colorOf, elevationColorOf, surfaceFillOf, typeOf,
+  PRESS_OPACITY, RADIUS_CARD, RADIUS_FULL, SPACE_HAIR, SPACE_SM, SPACE_XS, SPACE_XXS,
+  colorOf, elevationColorOf, surfaceFillOf, typeOf,
 } from '../core/design';
 import { anchorsAt, COMPACTED_LABEL, compactionAnchors, splitMarker } from '../core/compaction';
 import { MarkdownView } from './MarkdownView';
@@ -34,6 +35,8 @@ import { GenuiPanelCard } from './GenuiPanelCard';
 import { genuiCardSubtitle, genuiCardTitle, genuiCode, genuiRenderable } from '../core/genui';
 import { ThinkingLine } from './ThinkingLine';
 import { ToolPill, statusColorOf } from './ToolVisual';
+import { timelineNodeKind, timelineRailColorOf } from '../core/toolvisual';
+import { extractDiffStats } from '../core/diffparse';
 import { SyntheticCard } from './SyntheticCard';
 import { LlmErrorNotice } from './LlmErrorNotice';
 import { isSyntheticToolName } from '../core/synthhints';
@@ -357,6 +360,30 @@ export struct IterBlocksView {
   /** `+N` 里被收起的工具（打开徽标时按需取它们各自迭代的详情）。 */
   private groupHidden(group: ToolProgress[]): ToolProgress[] {
     return pillView(group).hidden;
+  }
+
+  /** 多步工具组是否显示 1px 精密时间线轨道（≥2 枚工具时开启）。 */
+  private groupHasRail(group: ToolProgress[], it: HistoryIteration, gi: number): boolean {
+    return this.groupShownPills(group).length > 1 || this.badgeCount(group, it, gi) > 0;
+  }
+
+  /** 1px 精密时间线轨道的语义状态档（钴蓝运行中 / 翡翠成功 / 玫瑰红失败）。 */
+  private groupRailKind(group: ToolProgress[]): string {
+    const kinds: string[] = [];
+    for (let i = 0; i < group.length; i++) {
+      kinds.push(this.toolKind(group[i]));
+    }
+    return timelineNodeKind(kinds);
+  }
+
+  /** 编辑类工具 Diff 新增行数（>0 才在胶囊尾部展示 `+N`）。 */
+  private toolDiffAdds(t: ToolProgress): number {
+    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary).adds;
+  }
+
+  /** 编辑类工具 Diff 删除行数（>0 才在胶囊尾部展示 `-M`）。 */
+  private toolDiffDels(t: ToolProgress): number {
+    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary).dels;
   }
 
   /** 工具在 `it.tools` 里的**原始下标**（pill 唯一键的兜底）。 */
@@ -737,63 +764,83 @@ export struct IterBlocksView {
             })
           } else {
             if (this.groupShownPills(group).length > 0 || this.badgeCount(group, it, gi) > 0) {
-              Flex({ wrap: FlexWrap.Wrap }) {
-                ForEach(this.groupShownPills(group), (t: ToolProgress, ti: number) => {
-                  // 一律等宽（⛔ builder 体内不得声明局部量：ArkTS 10905209）
-                  this.ToolItem(it, t, this.origIndex(it, t), false)
-                }, (t: ToolProgress, ti: number) => `${this.toolKey(this.iters.turnID, it.iteration, t.name)}#${t.call_id !== undefined ? t.call_id : ''}#${this.origIndex(it, t)}`
-                  + `#${t.status !== undefined ? t.status : ''}#${t.gen_chars !== undefined ? t.gen_chars : 0}`)
-                  // ⛔ key 必须含 status/gen_chars（`tool-pill-key` 判据：否则 ForEach 复用旧节点
-                  //   ⇒ pending→running 不重绘、字数冻结）。"消失一瞬间"的**真因不是 key**，
-                  //   而是模型在分桶帧里把工具丢了（已修：`applyToolTicks` 同迭代内只增不减）。
-                if (this.groupHideCount(group) > 0) {
-                  Row() {
-                    if (this.overPending) {
-                      LoadingProgress()
-                        .width(BADGE_SPINNER)
-                        .height(BADGE_SPINNER)
-                        .color(this.pal().textSecondary)
-                    } else {
-                      Text(`+${this.badgeCount(group, it, gi)}`)
-                        .fontSize(FS_CAPTION)
-                        .fontColor(this.pal().textSecondary)
+              Stack({ alignContent: Alignment.TopStart }) {
+                Flex({ wrap: FlexWrap.Wrap }) {
+                  ForEach(this.groupShownPills(group), (t: ToolProgress, ti: number) => {
+                    // 一律等宽（⛔ builder 体内不得声明局部量：ArkTS 10905209）
+                    this.ToolItem(it, t, this.origIndex(it, t), false)
+                  }, (t: ToolProgress, ti: number) => `${this.toolKey(this.iters.turnID, it.iteration, t.name)}#${t.call_id !== undefined ? t.call_id : ''}#${this.origIndex(it, t)}`
+                    + `#${t.status !== undefined ? t.status : ''}#${t.gen_chars !== undefined ? t.gen_chars : 0}`)
+                    // ⛔ key 必须含 status/gen_chars（`tool-pill-key` 判据：否则 ForEach 复用旧节点
+                    //   ⇒ pending→running 不重绘、字数冻结）。"消失一瞬间"的**真因不是 key**，
+                    //   而是模型在分桶帧里把工具丢了（已修：`applyToolTicks` 同迭代内只增不减）。
+                  if (this.groupHideCount(group) > 0) {
+                    Row() {
+                      if (this.overPending) {
+                        LoadingProgress()
+                          .width(BADGE_SPINNER)
+                          .height(BADGE_SPINNER)
+                          .color(this.pal().textSecondary)
+                      } else {
+                        Text(`+${this.badgeCount(group, it, gi)}`)
+                          .fontSize(FS_CAPTION)
+                          .fontColor(this.pal().textSecondary)
+                      }
                     }
-                  }
-                    .padding({ left: SP_2, right: SP_2, top: INSET_PILL_Y, bottom: INSET_PILL_Y })
-                    .margin(GAP_PILL)
-                    .animation(animBase())
-                    .backgroundColor(this.overIter === it.iteration && this.overGroup === gi
-                      ? surfaceFillOf(this.pal(), 'surface.card') : this.pal().surfaceAlt)
-                    .borderRadius(R_LG)
-                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-                    .onClick(() => {
-                      this.toggleOverflow(it, gi, group);
-                    })                    .bindPopup(this.overIter === it.iteration && this.overGroup === gi, {
-                      builder: this.OverflowPopBody,
-                      placement: Placement.Bottom,
-                      enableArrow: false,
-                      mask: false,
-                      popupColor: surfaceFillOf(this.pal(), 'surface.overlay'),
-                      radius: RADIUS_CARD,
-                      shadow: { radius: shadowRadiusOf(this.pal(), 'overlay'), color: elevationColorOf(this.pal(), ELEV_OVERLAY), offsetX: 0, offsetY: 0 },
-                      width: POPOVER_W_OVERFLOW,
-                      // ⛔ **必须**配套 `onWillDismiss`（用户 2026-11-18：「新工具完成了它数字还是老的，
-                      //   我点开后才变对；点一下变一下、再点回来」）：点外部/按返回关闭时若不清 `overIter`，
-                      //   `badgeCount()` 会一直认为"浮层还开着"⇒ 数字永远取**冻结的 `overList.length`**。
-                      onWillDismiss: (action: DismissPopupAction) => {
-                        this.overIter = -1;
-                        this.overGroup = 0;
-                        this.overList = [];
-                        this.overPending = false;
-                      },
-                    })
+                      .padding({ left: SP_2, right: SP_2, top: INSET_PILL_Y, bottom: INSET_PILL_Y })
+                      .margin(GAP_PILL)
+                      .animation(animBase())
+                      .backgroundColor(this.overIter === it.iteration && this.overGroup === gi
+                        ? surfaceFillOf(this.pal(), 'surface.card') : this.pal().surfaceAlt)
+                      .borderRadius(R_LG)
+                      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                      .onClick(() => {
+                        this.toggleOverflow(it, gi, group);
+                      })                    .bindPopup(this.overIter === it.iteration && this.overGroup === gi, {
+                        builder: this.OverflowPopBody,
+                        placement: Placement.Bottom,
+                        enableArrow: false,
+                        mask: false,
+                        popupColor: surfaceFillOf(this.pal(), 'surface.overlay'),
+                        radius: RADIUS_CARD,
+                        shadow: { radius: shadowRadiusOf(this.pal(), 'overlay'), color: elevationColorOf(this.pal(), ELEV_OVERLAY), offsetX: 0, offsetY: 0 },
+                        width: POPOVER_W_OVERFLOW,
+                        // ⛔ **必须**配套 `onWillDismiss`（用户 2026-11-18：「新工具完成了它数字还是老的，
+                        //   我点开后才变对；点一下变一下、再点回来」）：点外部/按返回关闭时若不清 `overIter`，
+                        //   `badgeCount()` 会一直认为"浮层还开着"⇒ 数字永远取**冻结的 `overList.length`**。
+                        onWillDismiss: (action: DismissPopupAction) => {
+                          this.overIter = -1;
+                          this.overGroup = 0;
+                          this.overList = [];
+                          this.overPending = false;
+                        },
+                      })
 
+                  }
+                }
+                .width('100%')
+                .padding({ left: this.groupHasRail(group, it, gi) ? SPACE_SM : 0 })
+                .margin({ left: this.groupHasRail(group, it, gi) ? SPACE_XXS : 0 })
+                .border({
+                  width: { left: this.groupHasRail(group, it, gi) ? STROKE_HAIRLINE : 0 },
+                  color: { left: timelineRailColorOf(this.themeId()) },
+                })
+                .gesture(LongPressGesture().onAction(() => {
+                  this.onOpenToolsCtx(it.iteration);
+                }))
+
+                // V4 1px 精密时间线语义状态节点（多步工具组显示：钴蓝执行中 / 翡翠成功 / 玫瑰红失败）
+                if (this.groupHasRail(group, it, gi)) {
+                  Row()
+                    .width(SPACE_XXS + SPACE_HAIR)
+                    .height(SPACE_XXS + SPACE_HAIR)
+                    .borderRadius(RADIUS_FULL)
+                    .backgroundColor(statusColorOf(this.groupRailKind(group), this.themeId()))
+                    .margin({ left: SPACE_HAIR, top: SPACE_XS })
+                    .hitTestBehavior(HitTestMode.None)
                 }
               }
               .width('100%')
-              .gesture(LongPressGesture().onAction(() => {
-                this.onOpenToolsCtx(it.iteration);
-              }))
             }
           }
         }, (group: ToolProgress[], gi: number) => `grp#${this.iters.rowID}#${it.iteration}#${gi}`)
@@ -844,6 +891,8 @@ export struct IterBlocksView {
         labelSpans: this.toolLabelSpans(t),
         kind: this.toolKind(t),
         chip: this.toolChip(t),
+        diffAdds: this.toolDiffAdds(t),
+        diffDels: this.toolDiffDels(t),
         live: this.toolLive(t),
         selected: this.popKey.length > 0 && this.popKey === this.pillKeyOf(it, t, ti),
         pending: this.popPendingSlot.length > 0 && this.popPendingSlot === this.slotOf(it, ti),

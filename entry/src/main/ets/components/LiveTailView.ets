@@ -18,15 +18,17 @@ import { Palette, paletteOf, Effects, effectsOf, shadowRadiusOf } from '../core/
 import { BUBBLE } from '../core/bubble';
 import { R_MD, R_XL, R_LG, SP_1, SP_2, SP_5, FS_CAPTION } from '../core/tokens';
 import {
-  ELEV_OVERLAY, GAP_PILL, INSET_PILL_Y, POPOVER_W_OVERFLOW, PRESS_OPACITY, RADIUS_CARD, RADIUS_PILL,
-  SPACE_HAIR, SPACE_XXS, STROKE_RAIL, elevationColorOf, surfaceFillOf, SURFACE_CHIP, HIT_TARGET_MIN,
-  PILL_HALF_W,
+  ELEV_OVERLAY, GAP_PILL, INSET_PILL_Y, POPOVER_W_OVERFLOW, PRESS_OPACITY, RADIUS_CARD, RADIUS_FULL, RADIUS_PILL,
+  SPACE_HAIR, SPACE_SM, SPACE_XS, SPACE_XXS, STROKE_HAIRLINE, STROKE_RAIL, elevationColorOf, surfaceFillOf,
+  SURFACE_CHIP, HIT_TARGET_MIN, PILL_HALF_W,
 } from '../core/design';
 import { animBase } from './anim';
 import { MarkdownView } from './MarkdownView';
 import { ThinkingLine } from './ThinkingLine';
 import { AssistantOrb, ORB_MODE_THINKING, ORB_MODE_TOOL, ORB_MODE_SECONDARY } from './AssistantOrb';
 import { ToolPill, statusColorOf } from './ToolVisual';
+import { timelineNodeKind, timelineRailColorOf } from '../core/toolvisual';
+import { extractDiffStats } from '../core/diffparse';
 import { SyntheticCard } from './SyntheticCard';
 import { GenuiPanelCard } from './GenuiPanelCard';
 import { genuiCardSubtitle, genuiCardTitle, genuiCode, genuiRenderable } from '../core/genui';
@@ -329,6 +331,31 @@ return renderKind(t.status, t.exit_code, true);
   private toolLabelSpans(t: ToolProgress): AnsiSpan[] {
     const s: AnsiSpan[] | null = ansiSpansIfAny(this.labelText(t), ansiPaletteOf(this.pal()));
     return s !== null ? s : [];
+  }
+
+  /** live 多步工具是否显示 1px 精密时间线轨道（≥2 枚工具时开启）。 */
+  private liveHasRail(): boolean {
+    return this.shownList().length > 1 || this.badgeN() > 0;
+  }
+
+  /** live 1px 精密时间线节点语义档（钴蓝运行中 / 翡翠成功 / 玫瑰红失败）。 */
+  private liveRailKind(): string {
+    const list: ToolProgress[] = this.shownList();
+    const kinds: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      kinds.push(this.kind(list[i]));
+    }
+    return timelineNodeKind(kinds);
+  }
+
+  /** 编辑类工具 Diff 新增行数（>0 才在胶囊尾部展示 `+N`）。 */
+  private toolDiffAdds(t: ToolProgress): number {
+    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary).adds;
+  }
+
+  /** 编辑类工具 Diff 删除行数（>0 才在胶囊尾部展示 `-M`）。 */
+  private toolDiffDels(t: ToolProgress): number {
+    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary).dels;
   }
 
   aboutToAppear(): void {
@@ -781,97 +808,118 @@ return renderKind(t.status, t.exit_code, true);
           }, (t: ToolProgress) => `lt-syn#${t.name}#${t.call_id !== undefined ? t.call_id : ''}`)
           // ── 真工具：每工具一枚 pill；>8 枚时前 7 枚 + "+N"（对齐 web `MergedPills`）──
           if (this.shownList().length > 0 || this.badgeN() > 0) {
-            Flex({ wrap: FlexWrap.Wrap }) {
-              ForEach(this.shownList(), (t: ToolProgress, i: number) => {
-                // ── GenUI（`display_html`）⇒ **面板卡**（不是 pill）────────────────
-                //    面板是 LLM 生成的 TSX，原生不执行它（ArkTS 禁动态求值）；卡片给出
-                //    "面板存在"的可见性 + 一个入口 ⇒ 点开由 web **自己的** shareRenderer
-                //    在 ArkWeb 里渲染（依据见 `core/genui.ets` 头注释）。判据只此一处。
-                if (genuiRenderable(t)) {
-                  GenuiPanelCard({
-                    title: genuiCardTitle(t),
-                    subtitle: genuiCardSubtitle(t),
-                    code: genuiCode(t),
-                    live: this.live(t),
-                    theme: this.themeId(),
-                    onOpen: (code: string, title: string) => {
-                      this.onOpenGenui(code, title);
-                    },
-                    onShare: (code: string, title: string): Promise<string> => {
-                      return this.onShareGenui(code, title);
-                    },
-                  })
-                  .margin(GAP_PILL)
-                } else {
-                Stack() {
-                  // 与 committed 块**共用同一套 pill 视觉**（状态标记 + 名称 + 状态 chip）。
-                  // ⛔ 组件（@Prop 值变化通道）—— 带参 @Builder 会冻在第一帧（状态永不更新）。
-                  ToolPill({
-                    label: this.labelText(t),
-                    toolName: t.name,
-                    // live pill 也逐 span 上色（与 committed 侧同款 ⇒ live/committed 视觉一致）
-                    labelSpans: this.toolLabelSpans(t),
-                    kind: this.kind(t),
-                    chip: this.chip(t),
-                    live: this.live(t),
-                    selected: this.popIdx === i,
-                    theme: this.themeId(),
-                  })
-                }
-                // 硬约束宽度：生成中的 label 是**流式参数**（可能几百字符），
-                // 不给上限就会撑得比屏幕还长（真机铁证）
-                // 半宽**固定**（用户 2026-10-28：「一行可以放两个」）；**奇数额外的最后一枚占满
-                // 整行**，否则最后一行只剩左半枚（用户同日：「又有排版问题」）。
-                .width(PILL_HALF_W)
-                .margin(GAP_PILL)
-                .clip(true)
-                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-                .onClick(() => {
-                  // 点 pill **弹浮层**（对齐 web），再点同枚 = 关闭；先等详情取回再打开。
-                  const opening: boolean = this.popIdx !== i;
-                  this.popReqGen++;
-                  const myGen: number = this.popReqGen;
-                  if (!opening) {
-                    this.popIdx = -1;
-                    return;
-                  }
-                  this.onNeedDetail(this.iteration, t.name, t.iteration);
-                  this.onEnsureToolDetailAsync(this.iteration, t.name, t.iteration)
-                    .catch((): void => {
+            Stack({ alignContent: Alignment.TopStart }) {
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(this.shownList(), (t: ToolProgress, i: number) => {
+                  // ── GenUI（`display_html`）⇒ **面板卡**（不是 pill）────────────────
+                  //    面板是 LLM 生成的 TSX，原生不执行它（ArkTS 禁动态求值）；卡片给出
+                  //    "面板存在"的可见性 + 一个入口 ⇒ 点开由 web **自己的** shareRenderer
+                  //    在 ArkWeb 里渲染（依据见 `core/genui.ets` 头注释）。判据只此一处。
+                  if (genuiRenderable(t)) {
+                    GenuiPanelCard({
+                      title: genuiCardTitle(t),
+                      subtitle: genuiCardSubtitle(t),
+                      code: genuiCode(t),
+                      live: this.live(t),
+                      theme: this.themeId(),
+                      onOpen: (code: string, title: string) => {
+                        this.onOpenGenui(code, title);
+                      },
+                      onShare: (code: string, title: string): Promise<string> => {
+                        return this.onShareGenui(code, title);
+                      },
                     })
-                    .then((): void => {
-                      if (this.popReqGen !== myGen) {
-                        return;
-                      }
-                      this.popIdx = i;
-                    });
-                })
-                .bindPopup(this.popIdx === i, {
-                  builder: this.ToolPopBody,
-                  placement: Placement.Bottom,
-                  enableArrow: false,
-                  mask: false,
-                  // 浮层三件套走设计系统口径（C4 续）：面 = `surface.overlay`；圆角 = 语义档；柔影 = token。
-                  popupColor: surfaceFillOf(this.pal(), 'surface.overlay'),
-                  radius: RADIUS_CARD,
-                  shadow: { radius: shadowRadiusOf(this.pal(), 'overlay'), color: elevationColorOf(this.pal(), ELEV_OVERLAY), offsetX: 0, offsetY: 0 },
-                  width: POPOVER_W_OVERFLOW,
-                  onWillDismiss: (action: DismissPopupAction) => {
-                    this.popIdx = -1;
-                  },
-                })
-                .gesture(LongPressGesture().onAction(() => {
-                  this.onToolLongPress(t.name);
-                }))
+                    .margin(GAP_PILL)
+                  } else {
+                  Stack() {
+                    // 与 committed 块**共用同一套 pill 视觉**（状态标记 + 名称 + 状态 chip）。
+                    // ⛔ 组件（@Prop 值变化通道）—— 带参 @Builder 会冻在第一帧（状态永不更新）。
+                    ToolPill({
+                      label: this.labelText(t),
+                      toolName: t.name,
+                      // live pill 也逐 span 上色（与 committed 侧同款 ⇒ live/committed 视觉一致）
+                      labelSpans: this.toolLabelSpans(t),
+                      kind: this.kind(t),
+                      chip: this.chip(t),
+                      diffAdds: this.toolDiffAdds(t),
+                      diffDels: this.toolDiffDels(t),
+                      live: this.live(t),
+                      selected: this.popIdx === i,
+                      theme: this.themeId(),
+                    })
+                  }
+                  // 硬约束宽度：生成中的 label 是**流式参数**（可能几百字符），
+                  // 不给上限就会撑得比屏幕还长（真机铁证）
+                  // 半宽**固定**（用户 2026-10-28：「一行可以放两个」）；**奇数额外的最后一枚占满
+                  // 整行**，否则最后一行只剩左半枚（用户同日：「又有排版问题」）。
+                  .width(PILL_HALF_W)
+                  .margin(GAP_PILL)
+                  .clip(true)
+                  .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                  .onClick(() => {
+                    // 点 pill **弹浮层**（对齐 web），再点同枚 = 关闭；先等详情取回再打开。
+                    const opening: boolean = this.popIdx !== i;
+                    this.popReqGen++;
+                    const myGen: number = this.popReqGen;
+                    if (!opening) {
+                      this.popIdx = -1;
+                      return;
+                    }
+                    this.onNeedDetail(this.iteration, t.name, t.iteration);
+                    this.onEnsureToolDetailAsync(this.iteration, t.name, t.iteration)
+                      .catch((): void => {
+                      })
+                      .then((): void => {
+                        if (this.popReqGen !== myGen) {
+                          return;
+                        }
+                        this.popIdx = i;
+                      });
+                  })
+                  .bindPopup(this.popIdx === i, {
+                    builder: this.ToolPopBody,
+                    placement: Placement.Bottom,
+                    enableArrow: false,
+                    mask: false,
+                    // 浮层三件套走设计系统口径（C4 续）：面 = `surface.overlay`；圆角 = 语义档；柔影 = token。
+                    popupColor: surfaceFillOf(this.pal(), 'surface.overlay'),
+                    radius: RADIUS_CARD,
+                    shadow: { radius: shadowRadiusOf(this.pal(), 'overlay'), color: elevationColorOf(this.pal(), ELEV_OVERLAY), offsetX: 0, offsetY: 0 },
+                    width: POPOVER_W_OVERFLOW,
+                    onWillDismiss: (action: DismissPopupAction) => {
+                      this.popIdx = -1;
+                    },
+                  })
+                  .gesture(LongPressGesture().onAction(() => {
+                    this.onToolLongPress(t.name);
+                  }))
+                  }
+                }, (t: ToolProgress, i: number) => `lt-${i}#${t.name}#${t.call_id !== undefined ? t.call_id : ''}`
+                  // ⛔ key 必须含**会变的可见内容**（`status` + `gen_chars`）：`ForEach` 对同 key
+                  //    条目不重跑 item builder，`ToolPill` 的 `@Prop` 永远停在创建那一刻 ⇒ chip
+                  //    文字冻结（2026-10-16 用户亲报「生成中 x 字不更新」）。
+                  + `#${t.status !== undefined ? t.status : ''}#${t.gen_chars !== undefined ? t.gen_chars : 0}`)
+                  // ⛔ key 必须含 status/gen_chars（否则 ForEach 复用旧节点 ⇒ 状态/字数不更新）
+                if (this.badgeN() > 0) {
+                  this.OverflowBadge()
                 }
-              }, (t: ToolProgress, i: number) => `lt-${i}#${t.name}#${t.call_id !== undefined ? t.call_id : ''}`
-                // ⛔ key 必须含**会变的可见内容**（`status` + `gen_chars`）：`ForEach` 对同 key
-                //    条目不重跑 item builder，`ToolPill` 的 `@Prop` 永远停在创建那一刻 ⇒ chip
-                //    文字冻结（2026-10-16 用户亲报「生成中 x 字不更新」）。
-                + `#${t.status !== undefined ? t.status : ''}#${t.gen_chars !== undefined ? t.gen_chars : 0}`)
-                // ⛔ key 必须含 status/gen_chars（否则 ForEach 复用旧节点 ⇒ 状态/字数不更新）
-              if (this.badgeN() > 0) {
-                this.OverflowBadge()
+              }
+              .width('100%')
+              .padding({ left: this.liveHasRail() ? SPACE_SM : 0 })
+              .margin({ left: this.liveHasRail() ? SPACE_XXS : 0 })
+              .border({
+                width: { left: this.liveHasRail() ? STROKE_HAIRLINE : 0 },
+                color: { left: timelineRailColorOf(this.themeId()) },
+              })
+
+              if (this.liveHasRail()) {
+                Row()
+                  .width(SPACE_XXS + SPACE_HAIR)
+                  .height(SPACE_XXS + SPACE_HAIR)
+                  .borderRadius(RADIUS_FULL)
+                  .backgroundColor(statusColorOf(this.liveRailKind(), this.themeId()))
+                  .margin({ left: SPACE_HAIR, top: SPACE_XS })
+                  .hitTestBehavior(HitTestMode.None)
               }
             }
             .width('100%')

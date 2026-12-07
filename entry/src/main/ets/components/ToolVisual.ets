@@ -25,7 +25,7 @@
  */
 import {
   ICON_SM, INSET_CHIP_X, INSET_CHIP_Y, INSET_PILL_X, INSET_PILL_Y, MARKER_GLYPH, MARKER_GLYPH_DASHED,
-  MARKER_SPINNER, RADIUS_CHIP, RADIUS_PILL, SPACE_XXS, STROKE_HAIRLINE, TYPE_CHIP,
+  MARKER_SPINNER, RADIUS_CHIP, RADIUS_PILL, SPACE_HAIR, SPACE_XXS, STROKE_HAIRLINE, TYPE_CHIP,
   colorOf, insetHairlineOf, surfaceFillOf, typeOf,
 } from '../core/design';
 import { ST_DONE, ST_ERROR } from '../core/toolstatus';
@@ -62,6 +62,10 @@ export struct ToolPill {
   @Prop kind: string = ST_DONE;
   /** 状态 chip 文案（空 = 不渲染 —— 成功态安静）。 */
   @Prop chip: string = '';
+  /** Diff 新增行数（>0 时在胶囊尾部以翡翠绿 `+N` 紧凑展示）。 */
+  @Prop diffAdds: number = 0;
+  /** Diff 删除行数（>0 时在胶囊尾部以玫瑰红 `-M` 紧凑展示）。 */
+  @Prop diffDels: number = 0;
   /** 是否"在飞"（运行/生成中）—— 决定扫光/柔影（**由调用方用 `isInFlight` 判好**）。 */
   @Prop live: boolean = false;
   /** 是否是当前打开浮层的那一枚（提亮一档）。 */
@@ -196,6 +200,35 @@ export struct ToolPill {
           .height(typeOf(TYPE_CHIP).size + 4)
           .color(coreStatusColorOf(this.kind, this.themeId()))
           .margin({ left: SPACE_XXS })
+          .flexShrink(0)
+      }
+
+      if (this.diffAdds > 0) {
+        Text(`+${this.diffAdds}`)
+          .fontSize(typeOf(TYPE_CHIP).size)
+          .fontWeight(FontWeight.Medium)
+          .fontFamily('monospace')
+          .fontColor(colorOf(paletteOf(this.themeId()), 'successText'))
+          .backgroundColor(chipBgOf(this.kind, this.selected, this.themeId()))
+          .padding({ left: INSET_CHIP_X, right: INSET_CHIP_X, top: INSET_CHIP_Y, bottom: INSET_CHIP_Y })
+          .borderRadius(RADIUS_CHIP)
+          .margin({ left: SPACE_XXS })
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(0)
+      }
+      if (this.diffDels > 0) {
+        Text(`-${this.diffDels}`)
+          .fontSize(typeOf(TYPE_CHIP).size)
+          .fontWeight(FontWeight.Medium)
+          .fontFamily('monospace')
+          .fontColor(colorOf(paletteOf(this.themeId()), 'dangerText'))
+          .backgroundColor(chipBgOf(this.kind, this.selected, this.themeId()))
+          .padding({ left: INSET_CHIP_X, right: INSET_CHIP_X, top: INSET_CHIP_Y, bottom: INSET_CHIP_Y })
+          .borderRadius(RADIUS_CHIP)
+          .margin({ left: SPACE_HAIR })
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .flexShrink(0)
       }
 
