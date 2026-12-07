@@ -98,6 +98,23 @@ eq('hunk marker 含 @@', h2.marker, '@@ -1,3 +1,3 @@');
 eq('hunk 尾注抽出', h2.rest, 'function foo()');
 eq('无 @@ 时整体作 marker', splitHunk('plain line').marker, 'plain line');
 
+// ── Markdown 内部 ``` 不截断 + 绝对路径前导 / 还原 + 结构化 JSON diff ──────────
+const mdHints = '```diff\n--- a/home/smith/docs/README.md\n+++ b/home/smith/docs/README.md\n@@ -1,2 +1,4 @@\n ```bash\n+echo ok\n ```\n```';
+const mdFiles = parseUnifiedDiff(extractDiffSource(mdHints));
+eq('Markdown 内部 ``` 不截断 diff', mdFiles.length, 1);
+eq('Markdown diff 保留 +echo ok', mdFiles[0].adds, 1);
+eq('绝对路径前导 / 自动还原', mdFiles[0].path, '/home/smith/docs/README.md');
+
+const jsonHints = JSON.stringify({
+  kind: 'diff',
+  diff: '--- a/opt/custom/guide.md\n+++ b/opt/custom/guide.md\n@@ -1,1 +1,2 @@\n ```\n+hi\n',
+  files: ['/opt/custom/guide.md'],
+});
+eq('结构化 JSON diff 被 hasDiffBody 识别', hasDiffBody(jsonHints), true);
+const jsonFiles = parseUnifiedDiff(extractDiffSource(jsonHints), ['/opt/custom/guide.md']);
+eq('结构化 JSON diff 路径精确保留', jsonFiles[0].path, '/opt/custom/guide.md');
+eq('结构化 JSON diff 增行统计正确', jsonFiles[0].adds, 1);
+
 console.log(`  diffparse: ${pass} passed, ${fail} failed`);
 process.exit(fail > 0 ? 1 : 0);
 

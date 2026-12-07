@@ -29,7 +29,7 @@ import {
 } from '../core/highlight';
 import {
   DIFF_ADD, DIFF_CTX, DIFF_DEL, DIFF_HUNK, DiffFile, DiffLine, HunkParts,
-  extractDiffSource, hasDiffBody, parseUnifiedDiff, splitHunk,
+  extractDiffSource, hasDiffBody, parseStructuredDiffHints, parseUnifiedDiff, splitHunk,
 } from '../core/diffparse';
 import { animBase } from './anim';
 import { t as i18nT } from '../core/i18n';
@@ -175,11 +175,13 @@ export function toolDetailVM(t: ToolProgress | undefined, statusColor: string, s
   if (t === undefined) { return vm; }
   vm.title = t.label !== undefined && t.label.length > 0 ? t.label : t.name;
   vm.summary = t.summary !== undefined ? t.summary : '';
-  vm.args = t.args !== undefined && t.args.length > 0 ? prettyJson(t.args) : '';
-  vm.detail = t.detail !== undefined ? t.detail : '';
-  // `tool_hints` 里带 ```diff 围栏（FileCreate/FileReplace）；抽出来交给 diff 渲染
+  // `tool_hints` 里带 ```diff 围栏或结构化 JSON diff（ApplyPatch/FileCreate/FileReplace）
   const hints: string = t.tool_hints !== undefined ? t.tool_hints : '';
   vm.hints = hints;
+  vm.args = t.args !== undefined && t.args.length > 0 && !(t.name === 'ApplyPatch' && hasDiffBody(hints))
+    ? prettyJson(t.args)
+    : '';
+  vm.detail = t.detail !== undefined ? t.detail : '';
   // 文件类工具：抽 `path`/`content`，按**文件语言**高亮内容（用户 2026-10-10：「filecreate 也要高亮」）
   const rawArgs: string = t.args !== undefined ? t.args : '';
   if (isFileTool(t.name) || rawArgs.indexOf('"content"') >= 0) {
@@ -645,7 +647,12 @@ export struct ToolPopoverCard {
       this.SectionHead('改动', this.vm.hints, 'diff')
       Scroll() {
         Column({ space: SP_2 }) {
-          ForEach(parseUnifiedDiff(extractDiffSource(this.vm.hints)), (f: DiffFile, fi: number) => {
+          ForEach(
+            parseUnifiedDiff(
+              extractDiffSource(this.vm.hints),
+              parseStructuredDiffHints(this.vm.hints)?.files
+            ),
+            (f: DiffFile, fi: number) => {
             this.DiffFileCard(f)
           }, (f: DiffFile, fi: number) => `f${fi}`)
         }

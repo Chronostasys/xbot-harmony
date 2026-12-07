@@ -36,16 +36,61 @@ export class DiffFile {
   dels: number = 0;
 }
 
+interface StructuredDiffHintJson {
+  kind?: string;
+  diff?: string;
+  files?: string[];
+}
+
+export class StructuredDiffHints {
+  diff: string = '';
+  files: string[] = [];
+}
+
+/** 解析结构化 JSON diff hints (`{"kind":"diff","diff":"...","files":[...]}`)。 */
+export function parseStructuredDiffHints(hints: string): StructuredDiffHints | null {
+  const trimmed: string = hints.trim();
+  if (!startsWith(trimmed, '{')) { return null; }
+  try {
+    const parsed: StructuredDiffHintJson = JSON.parse(trimmed) as StructuredDiffHintJson;
+    if (parsed.kind === 'diff' && typeof parsed.diff === 'string') {
+      const out: StructuredDiffHints = new StructuredDiffHints();
+      out.diff = parsed.diff;
+      if (Array.isArray(parsed.files)) {
+        for (let i = 0; i < parsed.files.length; i++) {
+          const item: string = parsed.files[i];
+          if (typeof item === 'string' && item.trim().length > 0) {
+            out.files.push(item.trim());
+          }
+        }
+      }
+      return out;
+    }
+  } catch {
+    // 非 JSON，走旧版 Markdown 围栏解析
+  }
+  return null;
+}
+
 /**
  * 从 ToolHints 里抽出 diff 源。
- * ToolHints 格式为 `"```diff\n<diff>\n```"`（见服务端 `engine_run_tools.go`）；
- * 非围栏输入按裸 diff 文本处理。
+ * 优先解析结构化 JSON (`{"kind":"diff","diff":"...","files":[...]}`)，
+ * 兼容旧版 `"```diff\n<diff>\n```"`（取最外层闭合围栏，防止 Markdown 内部代码块截断）。
  */
 export function extractDiffSource(hints: string): string {
-  const re: RegExp = /```diff\n([\s\S]*?)```/;
-  const m: RegExpExecArray | null = re.exec(hints);
-  if (m !== null && m.length > 1 && m[1] !== undefined) {
-    return m[1];
+  const structured: StructuredDiffHints | null = parseStructuredDiffHints(hints);
+  if (structured !== null) {
+    return structured.diff;
+  }
+  const openTag: string = '```diff\n';
+  const openIdx: number = hints.indexOf(openTag);
+  if (openIdx >= 0) {
+    const start: number = openIdx + openTag.length;
+    const trimmedEnd: string = hints.trimEnd();
+    if (trimmedEnd.length >= start + 3 && trimmedEnd.substring(trimmedEnd.length - 3) === '```') {
+      return trimmedEnd.substring(start, trimmedEnd.length - 3);
+    }
+    return hints.substring(start);
   }
   return hints;
 }
@@ -62,8 +107,33 @@ function startsWith(s: string, p: string): boolean {
   return s.length >= p.length && s.substring(0, p.length) === p;
 }
 
+const UNIX_ROOT_PREFIX_RE: RegExp = /^(?:home|Users|etc|opt|var|tmp|usr|root|srv|nvme|mnt|data)\//;
+
+function stripLeadingSlashes(s: string): string {
+  let i: number = 0;
+  while (i < s.length && s.charAt(i) === '/') { i++; }
+  return s.substring(i);
+}
+
+/** 还原后端 `computeUnifiedDiff` 去掉的前导 `/`（`b/home/...` → `/home/...`）。 */
+export function normalizeDiffPath(rawPath: string, knownPaths?: string[]): string {
+  let p: string = rawPath.trim();
+  if (startsWith(p, 'b/')) { p = p.substring(2); }
+  if (p.length === 0 || startsWith(p, '/')) { return p; }
+  if (knownPaths !== undefined) {
+    for (let i = 0; i < knownPaths.length; i++) {
+      const kp: string = knownPaths[i];
+      if (startsWith(kp, '/') && stripLeadingSlashes(kp) === p) {
+        return kp;
+      }
+    }
+  }
+  if (UNIX_ROOT_PREFIX_RE.test(p)) { return '/' + p; }
+  return p;
+}
+
 /** 解析 unified diff ⇒ 逐文件分组。 */
-export function parseUnifiedDiff(diff: string): DiffFile[] {
+export function parseUnifiedDiff(diff: string, knownPaths?: string[]): DiffFile[] {
   const files: DiffFile[] = [];
   let current: DiffFile | null = null;
   let oldLine: number = 0;
@@ -85,9 +155,8 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
     const line: string = raw[i];
 
     if (startsWith(line, '+++ ')) {
-      // 新文件段开始 —— 路径取 `+++ b/path` 去掉 `b/`
-      let p: string = line.substring(4).trim();
-      if (startsWith(p, 'b/')) { p = p.substring(2); }
+      // 新文件段开始 —— 路径取 `+++ b/path` 去掉 `b/` 并还原绝对路径前导 `/`
+      const p: string = normalizeDiffPath(line.substring(4), knownPaths);
       current = new DiffFile();
       current.path = p;
       files.push(current);
