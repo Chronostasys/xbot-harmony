@@ -9,8 +9,17 @@
  *     图下**一行 caption**（alt 截断 + "Open original" 外链 + 关闭）。
  *   · `src/components/file/ImagePreview.tsx`：文件面板里的"点图放大"（走 Dialog）。
  *   ⇒ 本组件对齐"**点开全屏 + 点遮罩关 + 工具栏**"，并按本仓设计系统落面/发丝/柔影/字型。
- *   ⚠️ **原生补充**（web 没有的）：双指缩放 / 双击 1↔2.5 / 放大后单指平移（判据在 `core/imgops.ets`）
- *      + **下滑关闭**（`shouldDismissBySwipe`，仅在未放大时生效）。
+ *   ⚠️ **原生补充**（web 没有的）：双指缩放 / 双击 1↔2.5 / 放大后单指平移 + 松手惯性
+ *      （判据全在 `core/imgops.ets`）+ **下滑关闭**（`shouldDismissBySwipe`，仅在未放大时生效）。
+ *
+ * ── 2026-11-26 用户 P1：「点开图片放大后，永远居中导致没法看边缘细节」────────────────
+ *   两层真根因（都不是"手感"问题，是算术坏的）：
+ *   ① 平移边界恒为 0 —— `imgW/imgH` 只有声明、**从未赋值**（恒 0）⇒ `panLimit` 恒 0；
+ *   ② 缩放恒绕**视口中心** —— 越放大，想看的边缘越跑出屏。
+ *   ⇒ 现在：`fitContain` 取 Contain 的真实显示尺寸当边界（`PixelMap.getImageInfoSync()` 喂像素）；
+ *   `applyZoom` 做**锚点缩放**（双指 = 捏合中心、双击 = 双击点，手指按住哪哪不动）；
+ *   `flingTarget` 给松手惯性（看大图边缘不必反复抓-拖-放）。手势挂在**未变换的** `Stack` 上，
+ *   这样手势坐标就是视口坐标，与锚点口径一致。
  *
  * ── ⛔ 四条硬纪律（每条都有门禁可查）─────────────────────────────────────────────
  *   1. **可见性 = 页面状态的函数**：本组件**不持有**显隐 flag（挂载由页面 `if (pixel !== null || busy)` 定）
@@ -31,9 +40,10 @@ import {
   PRESS_OPACITY, RADIUS_CARD, SPACE_SM, SPACE_XS, STROKE_HAIRLINE,
   colorOf, hairlineOf, surfaceFillOf, typeOf, ICON_LG, HIT_TARGET_MIN } from '../core/design';
 import {
-  clampOffset, clampScale, isZoomed, nextZoom, panLimit, scaleText, shouldDismissBySwipe,
+  FitSize, ZoomState, applyZoom, clampOffset, fitContain, flingMoved, flingTarget,
+  isZoomed, nextZoom, panLimit, scaleText, shouldDismissBySwipe,
 } from '../core/imgops';
-import { lightboxTransition } from './anim';
+import { animEaseOut, lightboxTransition } from './anim';
 import { t as i18nT } from '../core/i18n';
 
 /** 工具栏/说明的字型角色（`docs/DESIGN-SYSTEM.md §12` 合法表内）。 */
@@ -72,6 +82,13 @@ export struct Lightbox {
   // ── 视口 / 图片尺寸（平移边界要用；`onAreaChange` 与页面解码结果喂进来）──
   @State private viewW: number = 0;
   @State private viewH: number = 0;
+  /**
+   * 图像**固有像素**尺寸（`PixelMap.getImageInfoSync()` 在 `aboutToAppear` 取）。
+   *
+   * ⛔ 曾经只有声明、**从未赋值**（恒 0）⇒ `panLimit(zoom, viewW, 0)` 恒 0 ⇒ `clampOffset` 恒 0
+   *   ⇒ `tx/ty` 永远为 0 ⇒ **放大后一拖就回中、边缘细节永远看不到**（用户 2026-11-26 亲报）。
+   *   平移边界必须用 `fitContain(imgW, imgH, viewW, viewH)` 的**显示尺寸**，不是像素尺寸。
+   */
   private imgW: number = 0;
   private imgH: number = 0;
   // ── 手势状态（**组件内部**：缩放/平移是视图瞬态，页面不该关心）──
@@ -82,10 +99,11 @@ export struct Lightbox {
   @State private tx: number = 0;
   @State private ty: number = 0;
   @State private dragY: number = 0;
+  /** 双指起手时的缩放（`PinchGesture.scale` 是**相对本次手势**的倍数 ⇒ 必须乘在基准上）。 */
   private baseScale: number = 1;
+  /** 单指起手时的位移（`PanGesture.offsetX/Y` 同理是相对量）。 */
   private baseX: number = 0;
   private baseY: number = 0;
-  private dragging: boolean = false;
 
   private pal(): Palette {
     return paletteOf(this.theme);
@@ -96,6 +114,31 @@ export struct Lightbox {
     return shadowLayersOf(this.pal(), 'overlay');
   }
 
+  /** 图在 `objectFit:Contain` 下的**显示尺寸**（平移边界的唯一口径）。 */
+  private fit(): FitSize {
+    return fitContain(this.imgW, this.imgH, this.viewW, this.viewH);
+  }
+
+  /** 把当前 zoom/tx/ty **按当前视口重新夹取**（视口变了 —— 转屏/键盘/工具栏换行 —— 必须回收）。 */
+  private clampPan(): void {
+    const f: FitSize = this.fit();
+    this.tx = clampOffset(this.tx, panLimit(this.zoom, this.viewW, f.w));
+    this.ty = clampOffset(this.ty, panLimit(this.zoom, this.viewH, f.h));
+  }
+
+  /**
+   * 缩放的**唯一出口**（双指 / 双击都走它）：夹取 + 锚点定位 + 边界归一。
+   *
+   * 锚点 = 相对**视口中心**的偏移（vp）：`0,0` = 正中（旧行为），正数往右/下。
+   */
+  private applyZoomTo(target: number, anchorX: number, anchorY: number): void {
+    const cur: ZoomState = { zoom: this.zoom, tx: this.tx, ty: this.ty };
+    const next: ZoomState = applyZoom(cur, target, anchorX, anchorY, this.fit(), this.viewW, this.viewH);
+    this.zoom = next.zoom;
+    this.tx = next.tx;
+    this.ty = next.ty;
+  }
+
   /** 复位（双击回 1 / 点"复位" / 关闭前）—— 单一出口。 */
   private resetView(): void {
     this.zoom = 1;
@@ -104,9 +147,30 @@ export struct Lightbox {
     this.dragY = 0;
   }
 
+  /** 带动画复位：双击回 1 / 点「复位」时"缩回去"，而不是瞬跳（时长/曲线走底座工厂）。 */
+  private resetViewAnimated(): void {
+    animateTo(animEaseOut(), () => {
+      this.resetView();
+    });
+  }
+
   aboutToAppear(): void {
     // 每次挂载都是"干净的一份"（对齐旧实现的"下次打开是干净的"）。
     this.resetView();
+    // 固有像素尺寸：平移边界的唯一来源。取不到 ⇒ 退化为"不可平移"（不给错误边界），
+    // 缩放/双击/关闭/保存都不受影响。
+    this.imgW = 0;
+    this.imgH = 0;
+    if (this.pixel !== null) {
+      try {
+        const info: image.ImageInfo = this.pixel.getImageInfoSync();
+        this.imgW = Number(info.size.width);
+        this.imgH = Number(info.size.height);
+      } catch (err) {
+        this.imgW = 0;
+        this.imgH = 0;
+      }
+    }
   }
 
   @Builder
@@ -133,7 +197,7 @@ export struct Lightbox {
           // 按下反馈（统一口径：值取 `PRESS_OPACITY`；判据 = `interactive_feedback` ⑤/⑥/⑦）。
           .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
           .onClick(() => {
-            this.resetView();
+            this.resetViewAnimated();
           })
       }
       // 保存到相册：走系统安全组件（SaveButton）—— 用户授权后才有写权限 ⇒ 不申请相册写权限、不静默失败。
@@ -193,6 +257,10 @@ export struct Lightbox {
       .layoutWeight(1)
       .justifyContent(FlexAlign.Center)
     } else if (this.pixel !== null) {
+      // ⛔ 手势挂在**未变换的** `Stack` 上，`.scale()/.translate()` 只挂在 `Image` 上。
+      //   原因：手势坐标（`pinchCenterX` / `fingerList[0].localX` / `offsetX`）必须是**视口坐标**
+      //   才对得上 `zoomAnchor` 的锚点口径；挂到被缩放/平移的元素上，同一根手指的落点会随
+      //   变换而读出不同坐标 ⇒ 锚点漂移、拖动跟进速度也不对。
       Stack() {
         Image(this.pixel)
           .objectFit(ImageFit.Contain)
@@ -200,63 +268,79 @@ export struct Lightbox {
           .height('100%')
           .scale({ x: this.zoom, y: this.zoom })
           .translate({ x: this.tx, y: this.ty })
-          .gesture(
-            GestureGroup(GestureMode.Parallel,
-              // 双指缩放：以手势开始时的缩放为基准（否则指数级失控）
-              PinchGesture({ fingers: 2 })
-                .onActionStart(() => {
-                  this.baseScale = this.zoom;
-                })
-                .onActionUpdate((e: GestureEvent) => {
-                  this.zoom = clampScale(this.baseScale * e.scale);
-                  if (!isZoomed(this.zoom)) {
-                    this.tx = 0;
-                    this.ty = 0;
-                  }
-                }),
-              // 单指拖动：**未放大 = 下滑关闭**（阈值判据在 core/imgops）；**放大 = 平移**（按倍数夹取）。
-              PanGesture({ fingers: 1 })
-                .onActionStart(() => {
-                  this.dragging = true;
-                  this.baseX = this.tx;
-                  this.baseY = this.ty;
-                })
-                .onActionUpdate((e: GestureEvent) => {
-                  if (!isZoomed(this.zoom)) {
-                    this.dragY = Math.max(0, e.offsetY);   // 只认向下
-                    return;
-                  }
-                  const limX: number = panLimit(this.zoom, this.viewW, this.imgW);
-                  const limY: number = panLimit(this.zoom, this.viewH, this.imgH);
-                  this.tx = clampOffset(this.baseX + e.offsetX, limX);
-                  this.ty = clampOffset(this.baseY + e.offsetY, limY);
-                })
-                .onActionEnd(() => {
-                  this.dragging = false;
-                  if (shouldDismissBySwipe(this.dragY, this.viewH, this.zoom)) {
-                    this.onClose();
-                    return;
-                  }
-                  this.dragY = 0;   // 未达阈值 ⇒ 弹回
-                }),
-              // 双击：1 ↔ 2.5
-              TapGesture({ count: 2 })
-                .onAction(() => {
-                  this.zoom = nextZoom(this.zoom);
-                  if (!isZoomed(this.zoom)) {
-                    this.tx = 0;
-                    this.ty = 0;
-                  }
-                })
-            )
-          )
       }
       .layoutWeight(1)
       .width('100%')
       .clip(true)
+      .gesture(
+        GestureGroup(GestureMode.Parallel,
+          // 双指缩放：以**捏合中心**为锚点（旧实现恒绕视口中心 ⇒ 越放大越看不到边缘）
+          PinchGesture({ fingers: 2 })
+            .onActionStart(() => {
+              this.baseScale = this.zoom;
+            })
+            .onActionUpdate((e: GestureEvent) => {
+              // `e.scale` 是**相对本次手势**的倍数 ⇒ 必须乘在起手时的基准上（否则指数级失控）
+              this.applyZoomTo(this.baseScale * e.scale,
+                e.pinchCenterX - this.viewW / 2, e.pinchCenterY - this.viewH / 2);
+            }),
+          // 单指拖动：**未放大 = 下滑关闭**（阈值判据在 core/imgops）；
+          // **放大 = 平移**（边界 = `fitContain` 的显示尺寸，⛔ 不是像素尺寸）
+          PanGesture({ fingers: 1 })
+            .onActionStart(() => {
+              this.baseX = this.tx;
+              this.baseY = this.ty;
+            })
+            .onActionUpdate((e: GestureEvent) => {
+              if (!isZoomed(this.zoom)) {
+                this.dragY = Math.max(0, e.offsetY);   // 只认向下
+                return;
+              }
+              const f: FitSize = this.fit();
+              this.tx = clampOffset(this.baseX + e.offsetX, panLimit(this.zoom, this.viewW, f.w));
+              this.ty = clampOffset(this.baseY + e.offsetY, panLimit(this.zoom, this.viewH, f.h));
+            })
+            .onActionEnd((e: GestureEvent) => {
+              if (shouldDismissBySwipe(this.dragY, this.viewH, this.zoom)) {
+                this.onClose();
+                return;
+              }
+              this.dragY = 0;   // 未达阈值 ⇒ 弹回
+              if (!isZoomed(this.zoom)) {
+                return;
+              }
+              // 惯性：看大图边缘时不用反复"抓-拖-放"（速度 × 投影窗，再夹进边界）
+              const f: FitSize = this.fit();
+              const nx: number = flingTarget(this.tx, e.velocityX, panLimit(this.zoom, this.viewW, f.w));
+              const ny: number = flingTarget(this.ty, e.velocityY, panLimit(this.zoom, this.viewH, f.h));
+              if (!flingMoved(this.tx, nx) && !flingMoved(this.ty, ny)) {
+                return;
+              }
+              animateTo(animEaseOut(), () => {
+                this.tx = nx;
+                this.ty = ny;
+              });
+            }),
+          // 双击：1 ↔ 2.5，且**放大到双击点**（旧实现恒放大正中 ⇒ 想看边缘还得再拖）
+          TapGesture({ count: 2 })
+            .onAction((e: GestureEvent) => {
+              const target: number = nextZoom(this.zoom);
+              if (!isZoomed(target)) {
+                this.resetViewAnimated();
+                return;
+              }
+              const finger: FingerInfo | undefined = e.fingerList.length > 0 ? e.fingerList[0] : undefined;
+              this.applyZoomTo(target,
+                finger !== undefined ? finger.localX - this.viewW / 2 : 0,
+                finger !== undefined ? finger.localY - this.viewH / 2 : 0);
+            })
+        )
+      )
       .onAreaChange((oldArea: Area, newArea: Area) => {
         this.viewW = Number(newArea.width);
         this.viewH = Number(newArea.height);
+        // 视口变了（转屏 / 工具栏换行）⇒ 旧位移可能越界，按新边界回收
+        this.clampPan();
       })
     }
   }

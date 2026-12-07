@@ -96,11 +96,31 @@ function stripComments(src: string): string {
   ok('② ⛔ 无裸调色板字段（`this.pal().surface|border|appBg|textXxx` 之类一律不许 —— 必须经口径）',
     oc.indexOf('this.pal().') < 0);
   ok('② ⛔ 无颜色字面量', !/#[0-9A-Fa-f]{6}/.test(oc));
-  ok('③ 手势判据全部来自 `core/imgops.ets`（clampScale/panLimit/nextZoom/shouldDismissBySwipe）',
-    oc.indexOf('clampScale(') >= 0 && oc.indexOf('panLimit(') >= 0
+  ok('③ 手势判据全部来自 `core/imgops.ets`（applyZoom/panLimit/nextZoom/shouldDismissBySwipe）',
+    oc.indexOf('applyZoom(') >= 0 && oc.indexOf('panLimit(') >= 0
     && oc.indexOf('nextZoom(') >= 0 && oc.indexOf('shouldDismissBySwipe(') >= 0);
   ok('③ 下滑关闭只在**未放大**时生效（`if (!isZoomed(...))` 分支早返回）',
     oc.indexOf('shouldDismissBySwipe(') >= 0 && oc.indexOf('isZoomed(') >= 0);
+
+  // ── ★ 2026-11-26 P1「放大后永远居中、看不到边缘」的**形态**回归 ──────────────────
+  //  旧 bug = `imgW/imgH` 只有声明、从未赋值（恒 0）⇒ panLimit 恒 0 ⇒ tx/ty 恒 0。
+  //  ⇒ 判据必须钉"尺寸真的取到了、真的进了边界计算"，不能只钉"panLimit 被调用过"（那会假绿）。
+  ok('⑤ 图像固有尺寸真的被取到（`PixelMap.getImageInfoSync()`）', oc.indexOf('getImageInfoSync(') >= 0);
+  ok('⑤ `imgW`/`imgH` 真的从取到的尺寸赋值（⛔ 不是只声明 —— 旧 bug 就死在这里）',
+    /this\.imgW\s*=\s*Number\(info\.size\.width\)/.test(oc)
+    && /this\.imgH\s*=\s*Number\(info\.size\.height\)/.test(oc));
+  ok('⑤ 平移边界走 `fitContain`（Contain 的真实显示尺寸，⛔ 不是像素尺寸）',
+    oc.indexOf('fitContain(') >= 0 && oc.indexOf('panLimit(this.zoom, this.viewW, ') >= 0);
+  ok('⑤ 缩放有锚（双指 = `pinchCenterX`、双击 = `fingerList`）⇒ 不再恒绕视口中心',
+    oc.indexOf('pinchCenterX') >= 0 && oc.indexOf('fingerList') >= 0);
+  ok('⑤ 松手惯性走 `flingTarget`（大图边缘不用反复抓-拖-放）', oc.indexOf('flingTarget(') >= 0);
+  {
+    // 手势必须挂在**未变换的**容器上：`.gesture(` 出现在 `.clip(true)`（Body 的 Stack）之后，
+    // 而不是挂在 `.scale()/.translate()` 的 Image 上（否则手势坐标随变换漂移、锚点算错）。
+    const iClip = oc.indexOf('.clip(true)');
+    const iGesture = oc.indexOf('.gesture(');
+    ok('⑤ 手势挂在未变换的 Stack（`.gesture(` 在 `.clip(true)` 之后）', iClip > 0 && iGesture > iClip);
+  }
   ok('④ ⛔ 无循环动画/常驻定时器（`setInterval(` / `iterations` 均不得出现）',
     oc.indexOf('setInterval(') < 0 && oc.indexOf('iterations') < 0);
   ok('④ 保存走系统安全组件 `SaveButton`（授权后才有写权限 ⇒ 不申请相册写权限、不静默失败）',
