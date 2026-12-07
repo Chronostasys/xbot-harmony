@@ -639,17 +639,27 @@ export struct ToolPopoverCard {
         }
       })
 
-      ForEach(tailLinesOfFile(f, MAX_DIFF_LINES), (ln: DiffLine, li: number) => {
-        if (ln.kind === DIFF_HUNK) {
-          this.HunkRow(ln)
-        } else {
-          this.DiffRow(ln)
+      // 只有 diff 内容行横向滚动，文件头固定在 Scroll 外部，左右滑动不再把 header 滚走
+      Scroll() {
+        Column({ space: 0 }) {
+          ForEach(tailLinesOfFile(f, MAX_DIFF_LINES), (ln: DiffLine, li: number) => {
+            if (ln.kind === DIFF_HUNK) {
+              this.HunkRow(ln)
+            } else {
+              this.DiffRow(ln)
+            }
+          }, (ln: DiffLine, li: number) => `d${li}`)
         }
-      }, (ln: DiffLine, li: number) => `d${li}`)
+        .constraintSize({ minWidth: '100%' }).alignItems(HorizontalAlign.Start)
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+      .scrollBar(BarState.Auto)
+      .width('100%')
+      .align(Alignment.TopStart)
+      .clip(true)
     }
-    // ⛔ 不设 `width('100%')`：卡宽 = **最长行宽**（≥ 一屏）⇒ 长行由外层横向 Scroll 承担；
-    //   100% 会把正文挤在视口内 ⇒ 被迫折行（用户 2026-11-18 P0）。
-    .constraintSize({ minWidth: '100%' }).alignItems(HorizontalAlign.Start)
+    .width('100%').alignItems(HorizontalAlign.Start)
     .borderRadius(R_MD)
     .clip(true)
     .backgroundColor(surfaceFillOf(this.pal(), SURFACE_CARD))
@@ -664,30 +674,18 @@ export struct ToolPopoverCard {
   DiffBlock() {
     Column({ space: SP_1 }) {
       this.SectionHead('改动', this.vm.hints, 'diff')
-      Scroll() {
-        Column({ space: SP_2 }) {
-          ForEach(
-            parseUnifiedDiff(
-              extractDiffSource(this.vm.hints),
-              parseStructuredDiffHints(this.vm.hints)?.files
-            ),
-            (f: DiffFile, fi: number) => {
+      Column({ space: SP_2 }) {
+        ForEach(
+          parseUnifiedDiff(
+            extractDiffSource(this.vm.hints),
+            parseStructuredDiffHints(this.vm.hints)?.files
+          ),
+          (f: DiffFile, fi: number) => {
             this.DiffFileCard(f)
           }, (f: DiffFile, fi: number) => `f${fi}`)
-        }
-        // ⛔ 不设 width('100%')：列宽 = 最宽的一行 ⇒ 长行整体横向滚动（web 卡片 `overflow-auto`）
-        .alignItems(HorizontalAlign.Start)
       }
-      .scrollable(ScrollDirection.Horizontal)
-      // ⛔ 内层（横向）先消费手势：整卡外层是纵向 Scroll，ArkUI 默认嵌套里外层优先 ⇒ 右侧被裁却滑不动、滚动条也不出现（用户 2026-11-13）。
-      .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
-      .scrollBar(BarState.Auto)
       .width('100%')
-      // ⛔ 内容短于视口时 `Scroll` 默认**居中**（用户 2026-11-18：task_wait 这类短输出居中不对）⇒ 一律 TopStart
-      .align(Alignment.TopStart)
-      // ⛔ 同 `CodeBlock`：**含横向滚动**必须把超宽内容**裁在块内**
-      // （长行/长 JSON/长路径 ⇒ 否则撑宽父级 ⇒ "字超出屏幕"）。
-      .clip(true)
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%').alignItems(HorizontalAlign.Start)
   }
