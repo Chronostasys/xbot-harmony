@@ -159,6 +159,7 @@ import {
   TodoItem,
   TokenUsage,
   ToolProgress,
+  HistoryTurnOutline,
 } from '../core/types';
 import { runeCount } from '../core/typewriter';
 // 应用内开屏（冷启动 T1 入场 / T2 让位）—— 判据全在 `core/splash`（纯逻辑、已单测），页面只负责编排。
@@ -1024,6 +1025,13 @@ struct Index {
   /** 搜索框是否获得焦点（驱动边框高亮动画） */
   @State searchFocused: boolean = false;
   @State drawerSearchOpen: boolean = false;
+  @State hasNewer: boolean = false;
+  @State outlineTurns: HistoryTurnOutline[] = [];
+  @State outlineHasMore: boolean = false;
+  @State sessionsHasMore: boolean = false;
+  @State sessionsArchivedCount: number = 0;
+  @State sessionsArchivedFilter: string = 'exclude';
+  @State loadingMoreSessions: boolean = false;
   /** 打开「⋯」操作菜单的会话 id（空=关闭） */
   @State sessMenuId: string = '';
   /** 删除二次确认的目标 id */
@@ -2648,7 +2656,12 @@ struct Index {
       //   三者都是 O(1) 布尔读取（真源在 store）⇒ 与 busy/connState 同批同步，零渲染代价。
       this.historyLoading = store.historyLoading;
       this.hasMore = store.hasMore;
+      this.hasNewer = store.hasNewer;
       this.loadingMore = store.loadingMore;
+      this.sessionsHasMore = store.sessionsHasMore;
+      this.sessionsArchivedCount = store.sessionsArchivedCount;
+      this.sessionsArchivedFilter = store.sessionsArchivedFilter;
+      this.loadingMoreSessions = store.loadingMoreSessions;
       return;
     }
     // 自愈：not busy 却残留空 live 行（迟到事件造的）⇒ 先删掉再投影，避免 busy 被钉死
@@ -2804,7 +2817,14 @@ struct Index {
       AppStorage.setOrCreate<string>('currentChatId', store.currentChatId);
     }
     this.hasMore = store.hasMore;
+    this.hasNewer = store.hasNewer;
     this.loadingMore = store.loadingMore;
+    this.outlineTurns = store.outlineTurns;
+    this.outlineHasMore = store.outlineHasMore;
+    this.sessionsHasMore = store.sessionsHasMore;
+    this.sessionsArchivedCount = store.sessionsArchivedCount;
+    this.sessionsArchivedFilter = store.sessionsArchivedFilter;
+    this.loadingMoreSessions = store.loadingMoreSessions;
     const queueFp: string = this.fingerprintQueue(store.queue, store.currentChatId);
     if (queueFp !== this.queueFp) {
       this.queueFp = queueFp;
@@ -7803,30 +7823,79 @@ struct Index {
           onPickHit: (rowIndex: number) => {
             this.navToRow(rowIndex);
           },
+          outlineTurns: this.outlineTurns,
+          outlineHasMore: this.outlineHasMore,
+          onOpenOutline: () => {
+            const st: ChatStore | null = this.store;
+            if (st !== null) {
+              void st.fetchOutline(0, 60);
+            }
+          },
+          onLoadOlderOutline: () => {
+            const st: ChatStore | null = this.store;
+            if (st !== null && this.outlineTurns.length > 0) {
+              void st.fetchOutline(this.outlineTurns[0].id, 60);
+            }
+          },
+          onJumpOutline: (id: number, turnId: number) => {
+            const st: ChatStore | null = this.store;
+            if (st !== null) {
+              this.followBottom = false;
+              void st.jumpToHistory(id, turnId).then(() => {
+                if (this.rows.length > 0) {
+                  this.listScroller.scrollToIndex(Math.floor(this.rows.length / 2), false, ScrollAlign.CENTER);
+                }
+              });
+            }
+          },
         })
         .margin({ top: SP_2, right: SP_2 })
 
         // 「回到最新」—— **悬浮提示**（叠在消息区之上、贴底居中；⛔ **不占布局行** ⇒ 不挤压历史）。
-        // 出现条件与原实现一致（`showsJumpToLatest` 纯函数：跟随暂停 + 确有内容）。
-        // 命中盒：`onClick` 落在 **≥ HIT_TARGET_MIN(44) 的布局盒** 上 —— 原实现用 `responseRegion`
-        //   负偏移外扩热区，**真机实测无效**（`docs/ARKTS-GOTCHAS.md`）；视觉药丸尺寸不变，只是把它
-        //   居中放进一个 44 高的透明命中盒（与 `components/Toast` 同一「全屏透明容器 + 底对齐」手法）。
-        if (showsJumpToLatest(this.followBottom, this.rows.length, this.atEndUi)) {
+        // 出现条件与原实现一致（`showsJumpToLatest` 纯函数：跟随暂停 + 确有内容），
+        // 处于历史随机跳转窗口（`hasNewer`）时同样展示，并附带「加载更新」入口。
+        if (this.hasNewer || showsJumpToLatest(this.followBottom, this.rows.length, this.atEndUi)) {
           Column() {
-            Row() {
-              Text(i18nT('回到最新')).fontSize(typeOf('type.caption').size).fontColor(this.pal().textPrimary)
-                .padding({ left: SPACE_SM, right: SPACE_SM, top: 7, bottom: 7 })
-                .backgroundColor(this.pal().accentDeep)
-                .borderRadius(RADIUS_SHEET)
+            Row({ space: SPACE_XS }) {
+              if (this.hasNewer) {
+                Row() {
+                  Text(i18nT('加载更新')).fontSize(typeOf('type.caption').size).fontColor(this.pal().accentText)
+                    .padding({ left: SPACE_SM, right: SPACE_SM, top: 7, bottom: 7 })
+                    .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+                    .border({ width: STROKE_HAIRLINE, color: this.barTint('rule') })
+                    .borderRadius(RADIUS_SHEET)
+                }
+                .constraintSize({ minHeight: HIT_TARGET_MIN })
+                .stateStyles({ pressed: { .opacity(0.75) }, normal: { .opacity(1) } })
+                .onClick(() => {
+                  const st: ChatStore | null = this.store;
+                  if (st !== null) {
+                    void st.loadNewer();
+                  }
+                })
+              }
+              Row() {
+                Text(i18nT('回到最新')).fontSize(typeOf('type.caption').size).fontColor(this.pal().textPrimary)
+                  .padding({ left: SPACE_SM, right: SPACE_SM, top: 7, bottom: 7 })
+                  .backgroundColor(this.pal().accentDeep)
+                  .borderRadius(RADIUS_SHEET)
+              }
+              .constraintSize({ minHeight: HIT_TARGET_MIN })
+              .stateStyles({ pressed: { .opacity(0.75) }, normal: { .opacity(1) } })
+              .onClick(() => {
+                const st: ChatStore | null = this.store;
+                if (this.hasNewer && st !== null) {
+                  void st.jumpToLatest().then(() => {
+                    this.listScroller.scrollEdge(Edge.Bottom);
+                    this.followBottom = true;
+                  });
+                } else {
+                  this.listScroller.scrollEdge(Edge.Bottom);
+                  this.followBottom = true;
+                }
+              })
             }
-            .constraintSize({ minHeight: HIT_TARGET_MIN })
             .padding({ left: SPACE_MD, right: SPACE_MD })
-            .stateStyles({ pressed: { .opacity(0.75) }, normal: { .opacity(1) } })
-            .onClick(() => {
-              // 用户显式要求回到底部 ⇒ 意图置为跟随（与切会话同一语义）
-              this.listScroller.scrollEdge(Edge.Bottom);
-              this.followBottom = true;
-            })
           }
           .width('100%').height('100%')
           .justifyContent(FlexAlign.End)
@@ -10282,7 +10351,7 @@ struct Index {
     });
     const store: ChatStore | null = this.store;
     if (store !== null) {
-      store.loadSessions().catch(() => {
+      store.loadSessionsPage(true).catch(() => {
         // 刷新失败保留旧列表（弱网下仍能看到上次的会话）
       });
     }
@@ -12780,6 +12849,27 @@ struct Index {
           placement: Placement.BottomRight,
           enableArrow: false,
         })
+        if (this.sessionsArchivedCount > 0 || this.sessionsArchivedFilter === 'only') {
+          Row() {
+            Text(this.sessionsArchivedFilter === 'only'
+              ? i18nT('返回活跃')
+              : `${i18nT('归档')} ${this.sessionsArchivedCount}`)
+              .fontSize(typeOf('type.caption').size)
+              .fontColor(this.sessionsArchivedFilter === 'only'
+                ? this.pal().accentText : this.barTint('muted'))
+              .padding({ left: SPACE_XS, right: SPACE_XS })
+          }
+          .height(HIT_TARGET_MIN)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .onClick(() => {
+            const st: ChatStore | null = this.store;
+            if (st !== null) {
+              void st.setSessionsArchivedFilter(this.sessionsArchivedFilter === 'only' ? 'exclude' : 'only');
+            }
+          })
+        }
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -13055,6 +13145,29 @@ struct Index {
           // ⚠️ 键里**必须**带上折叠态：`ListItemGroup.header` 的参数是"调用那一刻的快照"（本仓
           //    `@Builder` 快照陷阱）⇒ 折叠态不进键（或不经 `@State` 读取）时，chevron 旋转会**卡在初值**。
           }, (g: DrawerGroup) => `${this.sessionCategory()}#${g.key}#${this.isGroupCollapsed(this.sessionCategory(), g.key)}`)
+          if (this.sessionsHasMore) {
+            ListItem() {
+              Row({ space: SPACE_XS }) {
+                if (this.loadingMoreSessions) {
+                  LoadingProgress().width(SPACE_MD).height(SPACE_MD).color(this.barTint('accent'))
+                }
+                Text(this.loadingMoreSessions ? i18nT('加载中…') : i18nT('加载更多会话'))
+                  .fontSize(typeOf('type.caption').size)
+                  .fontColor(this.pal().accentText)
+              }
+              .width('100%')
+              .height(HIT_TARGET_MIN)
+              .justifyContent(FlexAlign.Center)
+              .alignItems(VerticalAlign.Center)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+              .onClick(() => {
+                const st: ChatStore | null = this.store;
+                if (st !== null) {
+                  void st.loadSessionsPage(false);
+                }
+              })
+            }
+          }
         }
         .layoutWeight(1).width('100%')
         .scrollBar(BarState.Off)

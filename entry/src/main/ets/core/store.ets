@@ -41,7 +41,11 @@ import { toHistoryCompactions } from './compaction';
 import { normalizeWebIteration } from './agent_normalize';
 import { canonicalChatId, channelForChat } from './sessionpick';
 import { parseAgentChatID, ParsedAgentChatID } from './sessiongroup';
-import { ForkResult, GoalInfo, SearchHit, SessionStatus, TodoItem, TokenUsage, UploadResult } from './types';
+import {
+  ForkResult, GoalInfo, HistoryOutlineData, HistoryTurnOutline, SearchHit,
+  SessionProjectStat, SessionSearchHit, SessionsListCursorData, SessionsListData,
+  SessionsSearchData, SessionStatus, TodoItem, TokenUsage, UploadResult,
+} from './types';
 import { liveProbeVerdict, probePhaseActive, PROBE_STALL } from './liveprobe';
 import { normalizeLocale, setLocale, t as i18nT } from './i18n';
 import { moveOrders, parseSearchHits, searchBody, SEARCH_LIMIT_DEFAULT, SearchBody, chatSwitchPath, chatSwitchChannel, ChatSwitchResult, parseChatSwitch } from './sessionops';
@@ -92,6 +96,7 @@ import {
   EmptyReq,
   ForkReq,
   FsListReq,
+  HistoryOutlineReq,
   HistoryReq,
   IterationDetailReq,
   LlmModelReq,
@@ -104,6 +109,9 @@ import {
   RpcReq,
   SearchReq,
   SessionReq,
+  SessionsListCursorReq,
+  SessionsListReq,
+  SessionsSearchReq,
   SettingsReq,
 } from './reqbody';
 import { LlmConfig, LlmConfigEntries, LlmModelEntry } from './llmfmt';
@@ -1175,10 +1183,25 @@ export class ChatStore {
     this.rows = [];
   }
 
-  /** 历史分页（loadMore 游标） */
+  /** 历史分页（loadMore / loadNewer / 随机定位跳转游标） */
   hasMore: boolean = false;
+  hasNewer: boolean = false;
   oldestId: number = 0;
+  newestId: number = 0;
   loadingMore: boolean = false;
+  loadingNewer: boolean = false;
+  /** 全会话回合大纲（`POST /api/history/outline`，支持跨未加载窗口随机跳转） */
+  outlineTurns: HistoryTurnOutline[] = [];
+  outlineTotal: number = 0;
+  outlineHasMore: boolean = false;
+  loadingOutline: boolean = false;
+  /** 侧边栏会话分页与归档筛选（`POST /api/sessions/list`） */
+  sessionsHasMore: boolean = false;
+  sessionsNextCursor: SessionsListCursorData | null = null;
+  sessionsArchivedCount: number = 0;
+  sessionsProjects: SessionProjectStat[] = [];
+  sessionsArchivedFilter: string = 'exclude';
+  loadingMoreSessions: boolean = false;
   /**
    * `loadMore` 的**真结果**（空串 = 无错误；`LOADMORE_ERR_NOCURSOR` = 游标失效；其余 = 可读原因）。
    *
@@ -2221,6 +2244,13 @@ export class ChatStore {
     //   · answeredAskId ⇒ B 里同一 ask 被当成"已回答"而不再弹。
     //   ⇒ 这四项按"会话级"登记在这里（与上面的队列/AskUser 同一条纪律）。
     this.loadingMore = false;
+    this.loadingNewer = false;
+    this.hasNewer = false;
+    this.newestId = 0;
+    this.outlineTurns = [];
+    this.outlineTotal = 0;
+    this.outlineHasMore = false;
+    this.loadingOutline = false;
     this.loadMoreErr = '';
     this.historyReloadPending = false;
     this.lastBgOutput = '';
@@ -3020,8 +3050,238 @@ export class ChatStore {
     }
   }
 
+  /** 侧边栏会话 keyset 分页 + 归档筛选（`POST /api/sessions/list`，对齐 Web SessionSidebar）。 */
+  async loadSessionsPage(reset: boolean): Promise<void> {
+    if (this.demoMode) {
+      this.sessions = demoSessions();
+      this.sessionsHasMore = false;
+      this.sessionsNextCursor = null;
+      this.onUpdate();
+      return;
+    }
+    if (this.loadingMoreSessions) {
+      return;
+    }
+    if (!reset && (!this.sessionsHasMore || this.sessionsNextCursor === null)) {
+      return;
+    }
+    this.loadingMoreSessions = true;
+    this.onUpdate();
+    try {
+      const cur: SessionsListCursorReq | undefined = !reset && this.sessionsNextCursor !== null
+        ? new SessionsListCursorReq(
+          this.sessionsNextCursor.last_active_ns,
+          this.sessionsNextCursor.chat_id,
+          this.sessionsNextCursor.channel,
+        )
+        : undefined;
+      const data: SessionsListData = await this.http.postAs<SessionsListData>(
+        '/api/sessions/list',
+        new SessionsListReq(40, cur, '', '', this.sessionsArchivedFilter),
+      );
+      const merged: SessionItem[] = reset ? [] : this.sessions.slice();
+      const seen: Set<string> = new Set<string>();
+      for (let i = 0; i < merged.length; i++) {
+        const cid: string = merged[i].chat_id !== undefined ? merged[i].chat_id as string : '';
+        if (cid.length > 0) { seen.add(cid); }
+      }
+      const appendUnique = (items: SessionItem[] | undefined): void => {
+        const arr: SessionItem[] = arrOrEmpty(items);
+        for (let i = 0; i < arr.length; i++) {
+          const cid: string = arr[i].chat_id !== undefined ? arr[i].chat_id as string : '';
+          if (cid.length > 0 && !seen.has(cid)) {
+            seen.add(cid);
+            merged.push(arr[i]);
+          }
+        }
+      };
+      if (reset) {
+        appendUnique(data.active_live);
+        appendUnique(data.pinned);
+      }
+      appendUnique(data.sessions);
+      this.sessions = merged;
+      this.sessionsHasMore = data.has_more === true;
+      this.sessionsNextCursor = data.next_cursor !== undefined && data.next_cursor !== null ? data.next_cursor : null;
+      if (typeof data.archived_count === 'number') {
+        this.sessionsArchivedCount = data.archived_count;
+      }
+      if (Array.isArray(data.projects)) {
+        this.sessionsProjects = data.projects;
+      }
+      this.sessionsFetchedAt = Date.now();
+      this.onUpdate();
+    } catch {
+      if (reset) {
+        // 兼容旧版服务端（未暴露 /api/sessions/list）时回退 /api/session-tree
+        await this.loadSessions();
+      }
+    } finally {
+      this.loadingMoreSessions = false;
+      this.onUpdate();
+    }
+  }
+
+  /** 切换侧边栏归档筛选（`'exclude'` | `'only'` | `'all'`）并重拉首页。 */
+  async setSessionsArchivedFilter(mode: string): Promise<void> {
+    const next: string = mode === 'only' || mode === 'all' ? mode : 'exclude';
+    if (this.sessionsArchivedFilter === next) {
+      return;
+    }
+    this.sessionsArchivedFilter = next;
+    this.sessionsNextCursor = null;
+    this.sessionsHasMore = false;
+    await this.loadSessionsPage(true);
+  }
+
+  /** 跨会话全历史搜索（`POST /api/sessions/search`）。 */
+  async searchAllSessions(query: string, deep: boolean = false): Promise<SessionSearchHit[]> {
+    const q: string = query.trim();
+    if (q.length === 0 || this.demoMode) {
+      return [];
+    }
+    const data: SessionsSearchData = await this.http.postAs<SessionsSearchData>(
+      '/api/sessions/search',
+      new SessionsSearchReq(q, 20, deep, '', this.sessionsArchivedFilter !== 'exclude'),
+    );
+    return arrOrEmpty(data.hits);
+  }
+
+  /** 拉取全会话回合大纲（`POST /api/history/outline`），支撑历史消息随机跳转。 */
+  async fetchOutline(beforeId: number = 0, limit: number = 60): Promise<void> {
+    if (this.demoMode || this.loadingOutline || this.currentChatId.length === 0) {
+      return;
+    }
+    const gen: number = this.chatGen;
+    const forChat: string = this.currentChatId;
+    this.loadingOutline = true;
+    try {
+      const data: HistoryOutlineData = await this.http.postAs<HistoryOutlineData>(
+        '/api/history/outline',
+        new HistoryOutlineReq(this.channel, this.wireChatId(), beforeId, limit),
+      );
+      if (!this.stillSame(gen, forChat)) {
+        return;
+      }
+      const turns: HistoryTurnOutline[] = arrOrEmpty(data.turns);
+      if (beforeId <= 0) {
+        this.outlineTurns = turns;
+      } else {
+        const seen: Set<number> = new Set<number>();
+        for (let i = 0; i < this.outlineTurns.length; i++) {
+          seen.add(this.outlineTurns[i].id);
+        }
+        const prepend: HistoryTurnOutline[] = [];
+        for (let i = 0; i < turns.length; i++) {
+          if (!seen.has(turns[i].id)) {
+            prepend.push(turns[i]);
+          }
+        }
+        this.outlineTurns = prepend.concat(this.outlineTurns);
+      }
+      if (typeof data.total === 'number') {
+        this.outlineTotal = data.total;
+      }
+      this.outlineHasMore = data.has_more === true;
+      this.onUpdate();
+    } catch {
+      // 大纲失败降级使用本地已加载行，不阻断主界面
+    } finally {
+      this.loadingOutline = false;
+      this.onUpdate();
+    }
+  }
+
+  /** 随机定位跳转至任意历史消息窗口（`around_id` / `around_turn_id`）。 */
+  async jumpToHistory(aroundId: number, aroundTurnId: number): Promise<void> {
+    if (this.demoMode || this.currentChatId.length === 0) {
+      return;
+    }
+    const gen: number = this.chatGen;
+    const forChat: string = this.currentChatId;
+    const data: HistoryData = await this.http.postAs<HistoryData>(
+      '/api/history',
+      new HistoryReq(this.channel, this.wireChatId(), 60, 0, 0, aroundId, aroundTurnId),
+    );
+    if (!this.stillSame(gen, forChat)) {
+      return;
+    }
+    this.history = ChatStore.toChatMessages(data.messages, 0);
+    this.applyHistoryMeta(data);
+    this.pushEvent(historyToReplaced(this.history, null));
+    this.onUpdate();
+  }
+
+  /** 历史跳转窗口内向下加载更新消息（`after_id` 游标）。 */
+  async loadNewer(): Promise<void> {
+    if (this.demoMode || !this.hasNewer || this.loadingNewer || this.newestId <= 0) {
+      return;
+    }
+    const gen: number = this.chatGen;
+    const forChat: string = this.currentChatId;
+    this.loadingNewer = true;
+    try {
+      const data: HistoryData = await this.http.postAs<HistoryData>(
+        '/api/history',
+        new HistoryReq(this.channel, this.wireChatId(), 60, 0, this.newestId),
+      );
+      if (!this.stillSame(gen, forChat)) {
+        return;
+      }
+      const newer: ChatMessage[] = ChatStore.toChatMessages(data.messages, 0);
+      const existing: Set<string> = new Set<string>();
+      for (let i = 0; i < this.history.length; i++) {
+        existing.add(this.history[i].id);
+      }
+      const fresh: ChatMessage[] = [];
+      for (let i = 0; i < newer.length; i++) {
+        if (!existing.has(newer[i].id)) {
+          fresh.push(newer[i]);
+        }
+      }
+      if (fresh.length === 0) {
+        this.hasNewer = false;
+        this.onUpdate();
+        return;
+      }
+      this.history = this.history.concat(fresh);
+      this.hasNewer = data.has_newer === true;
+      this.refreshNewestId();
+      this.pushEvent(historyToReplaced(this.history, null));
+      this.onUpdate();
+    } finally {
+      this.loadingNewer = false;
+      this.onUpdate();
+    }
+  }
+
+  /** 从历史跳转窗口一键回到最新消息尾部。 */
+  async jumpToLatest(): Promise<void> {
+    if (this.demoMode) {
+      return;
+    }
+    this.hasNewer = false;
+    await this.loadHistoryInner();
+  }
+
+  private refreshNewestId(): void {
+    let maxId: number = 0;
+    for (let i = 0; i < this.history.length; i++) {
+      const raw: string = this.history[i].id;
+      const n: number = Number.parseInt(raw, 10);
+      if (!Number.isNaN(n) && n > maxId) {
+        maxId = n;
+      }
+    }
+    if (maxId > 0) {
+      this.newestId = maxId;
+    }
+  }
+
   private applyHistoryMeta(data: HistoryData): void {
     this.hasMore = data.has_more === true;
+    this.hasNewer = data.has_newer === true;
+    this.refreshNewestId();
     // ⚠️ 外来 JSON：`oldest_id` 可能是 null（服务端 nil → null）；直接赋值会把 null 塞进
     //    数值字段，之后当 `before_id` 发出去就是脏请求 ⇒ 必须三态判空
     const oldest: number | null | undefined = data.oldest_id;

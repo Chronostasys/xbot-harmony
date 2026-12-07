@@ -38,6 +38,7 @@ import { fs, lh, fw } from './SettingsRows';
 import { animFast, animBase } from './anim';
 import { NavAnchor, seqLabel, shouldShowNav, userTextOrPlaceholder } from '../core/msgindex';
 import { SearchHit, isEmptyQuery, hitOffsetInSnippet } from '../core/rowsearch';
+import { HistoryTurnOutline } from '../core/types';
 import { t as i18nT } from '../core/i18n';
 
 /**
@@ -101,6 +102,10 @@ class NavRow {
   assistantText: string = '';
   /** 是否为"当前可视"条目（高亮 `bg-accent/10`）。**变化不换 key**（@ObjectLink 观测属性即可）。 */
   active: boolean = false;
+  /** 远端大纲条目的 DB id / turn_id（未加载窗口时用 `around_id`/`around_turn_id` 随机跳转）。 */
+  dbId: number = 0;
+  turnId: number = 0;
+  unloaded: boolean = false;
 }
 
 /**
@@ -234,6 +239,12 @@ export struct MessageNav {
   @Prop hits: SearchHit[] = [];
   onSearch: (q: string) => void = () => {};
   onPickHit: (rowIndex: number) => void = () => {};
+  /** 全会话远端回合大纲（`POST /api/history/outline`），支持跨未加载窗口随机跳转。 */
+  @Prop @Watch('syncRows') outlineTurns: HistoryTurnOutline[] = [];
+  @Prop outlineHasMore: boolean = false;
+  onOpenOutline: () => void = () => {};
+  onLoadOlderOutline: () => void = () => {};
+  onJumpOutline: (id: number, turnId: number) => void = () => {};
   /**
    * 面板条目（`@Observed` 行数组）—— `anchors`/`activeSeq` 变化时经 `syncRows()` **就地更新**。
    *
@@ -269,27 +280,42 @@ export struct MessageNav {
     //    （`@ObjectLink` 通知子组件）即可，不必惊动列表本身。
     //    代价：`sameStructure()` 仍是 O(n) 比较（无版本号可依赖，只能逐位比），但省掉了
     //    **O(n) 数组重建 + `ForEach` 全量重跑**（离线微基准：n=800 锚点时 0.49ms → 0.026ms）。
-    if (this.sameStructure()) {
+    if (this.sameStructure() && this.outlineTurns.length <= this.anchors.length) {
       this.applyActive();
       return;
     }
     const list: NavRow[] = [];
+    // 若远端大纲比本地已加载锚点多，把更早的未加载回合放在前面供随机跳转
+    const extraCount: number = this.outlineTurns.length > this.anchors.length
+      ? this.outlineTurns.length - this.anchors.length : 0;
+    for (let i = 0; i < extraCount; i++) {
+      const ot: HistoryTurnOutline = this.outlineTurns[i];
+      const r: NavRow = new NavRow();
+      r.rowIndex = -(i + 1);
+      r.seq = i + 1;
+      r.seqText = seqLabel(i + 1);
+      r.userText = ot.preview;
+      r.assistantText = '';
+      r.active = false;
+      r.dbId = ot.id;
+      r.turnId = ot.turn_id;
+      r.unloaded = true;
+      list.push(r);
+    }
     for (let i = 0; i < this.anchors.length; i++) {
       const a: NavAnchor = this.anchors[i];
-      let r: NavRow | undefined = this.rows[i];
-      if (r === undefined || r.rowIndex !== a.rowIndex || r.seq !== a.seq) {
-        r = new NavRow();
-        r.rowIndex = a.rowIndex;
-        r.seq = a.seq;
-        r.seqText = seqLabel(a.seq);
-      }
+      const seqNum: number = extraCount + a.seq;
+      const r: NavRow = new NavRow();
+      r.rowIndex = a.rowIndex;
+      r.seq = seqNum;
+      r.seqText = seqLabel(seqNum);
       r.userText = a.userText;
       r.assistantText = a.assistantText;
-      r.active = a.seq === this.activeSeq;   // 属性变更 ⇒ @ObjectLink 子组件重渲染（不换 key）
+      r.active = a.seq === this.activeSeq;
       list.push(r);
     }
     this.rows = list;
-    this.activeIdx = this.activeSeq - 1;   // 记录高亮下标，供快路径 O(1) 翻转
+    this.activeIdx = this.activeSeq > 0 ? extraCount + this.activeSeq - 1 : -1;
   }
 
   /** `anchors` 与现有 `rows` 是否**结构一致**（同长 + 逐位 rowIndex/seq/文本相同）。 */
@@ -384,7 +410,11 @@ export struct MessageNav {
       })
       .accessibilityText(i18nT('消息目录'))
       .onClick(() => {
-        this.open = !this.open;
+        const nextOpen: boolean = !this.open;
+        this.open = nextOpen;
+        if (nextOpen) {
+          this.onOpenOutline();
+        }
       })
       .bindPopup(this.open, {
         builder: this.PanelBody,
@@ -420,14 +450,35 @@ export struct MessageNav {
         })
       if (isEmptyQuery(this.query)) {
         List({ scroller: this.panelScroller }) {
+          if (this.outlineHasMore) {
+            ListItem() {
+              Row() {
+                Text(i18nT('加载更早目录…'))
+                  .fontSize(fs('type.caption'))
+                  .fontColor(this.pal().accentText)
+              }
+              .width('100%')
+              .constraintSize({ minHeight: HIT_TARGET_MIN })
+              .justifyContent(FlexAlign.Center)
+              .alignItems(VerticalAlign.Center)
+              .stateStyles({ pressed: { .opacity(0.7) }, normal: { .opacity(1) } })
+              .onClick(() => {
+                this.onLoadOlderOutline();
+              })
+            }
+          }
           ForEach(this.rows, (r: NavRow) => {
         ListItem() {
           NavItemView({
             row: r,
             theme: this.theme,
             onPick: () => {
-              // 跳转后收起（web `:183-187`）
-              this.onNavigate(r.rowIndex);
+              // 跳转后收起（web `:183-187`）；未加载历史回合走随机定位跳转
+              if (r.unloaded && (r.dbId > 0 || r.turnId > 0)) {
+                this.onJumpOutline(r.dbId, r.turnId);
+              } else {
+                this.onNavigate(r.rowIndex);
+              }
               this.open = false;
             },
           })

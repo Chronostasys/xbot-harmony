@@ -179,7 +179,58 @@ export interface HistoryData {
   last_seq?: number;
   active_progress?: ProgressEvent;
   has_more?: boolean;
+  has_newer?: boolean;
   oldest_id?: number;
+}
+
+/** 历史回合大纲条目（`POST /api/history/outline`）。 */
+export interface HistoryTurnOutline {
+  id: number;
+  turn_id: number;
+  timestamp?: string;
+  preview: string;
+}
+
+export interface HistoryOutlineData {
+  turns?: HistoryTurnOutline[];
+  total?: number;
+  has_more?: boolean;
+}
+
+export interface SessionsListCursorData {
+  last_active_ns: number;
+  chat_id: string;
+  channel?: string;
+}
+
+export interface SessionProjectStat {
+  work_dir: string;
+  count: number;
+}
+
+export interface SessionsListData {
+  active_live?: SessionItem[];
+  pinned?: SessionItem[];
+  sessions?: SessionItem[];
+  orphan_subagents?: SessionItem[];
+  has_more?: boolean;
+  next_cursor?: SessionsListCursorData;
+  archived_count?: number;
+  projects?: SessionProjectStat[];
+}
+
+export interface SessionSearchHit {
+  session: SessionItem;
+  matched_in?: string;
+  snippet?: string;
+  turn_id?: number;
+  message_id?: number;
+  score?: number;
+}
+
+export interface SessionsSearchData {
+  hits?: SessionSearchHit[];
+  deep_scanned?: number;
 }
 
 /** 语义进度事件（`protocol/events.go`）；`seq` 是 **per-Run** 水位线。 */

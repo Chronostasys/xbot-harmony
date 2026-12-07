@@ -93,12 +93,120 @@ export class HistoryReq {
   chat_id: string = '';
   limit: number = 0;
   before_id: number = 0;
+  after_id?: number;
+  around_id?: number;
+  around_turn_id?: number;
 
-  constructor(channel: string, chatId: string, limit: number, beforeId: number) {
+  constructor(
+    channel: string,
+    chatId: string,
+    limit: number,
+    beforeId: number,
+    afterId?: number,
+    aroundId?: number,
+    aroundTurnId?: number,
+  ) {
     this.channel = channel;
     this.chat_id = chatId;
     this.limit = limit;
     this.before_id = beforeId;
+    if (afterId !== undefined && afterId > 0) {
+      this.after_id = afterId;
+    }
+    if (aroundId !== undefined && aroundId > 0) {
+      this.around_id = aroundId;
+    }
+    if (aroundTurnId !== undefined && aroundTurnId > 0) {
+      this.around_turn_id = aroundTurnId;
+    }
+  }
+}
+
+export class HistoryOutlineReq {
+  channel: string = '';
+  chat_id: string = '';
+  before_id: number = 0;
+  limit: number = 0;
+
+  constructor(channel: string, chatId: string, beforeId: number, limit: number) {
+    this.channel = channel;
+    this.chat_id = chatId;
+    this.before_id = beforeId;
+    this.limit = limit;
+  }
+}
+
+export class SessionsListCursorReq {
+  last_active_ns: number = 0;
+  chat_id: string = '';
+  channel?: string;
+
+  constructor(lastActiveNs: number, chatId: string, channel?: string) {
+    this.last_active_ns = lastActiveNs;
+    this.chat_id = chatId;
+    if (channel !== undefined && channel.length > 0) {
+      this.channel = channel;
+    }
+  }
+}
+
+export class SessionsListReq {
+  cursor?: SessionsListCursorReq;
+  limit: number = 30;
+  channel?: string;
+  work_dir?: string;
+  archived?: string;
+
+  constructor(
+    limit: number,
+    cursor?: SessionsListCursorReq,
+    channel?: string,
+    workDir?: string,
+    archived?: string,
+  ) {
+    this.limit = limit;
+    if (cursor !== undefined) {
+      this.cursor = cursor;
+    }
+    if (channel !== undefined && channel.length > 0) {
+      this.channel = channel;
+    }
+    if (workDir !== undefined && workDir.length > 0) {
+      this.work_dir = workDir;
+    }
+    if (archived !== undefined && archived.length > 0) {
+      this.archived = archived;
+    }
+  }
+}
+
+export class SessionsSearchReq {
+  query: string = '';
+  channel?: string;
+  work_dir?: string;
+  include_archived?: boolean;
+  archived_only?: boolean;
+  deep?: boolean;
+  limit: number = 20;
+
+  constructor(
+    query: string,
+    limit: number = 20,
+    deep: boolean = false,
+    channel?: string,
+    includeArchived?: boolean,
+  ) {
+    this.query = query;
+    this.limit = limit;
+    if (deep) {
+      this.deep = true;
+    }
+    if (channel !== undefined && channel.length > 0) {
+      this.channel = channel;
+    }
+    if (includeArchived === true) {
+      this.include_archived = true;
+    }
   }
 }
 
