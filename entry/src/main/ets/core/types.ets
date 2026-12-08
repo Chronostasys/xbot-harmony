@@ -192,10 +192,16 @@ export interface HistoryData {
 
 /** 历史回合大纲条目（`POST /api/history/outline`）。 */
 export interface HistoryTurnOutline {
-  id: number;
+  seq?: number;
+  db_id?: number;
+  /** 兼容旧字段名；真实后端返回 `db_id`。 */
+  id?: number;
   turn_id: number;
   timestamp?: string;
-  preview: string;
+  user_text?: string;
+  assistant_text?: string;
+  /** 兼容旧字段名；真实后端返回 `user_text`。 */
+  preview?: string;
 }
 
 export interface HistoryOutlineData {

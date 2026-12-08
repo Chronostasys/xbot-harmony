@@ -280,7 +280,7 @@ export struct MessageNav {
     //    （`@ObjectLink` 通知子组件）即可，不必惊动列表本身。
     //    代价：`sameStructure()` 仍是 O(n) 比较（无版本号可依赖，只能逐位比），但省掉了
     //    **O(n) 数组重建 + `ForEach` 全量重跑**（离线微基准：n=800 锚点时 0.49ms → 0.026ms）。
-    if (this.sameStructure() && this.outlineTurns.length <= this.anchors.length) {
+    if (this.sameStructure()) {
       this.applyActive();
       return;
     }
@@ -294,11 +294,11 @@ export struct MessageNav {
       r.rowIndex = -(i + 1);
       r.seq = i + 1;
       r.seqText = seqLabel(i + 1);
-      r.userText = ot.preview;
-      r.assistantText = '';
+      r.userText = ot.user_text ?? ot.preview ?? '';
+      r.assistantText = ot.assistant_text ?? '';
       r.active = false;
-      r.dbId = ot.id;
-      r.turnId = ot.turn_id;
+      r.dbId = ot.db_id ?? ot.id ?? 0;
+      r.turnId = ot.turn_id ?? 0;
       r.unloaded = true;
       list.push(r);
     }
@@ -320,6 +320,9 @@ export struct MessageNav {
 
   /** `anchors` 与现有 `rows` 是否**结构一致**（同长 + 逐位 rowIndex/seq/文本相同）。 */
   private sameStructure(): boolean {
+    if (this.outlineTurns.length > this.anchors.length) {
+      return false;
+    }
     if (this.anchors.length !== this.rows.length) {
       return false;
     }
@@ -461,7 +464,7 @@ export struct MessageNav {
               .constraintSize({ minHeight: HIT_TARGET_MIN })
               .justifyContent(FlexAlign.Center)
               .alignItems(VerticalAlign.Center)
-              .stateStyles({ pressed: { .opacity(0.7) }, normal: { .opacity(1) } })
+              .stateStyles({ pressed: { .opacity(0.7) } })
               .onClick(() => {
                 this.onLoadOlderOutline();
               })
@@ -495,9 +498,19 @@ export struct MessageNav {
     .padding(PANEL_PAD)                           // web `p-1.5`
     .onAppear(() => {
       // 展开时把当前条目滚到中间（web `:129-136`：`offsetTop - (clientHeight-h)/2`）。
-      // ⚠️ 浮层刚创建时条目尚未完成布局 ⇒ 真机可能需要在下一帧再滚（见 Pitfalls）。
-      if (this.activeSeq > 0 && this.activeSeq <= this.anchors.length) {
-        this.panelScroller.scrollToIndex(this.activeSeq - 1, true, ScrollAlign.CENTER);
+      // 延迟一帧确保 bindPopup 内 List 已完成首帧布局，并按 rows 真实长度钳位防越界崩溃。
+      const targetIdx: number = this.activeIdx >= 0
+        ? this.activeIdx + (this.outlineHasMore ? 1 : 0)
+        : (this.activeSeq > 0 ? this.activeSeq - 1 + (this.outlineHasMore ? 1 : 0) : -1);
+      const maxIdx: number = this.rows.length - 1 + (this.outlineHasMore ? 1 : 0);
+      if (targetIdx >= 0 && targetIdx <= maxIdx) {
+        setTimeout(() => {
+          try {
+            this.panelScroller.scrollToIndex(targetIdx, true, ScrollAlign.CENTER);
+          } catch {
+            // popup 已关闭时忽略
+          }
+        }, 16);
       }
     })
       } else {

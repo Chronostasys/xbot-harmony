@@ -225,7 +225,7 @@ import { PanelRowCard, ROW_TRAIL_CHEVRON, ROW_TRAIL_CLOSE, ROW_TRAIL_DELETE, ROW
 import { TerminalSheet } from '../components/TerminalSheet';
 import { SessSheet, SearchHitsSheet, ContextSheet } from '../components/MenuSheets';
 import { AskUserSheet } from '../components/AskUserSheet';
-import { animBase, animFast, animPhysicsSpring, drawerTransition, fadeTransition, sheetTransition } from '../components/anim';
+import { animBase, animDrawerClose, animDrawerOpen, animFast, animPhysicsSpring, drawerTransition, fadeTransition, sheetTransition } from '../components/anim';
 // 运行面板「运行中 @2s / 静息 @30s」的自适应轮询预算（web `useTasks.ts:117-122` + `TasksPanel.tsx:48-54` 同源）
 import { panelPollMs } from '../core/panels';
 // 会话面切换的入场位移档（动效数值只许从底座 `core/motion.ets` 取；⛔ 页面不写字面量）
@@ -707,6 +707,8 @@ struct Index {
 
   // ── 弹层 ──────────────────────────────────────────────────────────────────
   @State @Watch('onDrawerChanged') showDrawer: boolean = false;
+  @State drawerDragX: number = 0;
+  private drawerOpenChatFp: string = '';
   // ── 新建会话（web `NewSessionDialog` 等价弹层：工作目录 + 最近目录候选）─────────
   /** 弹层开关。 */
   @State showNewSession: boolean = false;
@@ -2263,16 +2265,26 @@ struct Index {
     }
   }
 
-  /** 收起会话抽屉（web backdrop 点击 / 返回键同款语义：一并复位改名态）。 */
-  private closeDrawer(): void {
-    // ⚡ 2026-10-20 P0 动画修复：**必须**用 `animateTo` 包裹状态变更 ——
-    //   ArkUI 的 `if` 条件删除**只有**在动画上下文里才会播放子树的 `transition`
-    //   （裸赋值 ⇒ 瞬间移除，实测"收起无动画"：连拍两帧从"全开"直接跳到"已消失"）。
-    //   时长/曲线取自各自 `transition`（`drawerTransition()`/`fadeTransition()`）。
-    this.anim(() => {
+  /** 收起会话抽屉（临界阻尼物理弹簧 + 触感反馈，支持跟手甩动初速度；一并复位改名态）。 */
+  private closeDrawer(velocity: number = 0): void {
+    if (!this.showDrawer) {
+      return;
+    }
+    this.buzz(HAPTIC_EVENT_SELECT);
+    this.getUIContext().animateTo(animDrawerClose(velocity), () => {
       this.showDrawer = false;
       this.renamingId = '';
+      this.drawerDragX = 0;
     });
+  }
+
+  /** 计算当前聊天区轻量指纹，用于判断抽屉打开期间聊天内容是否真有变动（避免 loadSessionsPage 触发无谓整页 syncFrom）。 */
+  private drawerChatFpOf(s: ChatStore | null): string {
+    if (s === null) {
+      return '';
+    }
+    const lp = s.liveProgress();
+    return `${s.currentChatId}|${s.rows.length}|${s.busy ? 1 : 0}|${lp.seq}|${lp.phase}|${s.historyLoading ? 1 : 0}|${s.hasMore ? 1 : 0}`;
   }
 
   /** 回前台必须**换掉**可能被系统冻结的 pulse 定时器；否则 `pulseTimer>=0` 会让
@@ -2470,6 +2482,11 @@ struct Index {
     if (!this.showDrawer && this.pendingSync !== null) {
       const s: ChatStore | null = this.pendingSync;
       this.pendingSync = null;
+      // ⚡ 消除首次关闭侧边栏卡顿：若打开期间仅 loadSessionsPage 更新了会话列表
+      // （mirrorSessions 已同步）而聊天区内容指纹未变，则无需跑整页 syncFrom。
+      if (s !== null && this.drawerChatFpOf(s) === this.drawerOpenChatFp) {
+        return;
+      }
       if (this.drawerSyncTimer >= 0) {
         clearTimeout(this.drawerSyncTimer);
       }
@@ -2478,7 +2495,7 @@ struct Index {
         if (!this.showDrawer && s !== null && s === this.store) {
           this.syncFrom(s);
         }
-      }, 260);
+      }, 280);
     }
   }
 
@@ -6099,7 +6116,14 @@ struct Index {
         .width('100%').height('100%')
         .alignContent(Alignment.TopStart)
       } else {
-        this.ChatView()
+        Column() {
+          this.ChatView()
+        }
+        .width('100%').height('100%')
+        .scale({ x: this.showDrawer ? 0.965 : 1, y: this.showDrawer ? 0.965 : 1 })
+        .translate({ x: this.showDrawer ? 12 : 0 })
+        .borderRadius(this.showDrawer ? 16 : 0)
+        .clip(this.showDrawer)
       }
 
       // ── 模态遮罩（**单一真源**：`core/overlays.hasOverlay`）───────────────────────────────
@@ -6135,8 +6159,6 @@ struct Index {
             Blank()
           }
           .width('100%').height('100%')
-          // ⚡ 丝滑动画：scrim 淡入淡出（走 anim.ets 唯一工厂 `fadeTransition()`）
-          .transition(fadeTransition())
           .onClick(() => {
             this.closeDrawer();
           })
@@ -7892,7 +7914,10 @@ struct Index {
           onLoadOlderOutline: () => {
             const st: ChatStore | null = this.store;
             if (st !== null && this.outlineTurns.length > 0) {
-              void st.fetchOutline(this.outlineTurns[0].id, 60);
+              const firstId: number = this.outlineTurns[0].db_id ?? this.outlineTurns[0].id ?? 0;
+              if (firstId > 0) {
+                void st.fetchOutline(firstId, 60);
+              }
             }
           },
           onJumpOutline: (id: number, turnId: number) => {
@@ -10514,8 +10539,11 @@ struct Index {
     //   Apple 语义：打开新浮层 ⇒ 旧上下文的输入焦点一并撤销。
     this.dismissKeyboard();
     this.closeOverlaysAboveDrawer();
-    // ⚡ 2026-10-20 P0 动画修复：同上，`if` 插入**必须**在 `animateTo` 上下文里才播 `transition`。
-    this.anim(() => {
+    this.drawerOpenChatFp = this.drawerChatFpOf(this.store);
+    this.drawerDragX = 0;
+    this.buzz(HAPTIC_EVENT_TOGGLE);
+    // ⚡ 真实物理弹簧展开（curves.interpolatingSpring）
+    this.getUIContext().animateTo(animDrawerOpen(), () => {
       this.showDrawer = true;
     });
     const store: ChatStore | null = this.store;
@@ -13240,8 +13268,6 @@ struct Index {
                               // 选中态 = 填充 + **中黑**（Apple 列表选中项的字重提升；深色下仅靠
                               // `surface.overlayRowHover` 填充区分度不足）。⛔ 不改字号/字形 ⇒ 行高不变。
                               .fontWeight(this.isCurrentSession(s.chat_id) ? FontWeight.Medium : FontWeight.Regular)
-                              // ⚡ 2026-10-20 丝滑动画：选中态文字颜色缓动（与背景色缓动同步）
-                              .animation(animBase())
                               .fontColor(this.isCurrentSession(s.chat_id) ? this.palOnce().accentText : this.palOnce().textPrimary)
                               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                               .width('100%').textAlign(TextAlign.Start)
@@ -13263,8 +13289,6 @@ struct Index {
                           // 非当前会话底 = `transparent`（画布）⇒ 仍用 `textSecondary`（porcelain 5.07 ✓）。
                           Text('⋯')
                             .fontSize(typeOf('type.headline').size)
-                            // ⚡ 2026-10-20 丝滑动画：选中态 ⋯ 按钮颜色缓动
-                            .animation(animBase())
                             .fontColor(this.isCurrentSession(s.chat_id) ? this.palOnce().textPrimary : this.palOnce().textSecondary)
                             .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN).textAlign(TextAlign.Center)
                             .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
@@ -13287,8 +13311,6 @@ struct Index {
                     // **178px → 149px**（density 3.386），同屏多约 18% 行数
                     // （用户 2026-10-12 亲报「只有那么一点点区域真的用于会话，用户要频繁的滚动」）。
                     .padding({ left: INSET_ROW_X, right: INSET_ROW_X })
-                    // ⚡ 2026-10-20 丝滑动画：选中态背景色变化走缓动（原瞬变 ⇒ 选中会话时"啪"一下）
-                    .animation(animBase())
                     .backgroundColor(this.isCurrentSession(s.chat_id)
                       ? surfaceFillOf(this.pal(), 'surface.card')
                       : Color.Transparent)
@@ -13478,8 +13500,35 @@ struct Index {
     .borderWidth({ right: STROKE_HAIRLINE }).borderColor(hairlineOf(this.pal()))
     .shadow({ radius: shadowRadiusOf(this.pal(), 'drawer'), color: this.eff().elev3, offsetX: SPACE_XS, offsetY: 0 })
     .position({ x: 0, y: 0 })
-    // 抽屉出入场：**横向滑入 + 淡入**（底座唯一出口 `drawerTransition()`；⛔ 不自造时长/位移）。
+    .translate({ x: this.drawerDragX })
+    // 抽屉出入场：非对称真实物理弹簧（展开轻弹 + 缩放，收起临界阻尼零回弹）
     .transition(drawerTransition())
+    // 跟手左滑关闭：1:1 跟随手指 + 甩动速度感知 + 未达阈值弹性回弹
+    .gesture(
+      PanGesture({ direction: PanDirection.Horizontal, distance: 8 })
+        .onActionUpdate((event: GestureEvent) => {
+          if (event.offsetX <= 0) {
+            this.drawerDragX = event.offsetX;
+          } else {
+            this.drawerDragX = Math.min(20, event.offsetX * 0.12);
+          }
+        })
+        .onActionEnd((event: GestureEvent) => {
+          if (event.offsetX < -72 || event.velocityX < -380) {
+            const v: number = Math.min(8, Math.max(0, Math.abs(event.velocityX) / 280));
+            this.closeDrawer(v);
+          } else {
+            this.getUIContext().animateTo(animDrawerOpen(), () => {
+              this.drawerDragX = 0;
+            });
+          }
+        })
+        .onActionCancel(() => {
+          this.getUIContext().animateTo(animDrawerOpen(), () => {
+            this.drawerDragX = 0;
+          });
+        }),
+    )
   }
 
   // ── 弹层：队列 ────────────────────────────────────────────────────────────

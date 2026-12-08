@@ -3206,11 +3206,15 @@ export class ChatStore {
       } else {
         const seen: Set<number> = new Set<number>();
         for (let i = 0; i < this.outlineTurns.length; i++) {
-          seen.add(this.outlineTurns[i].id);
+          const oid: number = this.outlineTurns[i].db_id ?? this.outlineTurns[i].id ?? 0;
+          if (oid > 0) {
+            seen.add(oid);
+          }
         }
         const prepend: HistoryTurnOutline[] = [];
         for (let i = 0; i < turns.length; i++) {
-          if (!seen.has(turns[i].id)) {
+          const tid: number = turns[i].db_id ?? turns[i].id ?? 0;
+          if (tid <= 0 || !seen.has(tid)) {
             prepend.push(turns[i]);
           }
         }

@@ -225,5 +225,8 @@ export function seqLabel(seq: number): string {
 
 /** 用户消息为空时的占位（web `turn.userText || '(empty)'`）。 */
 export function userTextOrPlaceholder(userText: string): string {
-  return userText.length > 0 ? userText : '(empty)';
+  if (userText === undefined || userText === null || userText.length === 0) {
+    return '(empty)';
+  }
+  return userText;
 }

@@ -213,10 +213,26 @@ export function lightboxTransition(): TransitionEffect {
  * ⚠️ 用 `.transition()` 而非 `.opacity(三元)`：静息态 = 组件自身属性 = **可见** ⇒ fail-safe
  *    （门禁 ⑨；`tools/lint/anim-opacity-gate.sh`）。
  */
+/** 侧边栏展开真实物理弹簧（轻微回弹、有弹性跟手感）。 */
+export function animDrawerOpen(): AnimateParam {
+  return { curve: curves.interpolatingSpring(0, 1, 280, 26) };
+}
+
+/** 侧边栏收起物理弹簧（临界阻尼、零超调回弹，支持传入跟手甩动初速度）。 */
+export function animDrawerClose(velocity: number = 0): AnimateParam {
+  return { curve: curves.interpolatingSpring(velocity, 1, 360, 36) };
+}
+
 export function drawerTransition(): TransitionEffect {
-  return TransitionEffect.translate({ x: -MOTION_DRAWER_SLIDE_VP })
-    .animation({ duration: MOTION_BASE_MS, curve: sheetCurve() })
-    .combine(TransitionEffect.OPACITY.animation({ duration: MOTION_FAST_MS }));
+  return TransitionEffect.asymmetric(
+    TransitionEffect.translate({ x: -MOTION_DRAWER_SLIDE_VP })
+      .combine(TransitionEffect.scale({ x: 0.96, y: 0.98, centerX: '0%', centerY: '50%' }))
+      .combine(TransitionEffect.OPACITY)
+      .animation({ curve: curves.interpolatingSpring(0, 1, 280, 26) }),
+    TransitionEffect.translate({ x: -MOTION_DRAWER_SLIDE_VP })
+      .combine(TransitionEffect.OPACITY)
+      .animation({ curve: curves.interpolatingSpring(0, 1, 360, 36) }),
+  );
 }
 
 /**
