@@ -225,7 +225,7 @@ import { PanelRowCard, ROW_TRAIL_CHEVRON, ROW_TRAIL_CLOSE, ROW_TRAIL_DELETE, ROW
 import { TerminalSheet } from '../components/TerminalSheet';
 import { SessSheet, SearchHitsSheet, ContextSheet } from '../components/MenuSheets';
 import { AskUserSheet } from '../components/AskUserSheet';
-import { animBase, animFast, drawerTransition, fadeTransition, sheetTransition } from '../components/anim';
+import { animBase, animFast, animPhysicsSpring, drawerTransition, fadeTransition, sheetTransition } from '../components/anim';
 // 运行面板「运行中 @2s / 静息 @30s」的自适应轮询预算（web `useTasks.ts:117-122` + `TasksPanel.tsx:48-54` 同源）
 import { panelPollMs } from '../core/panels';
 // 会话面切换的入场位移档（动效数值只许从底座 `core/motion.ets` 取；⛔ 页面不写字面量）
@@ -6483,6 +6483,9 @@ struct Index {
             }
             return this.store.fetchTurnFileContext(turnID, path);
           },
+          onThresholdBuzz: () => {
+            this.buzz(HAPTIC_EVENT_CONFIRM);
+          },
           onClose: () => {
             this.showReview = false;
           },
@@ -8046,6 +8049,7 @@ struct Index {
               usage: this.usage,
               theme: this.themeName,
               onRefresh: () => {
+                this.buzz(HAPTIC_EVENT_SELECT);
                 if (this.store !== null) {
                   void this.store.loadStatus();
                 }
@@ -12281,15 +12285,19 @@ struct Index {
         subAgentOpenable: true,
         cwd: this.store !== null ? this.store.cwd : '',
         onOpenReview: (summary: TurnDiffSummary, focusPath: string) => {
+          this.buzz(HAPTIC_EVENT_SELECT);
           this.reviewTurnLabel = this.promptTextForTurn(row.turnID);
           this.reviewTurnID = row.turnID;
           this.reviewFiles = summary.files;
           this.reviewTotalAdded = summary.totalAdded;
           this.reviewTotalRemoved = summary.totalRemoved;
           this.reviewFocusPath = focusPath;
-          this.showReview = true;
+          animateTo(animPhysicsSpring(0), () => {
+            this.showReview = true;
+          });
         },
         onRateFeedback: (target: number) => {
+          this.buzz(HAPTIC_EVENT_TOGGLE);
           if (this.store !== null) {
             void this.store.submitFeedback(row, target, this.promptTextForTurn(row.turnID));
           }
@@ -14019,6 +14027,7 @@ class ChatRowDataSource implements IDataSource {
     const prevKeys: string[] = this.keys;
     this.rows = next;
     this.chatId = chatId;
+    AppStorage.setOrCreate<string>('activeChatId', chatId);
     const keys: string[] = [];
     for (let i = 0; i < next.length; i++) {
       keys.push(sessionScopedRowKey(chatId, next[i]));

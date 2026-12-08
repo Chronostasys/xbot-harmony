@@ -478,6 +478,7 @@ export struct MessageRowView {
       }
       if (!this.row.isLive && !this.liveActive) {
         TurnFooterView({
+          turnID: this.row.turnID,
           iterations: this.row.iterations,
           changedFiles: this.row.changedFiles,
           cwd: this.cwd,

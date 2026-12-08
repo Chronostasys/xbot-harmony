@@ -19,6 +19,7 @@
         "startWindowBackground": "$color:start_window_background",
         "startWindow": "$profile:startWindow",
         "exported": true,
+        "continuable": true,
         "backgroundModes": ["dataTransfer"],
         "skills": [
           {

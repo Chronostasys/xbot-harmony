@@ -10,6 +10,7 @@
 import { Palette, paletteOf, surfacesOf } from '../core/theme';
 import { FS_CAPTION, FS_META, R_LG, R_MD, R_XL, SP_1, SP_2, SP_3 } from '../core/tokens';
 import { PRESS_OPACITY, surfaceFillOf } from '../core/design';
+import { animPhysicsSpring } from './anim';
 import { DiffFile, DiffLine, parseUnifiedDiff } from '../core/diffparse';
 import {
   ParsedHunk,
@@ -189,6 +190,7 @@ struct ReviewGapBlock {
           .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
           .borderRadius(6)
           .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
+          .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
           .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
           .onClick(() => {
             this.expandBatch();
@@ -205,6 +207,7 @@ struct ReviewGapBlock {
             .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
             .borderRadius(5)
             .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
+            .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
             .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onClick(() => {
               this.expandDown(10);
@@ -222,6 +225,7 @@ struct ReviewGapBlock {
             .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
             .borderRadius(5)
             .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
+            .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
             .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onClick(() => {
               this.expandUp(10);
@@ -460,15 +464,17 @@ export struct ReviewSheet {
     async (turnID: number, path: string): Promise<TurnFileContext> => {
       return { available: false };
     };
+  onThresholdBuzz: () => void = () => {};
   onClose: () => void = () => {};
 
   @State sheetOffsetY: number = 640;
   @State backdropOpacity: number = 0;
   @State dragY: number = 0;
   private closing: boolean = false;
+  private thresholdCrossed: boolean = false;
 
   aboutToAppear(): void {
-    animateTo({ duration: 240, curve: Curve.EaseOut }, () => {
+    animateTo(animPhysicsSpring(0), () => {
       this.sheetOffsetY = 0;
       this.backdropOpacity = 1;
     });
@@ -482,19 +488,17 @@ export struct ReviewSheet {
     return paletteOf(this.themeId());
   }
 
-  private triggerClose(): void {
+  private triggerClose(velocity: number = 0): void {
     if (this.closing) {
       return;
     }
     this.closing = true;
-    animateTo({
-      duration: 200,
-      curve: Curve.EaseIn,
-      onFinish: () => {
-        this.onClose();
-      },
-    }, () => {
-      this.sheetOffsetY = 720;
+    const p: AnimateParam = animPhysicsSpring(velocity);
+    p.onFinish = () => {
+      this.onClose();
+    };
+    animateTo(p, () => {
+      this.sheetOffsetY = 760;
       this.dragY = 0;
       this.backdropOpacity = 0;
     });
@@ -557,20 +561,31 @@ export struct ReviewSheet {
           .alignItems(VerticalAlign.Center)
         }
         .width('100%')
-        .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+        .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+        .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
         .border({ width: { bottom: 0.5 }, color: surfacesOf(this.pal()).hairline })
         .gesture(
           PanGesture({ direction: PanDirection.Down, distance: 4 })
+            .onActionStart(() => {
+              this.thresholdCrossed = false;
+            })
             .onActionUpdate((ev: GestureEvent) => {
               const dy: number = ev.offsetY > 0 ? ev.offsetY : 0;
               this.dragY = dy;
               this.backdropOpacity = Math.max(0.1, 1 - dy / 360);
+              if (!this.thresholdCrossed && dy >= DISMISS_DRAG_VP) {
+                this.thresholdCrossed = true;
+                this.onThresholdBuzz();
+              } else if (this.thresholdCrossed && dy < DISMISS_DRAG_VP - 12) {
+                this.thresholdCrossed = false;
+              }
             })
             .onActionEnd((ev: GestureEvent) => {
               if (this.dragY >= DISMISS_DRAG_VP || ev.velocityY > 500) {
-                this.triggerClose();
+                const v: number = ev.velocityY > 0 ? Math.min(10, ev.velocityY / 200) : 2;
+                this.triggerClose(v);
               } else {
-                animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+                animateTo(animPhysicsSpring(0), () => {
                   this.dragY = 0;
                   this.backdropOpacity = 1;
                 });
@@ -632,6 +647,7 @@ export struct ReviewSheet {
       .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
       .borderRadius({ topLeft: R_XL, topRight: R_XL })
       .border({ width: { top: 0.5 }, color: surfacesOf(this.pal()).hairline })
+      .geometryTransition(this.turnID > 0 ? `xbot-review-card-${this.turnID}` : '')
       .clip(true)
       .translate({ y: this.sheetOffsetY + this.dragY })
     }

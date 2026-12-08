@@ -9,6 +9,7 @@ import { ChangedFileStat, HistoryIteration } from '../core/types';
 import { Palette, paletteOf, surfacesOf } from '../core/theme';
 import { FS_CAPTION, FS_META, R_MD, R_LG, SP_1, SP_2, SP_3 } from '../core/tokens';
 import { PRESS_OPACITY, RADIUS_CHIP, surfaceFillOf } from '../core/design';
+import { animGentleSpring } from './anim';
 import {
   TurnChangedFile,
   TurnDiffSummary,
@@ -22,6 +23,7 @@ const COLOR_DEL: string = '#F43F5E';
 @Component
 export struct TurnFooterView {
   /** 普通成员（非 @Prop）：已完成轮次的迭代/改动列表不可变，避免 ArkUI 每次父重绘深拷贝。 */
+  turnID: number = 0;
   iterations: HistoryIteration[] = [];
   changedFiles: ChangedFileStat[] = [];
   cwd: string = '';
@@ -133,7 +135,9 @@ export struct TurnFooterView {
         .alignItems(VerticalAlign.Center)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
         .onClick(() => {
-          this.filesExpanded = !this.filesExpanded;
+          animateTo(animGentleSpring(), () => {
+            this.filesExpanded = !this.filesExpanded;
+          });
         })
 
         Button({ type: ButtonType.Normal }) {
@@ -151,6 +155,7 @@ export struct TurnFooterView {
         .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
         .borderRadius(RADIUS_CHIP)
         .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
+        .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
         .onClick(() => {
           this.onOpenReview(summary, '');
@@ -208,6 +213,8 @@ export struct TurnFooterView {
     .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
     .borderRadius(R_LG)
     .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
+    .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
+    .geometryTransition(this.turnID > 0 ? `xbot-review-card-${this.turnID}` : '')
     .clip(true)
   }
 }

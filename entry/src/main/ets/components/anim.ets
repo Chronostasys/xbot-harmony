@@ -99,6 +99,23 @@ export function animEaseOutDelayed(delayMs: number, durationMs: number): Animate
   return { duration: durationMs, curve: EASE_OUT_CSS, delay: delayMs };
 }
 
+/**
+ * 真实物理弹簧（`curves.interpolatingSpring`，API 10+）：
+ * 支持传入松手初速度 `velocity`，用于底部抽屉（ReviewSheet）入场、跟手甩动关闭与弹性回弹。
+ */
+export function animPhysicsSpring(velocity: number = 0): AnimateParam {
+  return { curve: curves.interpolatingSpring(velocity, 1, 260, 26) };
+}
+
+/** 轻柔物理弹簧（无明显超调），用于卡片展开/折叠（如 TurnFooterView 文件列表）。 */
+let gentleSpringMemo: ICurve | undefined = undefined;
+export function animGentleSpring(): AnimateParam {
+  if (gentleSpringMemo === undefined) {
+    gentleSpringMemo = curves.interpolatingSpring(0, 1, 220, 26);
+  }
+  return { curve: gentleSpringMemo };
+}
+
 // ── 「在飞」呼吸刻度（**整组唯一心跳**；波5e 共享语言，契约见 `docs/DESIGN-SYSTEM.md §8`）──
 /**
  * 主呼吸刻度 = **直接引用 `core/orb.ets` 的 `ORB_BREATH_MS`**（8×D_SLOW = 2560ms）——

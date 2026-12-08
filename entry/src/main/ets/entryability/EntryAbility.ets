@@ -58,6 +58,20 @@ export default class EntryAbility extends UIAbility {
   /** 主窗口引用（**只为注销**上面的监听；窗口本身随 ability 销毁）。 */
   private mainWin: window.Window | null = null;
 
+  /**
+   * 跨设备无缝接续（HarmonyOS Continuation）：
+   * 手机上打开对话时，靠近同一华为账号下的 MatePad / 鸿蒙 PC 会在 Dock 弹出接续图标，
+   * 点击直接将当前会话 `chat_id` 接续到目标设备继续阅读或 Review。
+   */
+  onContinue(wantParam: Record<string, Object>): AbilityConstant.OnContinueResult {
+    const activeChat: string | undefined = AppStorage.get<string>('activeChatId');
+    if (activeChat !== undefined && activeChat.length > 0) {
+      wantParam['chat_id'] = activeChat;
+      hilog.info(DOMAIN, TAG, 'onContinue: transferring chat_id=%{public}s', activeChat);
+    }
+    return AbilityConstant.OnContinueResult.AGREE;
+  }
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // ⛔ **系统表面跟随主题**（原为硬编码深色 —— 浅色主题下会造成"外壳深、卡片浅"的割裂）。
     //   应用自带完整语义色板，但**系统绘制的表面不听色板**：模糊材质（`backgroundBlurStyle`

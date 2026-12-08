@@ -175,16 +175,16 @@ ok(`④ 唯一入口确实被复用（this.buzz(...) ≥ 1，实得 ${indexBuzzC
   let m: RegExpExecArray | null = re.exec(indexSrc);
   while (m !== null) { args.push(m[1].trim()); m = re.exec(indexSrc); }
   ok(`⑥ 扫到 this.buzz(...) 调用点 > 0（实得 ${args.length}）—— 零扫描判红`, args.length > 0);
-  eq('⑥ 恰好 5 个落点（唯一入口的 5 个复用点）', args.length, 5);
-  eq('⑥ 5 个落点**全部**传了事件名（⛔ 无空参 this.buzz()）',
-    args.filter((a: string) => a.length > 0).length, 5);
+  eq('⑥ 恰好 9 个落点（唯一入口的 9 个复用点）', args.length, 9);
+  eq('⑥ 9 个落点**全部**传了事件名（⛔ 无空参 this.buzz()）',
+    args.filter((a: string) => a.length > 0).length, 9);
   const countOf = (name: string): number => args.filter((a: string) => a.indexOf(name) >= 0).length;
   eq('⑥ send ×1（发送）', countOf('HAPTIC_EVENT_SEND'), 1);
   eq('⑥ stop ×1（打断；与 send 共入口，由 interrupt 判别 ⇒ 同一条 arg 含两者）',
     countOf('HAPTIC_EVENT_STOP'), 1);
-  eq('⑥ select ×2（/ 命令 + @ 文件）', countOf('HAPTIC_EVENT_SELECT'), 2);
-  eq('⑥ toggle ×1（星标会话）', countOf('HAPTIC_EVENT_TOGGLE'), 1);
-  eq('⑥ confirm ×1（回退并重发成功）', countOf('HAPTIC_EVENT_CONFIRM'), 1);
+  eq('⑥ select ×4（/ 命令 + @ 文件 + 刷新上下文 + 打开 Review）', countOf('HAPTIC_EVENT_SELECT'), 4);
+  eq('⑥ toggle ×2（星标会话 + 点赞/点踩）', countOf('HAPTIC_EVENT_TOGGLE'), 2);
+  eq('⑥ confirm ×2（回退并重发成功 + ReviewSheet 下拉过阈）', countOf('HAPTIC_EVENT_CONFIRM'), 2);
 }
 
 if (fail > 0) { console.log(`  haptics: ${pass} passed, ${fail} failed`); process.exit(1); }
