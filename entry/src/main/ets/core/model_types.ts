@@ -33,13 +33,17 @@ export type ToolStatus = 'generating' | 'pending' | 'running' | 'done' | 'failed
 /**
  * 线格式工具状态 → 模型状态（**唯一实现**：adapter 与 hydrate 必须同源，
  * 否则"同一 status 字符串"在两个入口被翻译成两种语义）。
- * `error` 与 `done` 同义（服务端两种拼写）；未知 ⇒ `pending`。
+ * `error` / `failed` / `timeout` 等失败态统一归入 `failed`（绝不误判为 `done`）；未知 ⇒ `pending`。
  */
 export function toolStatusOf(s: string | undefined): ToolStatus {
-  if (s === 'done' || s === 'error') return 'done';
-  if (s === 'failed') return 'failed';
-  if (s === 'running') return 'running';
-  if (s === 'generating') return 'generating';
+  const raw: string = s !== undefined ? s.toLowerCase() : '';
+  if (raw === 'error' || raw === 'failed' || raw === 'fail' || raw === 'err'
+    || raw === 'timeout' || raw === 'timed_out' || raw === 'all-failed') {
+    return 'failed';
+  }
+  if (raw === 'done') return 'done';
+  if (raw === 'running' || raw === 'executing') return 'running';
+  if (raw === 'generating') return 'generating';
   return 'pending';
 }
 
