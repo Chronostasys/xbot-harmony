@@ -2448,18 +2448,37 @@ struct Index {
    * 关闭瞬间：把冻结期间积累的 pendingSync **一次性刷回**（见 scheduleSync 的冻结注释）。
    * ⚠️ 只在关（false 转变）时刷——打开时不动（打开那一刻本来就没有冻结数据）。
    */
+  private drawerSyncTimer: number = -1;
+
   onDrawerChanged(): void {
     // ⚡ 打开时停掉 pulse timer（防止 600ms @State 写入导致掉帧）
-    if (this.showDrawer && this.pulseTimer >= 0) {
-      clearInterval(this.pulseTimer);
-      this.pulseTimer = -1;
+    if (this.showDrawer) {
+      if (this.drawerSyncTimer >= 0) {
+        clearTimeout(this.drawerSyncTimer);
+        this.drawerSyncTimer = -1;
+      }
+      if (this.pulseTimer >= 0) {
+        clearInterval(this.pulseTimer);
+        this.pulseTimer = -1;
+      }
+      return;
     }
+    // ⚡ 关键优化（消除关闭侧边栏卡顿 2s）：
+    //   `closeDrawer()` 在 `animateTo` 闭包里置 `showDrawer = false`，若此处同步调用
+    //   `syncFrom(s)` 会把整页状态重建与抽屉退场动画绑在同一帧里阻塞主线程。
+    //   延迟到抽屉退场动画（~240ms）结束后再补一次 `syncFrom`，让收起动画满帧丝滑。
     if (!this.showDrawer && this.pendingSync !== null) {
       const s: ChatStore | null = this.pendingSync;
       this.pendingSync = null;
-      if (s !== null && s === this.store) {
-        this.syncFrom(s);
+      if (this.drawerSyncTimer >= 0) {
+        clearTimeout(this.drawerSyncTimer);
       }
+      this.drawerSyncTimer = setTimeout(() => {
+        this.drawerSyncTimer = -1;
+        if (!this.showDrawer && s !== null && s === this.store) {
+          this.syncFrom(s);
+        }
+      }, 260);
     }
   }
 
@@ -12216,10 +12235,9 @@ struct Index {
         fontScaleV: this.fontScale(),
         wrapCodeV: this.wrapCode(),
         orb: this.orbOn(),
-        // §21.122bx：浮层覆盖聊天区时**停表**（光球 30fps Canvas 是流式期唯一实测到的 CPU 地板；
-        // 被浮层盖住 ⇒ 无人看见，却与浮层入场动画抢帧预算）。语义与"后台停表"同一条通道。
-        // ⚡ 2026-10-20 P0：用户滚动时也停表（20Hz @State 更新与滚动手势争抢主线程 → 粘滞+掉帧）。
-        paused: this.anyModalOpen() || this.userScrolling || (this.userTouchActive && this.busy),
+        // ⚡ 历史已提交行没有在飞光球/打字机（`paused` 仅被 `LiveIterationBlock` 消费，见 MessageRow.ets:571）。
+        //   传常量 `true` 避免开关侧边栏/弹层、滚动起停、触摸抬起时触发整屏历史行全量重绘！
+        paused: true,
         onImage: (src: string) => {
           this.openImage(src);
         },
@@ -12326,9 +12344,7 @@ struct Index {
         fontScaleV: this.fontScale(),
         wrapCodeV: this.wrapCode(),
         orb: this.orbOn(),
-        // §21.122bx：浮层覆盖聊天区时**停表**（光球 30fps Canvas 是流式期唯一实测到的 CPU 地板；
-        // 被浮层盖住 ⇒ 无人看见，却与浮层入场动画抢帧预算）。语义与"后台停表"同一条通道。
-        // ⚡ 2026-10-20 P0：用户滚动时也停表（20Hz @State 更新与滚动手势争抢主线程 → 粘滞+掉帧）。
+        // §21.122bx：仅 live 行持有 30fps 光球与打字机，浮层遮挡/滚动时停表。
         paused: this.anyModalOpen() || this.userScrolling || (this.userTouchActive && this.busy),
         onImage: (src: string) => {
           this.openImage(src);

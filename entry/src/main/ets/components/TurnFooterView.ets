@@ -1,13 +1,9 @@
 /**
  * TurnFooterView.ets —— 已完成助手轮次的底部交互栏（web `TurnFooter.tsx` 同构）。
  *
- * 1. 文件改动汇总卡片（`N files changed +A -R > [Review]`）：
- *    - 点击左侧展开/折叠该轮改动文件列表（文件名 + 路径 + 单文件 +A -R）；
- *    - 点击右侧 `Review` 按钮或任意文件行，弹出底部 `ReviewSheet` 查看完整 diff 与上下文。
- * 2. 静态操作与时间行（`[复制] [👍] [👎] 4m ago`）：
- *    - 一键复制回复正文；
- *    - 点赞 / 点踩与后端 `/api/feedback`（SQLite）实时同步，供后续 DPO / RL 使用；
- *    - 相对时间展示。
+ * 性能纪律（见 `docs/ARKTS-GOTCHAS.md`）：
+ *   - `iterations` / `changedFiles` 为普通成员（严禁 `@Prop` 深拷贝整轮工具与 diff 数据）；
+ *   - `summary` 与 `relTime` 在 `aboutToAppear()` 一次性算好缓存，`build()` 内零解析、零数组分配。
  */
 import { ChangedFileStat, HistoryIteration } from '../core/types';
 import { Palette, paletteOf, surfacesOf } from '../core/theme';
@@ -25,10 +21,11 @@ const COLOR_DEL: string = '#F43F5E';
 
 @Component
 export struct TurnFooterView {
-  @Prop iterations: HistoryIteration[] = [];
-  @Prop changedFiles: ChangedFileStat[] = [];
-  @Prop cwd: string = '';
-  @Prop timestamp: string = '';
+  /** 普通成员（非 @Prop）：已完成轮次的迭代/改动列表不可变，避免 ArkUI 每次父重绘深拷贝。 */
+  iterations: HistoryIteration[] = [];
+  changedFiles: ChangedFileStat[] = [];
+  cwd: string = '';
+  timestamp: string = '';
   @Prop feedbackRating: number = 0;
   @Prop theme: string = 'dark';
   @StorageProp('appTheme') appTheme: string = '';
@@ -39,6 +36,15 @@ export struct TurnFooterView {
 
   @State filesExpanded: boolean = false;
 
+  /** 挂载时一次性聚合缓存，build() 内零重复解析 unified diff。 */
+  private cachedSummary: TurnDiffSummary = new TurnDiffSummary([], 0, 0);
+  private cachedRelTime: string = '';
+
+  aboutToAppear(): void {
+    this.cachedSummary = aggregateTurnDiffs(this.iterations, this.cwd, this.changedFiles);
+    this.cachedRelTime = formatRelativeTime(this.timestamp, Date.now());
+  }
+
   private themeId(): string {
     return this.appTheme.length > 0 ? this.appTheme : this.theme;
   }
@@ -47,19 +53,11 @@ export struct TurnFooterView {
     return paletteOf(this.themeId());
   }
 
-  private diffSummary(): TurnDiffSummary {
-    return aggregateTurnDiffs(this.iterations, this.cwd, this.changedFiles);
-  }
-
-  private relTimeText(): string {
-    return formatRelativeTime(this.timestamp, Date.now());
-  }
-
   build() {
     Column({ space: SP_2 }) {
       // 1. 改动文件汇总卡片（有文件改动时显示）
-      if (this.diffSummary().files.length > 0) {
-        this.ChangedFilesCard(this.diffSummary())
+      if (this.cachedSummary.files.length > 0) {
+        this.ChangedFilesCard(this.cachedSummary)
       }
 
       // 2. 底部静态操作栏（点赞 / 点踩 / 相对时间；复制已由长按菜单承担）
@@ -94,8 +92,8 @@ export struct TurnFooterView {
           this.onRate(-1);
         })
 
-        if (this.relTimeText().length > 0) {
-          Text(this.relTimeText())
+        if (this.cachedRelTime.length > 0) {
+          Text(this.cachedRelTime)
             .fontSize(FS_META)
             .fontColor(this.pal().textMuted)
             .margin({ left: 4 })
