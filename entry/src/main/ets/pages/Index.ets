@@ -279,6 +279,46 @@ class AskSelection {
  *   这样行体（原封不动的 `s: SessionItem` 渲染）**一个字都不用改**，也不需要把渲染字段
  *   塞回纯逻辑模块（保持 `core/` 只谈分组语义）。
  */
+class DrawerItemDataSource implements IDataSource {
+  private items: SessionItem[];
+  private listeners: DataChangeListener[] = [];
+
+  constructor(items: SessionItem[]) {
+    this.items = items;
+  }
+
+  replace(next: SessionItem[]): void {
+    this.items = next;
+    for (let i = 0; i < this.listeners.length; i++) {
+      this.listeners[i].onDataReloaded();
+    }
+  }
+
+  totalCount(): number {
+    return this.items.length;
+  }
+
+  getData(index: number): SessionItem {
+    if (index < 0 || index >= this.items.length) {
+      return this.items[0];
+    }
+    return this.items[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const idx: number = this.listeners.indexOf(listener);
+    if (idx >= 0) {
+      this.listeners.splice(idx, 1);
+    }
+  }
+}
+
 class DrawerGroup {
   /** 组键（path = 完整目录 / `__unset__`；time = 桶名；status = 状态名）。 */
   key: string = '';
@@ -288,6 +328,8 @@ class DrawerGroup {
   tip: string = '';
   /** 组成员（**原始行**，顺序 = 纯逻辑给的顺序）。 */
   items: SessionItem[] = [];
+  /** 虚拟化数据源（供 ListItemGroup 内 LazyForEach 按需创建/销毁可见行，消除关抽屉 1-2s 卡顿）。 */
+  ds: DrawerItemDataSource = new DrawerItemDataSource([]);
 }
 
 /**
@@ -6120,10 +6162,9 @@ struct Index {
           this.ChatView()
         }
         .width('100%').height('100%')
-        .scale({ x: this.showDrawer ? 0.965 : 1, y: this.showDrawer ? 0.965 : 1 })
-        .translate({ x: this.showDrawer ? 12 : 0 })
-        .borderRadius(this.showDrawer ? 16 : 0)
-        .clip(this.showDrawer)
+        // 纯 GPU 景深缩放 + 轻位移（不加 borderRadius/clip，避免 RenderService 分配/销毁全屏离屏 FBO）
+        .scale({ x: this.showDrawer ? 0.975 : 1, y: this.showDrawer ? 0.975 : 1 })
+        .translate({ x: this.showDrawer ? 10 : 0 })
       }
 
       // ── 模态遮罩（**单一真源**：`core/overlays.hasOverlay`）───────────────────────────────
@@ -8777,6 +8818,8 @@ struct Index {
     return gs;
   }
 
+  private drawerDsMap: Map<string, DrawerItemDataSource> = new Map();
+
   private drawerGroupsCompute(): DrawerGroup[] {
     const cat: string = this.sessionCategory();
     // ⚡ 每帧只算**一次** starred（原：filteredSessions 内一次 + 这里一次 ⇒ 两次 JSON 解析）。
@@ -8807,11 +8850,20 @@ struct Index {
       if (items.length === 0) {
         continue;
       }
+      const dsKey: string = `${cat}#${g.key}`;
+      let ds: DrawerItemDataSource | undefined = this.drawerDsMap.get(dsKey);
+      if (ds === undefined) {
+        ds = new DrawerItemDataSource(items);
+        this.drawerDsMap.set(dsKey, ds);
+      } else {
+        ds.replace(items);
+      }
       const dg: DrawerGroup = new DrawerGroup();
       dg.key = g.key;
       dg.title = groupTitle(g.key, cat);
       dg.tip = '';
       dg.items = items;
+      dg.ds = ds;
       out.push(dg);
     }
     // path 组的**重名消歧**：web 把完整路径放在 hover tooltip（`SessionGroup.tsx:82`），
@@ -13169,7 +13221,7 @@ struct Index {
               }
             }
             if (!this.isGroupCollapsed(this.sessionCategory(), g.key)) {
-              ForEach(g.items, (s: SessionItem, sIdx: number) => {
+              LazyForEach(g.ds, (s: SessionItem, sIdx: number) => {
                 ListItem() {
                   Column() {
                     // 行体：**扁平行**（无卡片/无描边/无阴影）—— 结构靠发丝线，选中靠一档填充。
@@ -13378,6 +13430,7 @@ struct Index {
           }
         }
         .layoutWeight(1).width('100%')
+        .cachedCount(3)
         .scrollBar(BarState.Off)
         // 组头吸顶：⛔ 只有 `ListItemGroup.header` 才吸，普通 `ListItem` 写了**静默无效**。
         .sticky(StickyStyle.Header)
