@@ -1,10 +1,11 @@
 /**
  * ReviewSheet.ets —— 鸿蒙端底部弹出式 Turn Diff Review 面板（web `MobileReviewSheet` + `ReviewPanel` 同构）。
  *
- * - 从底部平滑滑入（`translate y` + 背景渐显），支持顶部手柄 1:1 跟手下拉关闭，点 `×` 或遮罩 1 步直退回对话。
- * - 按需调用 `onFetchContext(turnID, path)`（`GET /api/turn-diff`）补全完整文件上下文；
- * - 未改动区间由独立 `@Component ReviewGapBlock` 承载（避免带参 `@Builder` 首帧快照不刷新），
- *   并按有界步长（+10 / +50）分批展开，彻底杜绝大文件一次性挂载上千行导致主线程卡死。
+ * 性能与 ArkUI 纪律（见 `docs/ARKTS-GOTCHAS.md`）：
+ *   1. 大数组/对象（`files` / `file` / `afterLines`）一律用普通成员（禁止 `@Prop` 深拷贝，防卡死）；
+ *   2. 折叠区间由独立 `@Component ReviewGapBlock` 承载，直接维护 `@State topRows / bottomRows / remainCount`，
+ *      `build()` 内零数组分配、零 `if/else` 整树拆建；
+ *   3. 有界步长展开（`+10` / `+40`），杜绝一次性挂载上千节点阻塞主线程。
  */
 import { Palette, paletteOf, surfacesOf } from '../core/theme';
 import { FS_CAPTION, FS_META, R_LG, R_MD, R_XL, SP_1, SP_2, SP_3 } from '../core/tokens';
@@ -22,7 +23,7 @@ const COLOR_DEL: string = '#F43F5E';
 const BG_ADD: string = '#1F10B981';
 const BG_DEL: string = '#1FF43F5E';
 const DISMISS_DRAG_VP: number = 96;
-/** 单次点击「+N more lines」最多展开的行数上限，防止千行文件一次性挂载上千节点卡死主线程。 */
+/** 单次点击「+N more lines」最多展开的行数上限，防止大文件一次性挂载过多节点卡死主线程。 */
 const MAX_BATCH_EXPAND_LINES: number = 40;
 
 class NumberedLine {
@@ -36,21 +37,49 @@ class NumberedLine {
 }
 
 /**
- * 独立 `@Component` 承载单个折叠上下文区间（避免带参 `@Builder` 首帧快照问题）。
- * 状态完全内聚在 `@State topShown / bottomShown`，点击即刻增量渲染，且有界步长防主线程卡死。
+ * 独立 `@Component` 承载单个折叠上下文区间：
+ *   - `afterLines` 为普通成员（零 `@Prop` 深拷贝）；
+ *   - `topRows` / `bottomRows` / `remainCount` 为纯 `@State`，仅在点击时增量追加；
+ *   - 单一 `Column` 骨架（无 `if/else` 整树拆建），点击展开按钮零卡顿。
  */
 @Component
 struct ReviewGapBlock {
-  @Prop startLine: number = 1;
-  @Prop endLine: number = 0;
-  @Prop afterLines: string[] = [];
-  @Prop canDown: boolean = false;
-  @Prop canUp: boolean = false;
+  startLine: number = 1;
+  endLine: number = 0;
+  afterLines: string[] = [];
+  canDown: boolean = false;
+  canUp: boolean = false;
   @Prop theme: string = 'dark';
   @StorageProp('appTheme') appTheme: string = '';
 
-  @State topShown: number = 0;
-  @State bottomShown: number = 0;
+  @State topRows: NumberedLine[] = [];
+  @State bottomRows: NumberedLine[] = [];
+  @State remainCount: number = 0;
+
+  private clampedEnd: number = 0;
+  private topCursor: number = 0;
+  private bottomCursor: number = 0;
+
+  aboutToAppear(): void {
+    const maxLen: number = this.afterLines.length;
+    if (this.endLine < this.startLine || maxLen === 0) {
+      this.remainCount = 0;
+      return;
+    }
+    this.clampedEnd = this.endLine > maxLen ? maxLen : this.endLine;
+    if (this.clampedEnd < this.startLine) {
+      this.remainCount = 0;
+      return;
+    }
+    this.topCursor = this.startLine;
+    this.bottomCursor = this.clampedEnd;
+    const total: number = this.clampedEnd - this.startLine + 1;
+    if (total <= 3) {
+      this.expandDown(total);
+    } else {
+      this.remainCount = total;
+    }
+  }
 
   private themeId(): string {
     return this.appTheme.length > 0 ? this.appTheme : this.theme;
@@ -60,54 +89,47 @@ struct ReviewGapBlock {
     return paletteOf(this.themeId());
   }
 
-  private totalLines(): number {
-    if (this.endLine < this.startLine || this.afterLines.length === 0) {
-      return 0;
-    }
-    const clampedEnd: number = this.endLine > this.afterLines.length ? this.afterLines.length : this.endLine;
-    return clampedEnd >= this.startLine ? clampedEnd - this.startLine + 1 : 0;
-  }
-
-  private remaining(): number {
-    const total: number = this.totalLines();
-    const shown: number = this.topShown + this.bottomShown;
-    return total > shown ? total - shown : 0;
-  }
-
-  private sliceLines(fromLine: number, toLine: number): NumberedLine[] {
-    const out: NumberedLine[] = [];
-    if (toLine < fromLine) {
-      return out;
-    }
-    const maxLen: number = this.afterLines.length;
-    for (let ln = fromLine; ln <= toLine; ln++) {
-      if (ln >= 1 && ln <= maxLen) {
-        out.push(new NumberedLine(ln, this.afterLines[ln - 1]));
-      }
-    }
-    return out;
-  }
-
   private expandDown(step: number): void {
-    const rem: number = this.remaining();
+    const rem: number = this.bottomCursor - this.topCursor + 1;
     if (rem <= 0) {
+      this.remainCount = 0;
       return;
     }
-    const add: number = step > rem ? rem : step;
-    this.topShown = this.topShown + add;
+    const count: number = step > rem ? rem : step;
+    const nextTop: NumberedLine[] = this.topRows.slice();
+    for (let i = 0; i < count; i++) {
+      const ln: number = this.topCursor + i;
+      nextTop.push(new NumberedLine(ln, this.afterLines[ln - 1]));
+    }
+    this.topCursor = this.topCursor + count;
+    this.topRows = nextTop;
+    const left: number = this.bottomCursor - this.topCursor + 1;
+    this.remainCount = left > 0 ? left : 0;
   }
 
   private expandUp(step: number): void {
-    const rem: number = this.remaining();
+    const rem: number = this.bottomCursor - this.topCursor + 1;
     if (rem <= 0) {
+      this.remainCount = 0;
       return;
     }
-    const add: number = step > rem ? rem : step;
-    this.bottomShown = this.bottomShown + add;
+    const count: number = step > rem ? rem : step;
+    const prepended: NumberedLine[] = [];
+    const fromLine: number = this.bottomCursor - count + 1;
+    for (let ln = fromLine; ln <= this.bottomCursor; ln++) {
+      prepended.push(new NumberedLine(ln, this.afterLines[ln - 1]));
+    }
+    for (let i = 0; i < this.bottomRows.length; i++) {
+      prepended.push(this.bottomRows[i]);
+    }
+    this.bottomCursor = this.bottomCursor - count;
+    this.bottomRows = prepended;
+    const left: number = this.bottomCursor - this.topCursor + 1;
+    this.remainCount = left > 0 ? left : 0;
   }
 
   private expandBatch(): void {
-    const rem: number = this.remaining();
+    const rem: number = this.remainCount;
     if (rem <= 0) {
       return;
     }
@@ -144,114 +166,90 @@ struct ReviewGapBlock {
   }
 
   build() {
-    if (this.totalLines() > 0) {
-      if (this.totalLines() <= 3 || this.remaining() === 0) {
-        Column() {
-          ForEach(
-            this.sliceLines(this.startLine, this.startLine + this.totalLines() - 1),
-            (item: NumberedLine) => {
-              this.ContextLineRow(item)
-            },
-            (item: NumberedLine) => `all-${item.lineNum}`,
-          )
-        }
-        .width('100%')
-      } else {
-        Column() {
-          if (this.topShown > 0) {
-            ForEach(
-              this.sliceLines(this.startLine, this.startLine + this.topShown - 1),
-              (item: NumberedLine) => {
-                this.ContextLineRow(item)
-              },
-              (item: NumberedLine) => `t-${item.lineNum}`,
-            )
-          }
+    Column() {
+      if (this.topRows.length > 0) {
+        ForEach(this.topRows, (item: NumberedLine) => {
+          this.ContextLineRow(item)
+        }, (item: NumberedLine) => `t-${item.lineNum}`)
+      }
 
-          Row({ space: 8 }) {
+      if (this.remainCount > 0) {
+        Row({ space: 8 }) {
+          Button({ type: ButtonType.Normal }) {
+            Text(
+              this.remainCount > MAX_BATCH_EXPAND_LINES
+                ? `+${this.remainCount} more lines (+${MAX_BATCH_EXPAND_LINES})`
+                : `+${this.remainCount} more lines`,
+            )
+              .fontSize(11)
+              .fontFamily('monospace')
+              .fontColor(this.pal().textSecondary)
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          }
+          .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
+          .borderRadius(6)
+          .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+          .onClick(() => {
+            this.expandBatch();
+          })
+
+          if (this.canDown) {
             Button({ type: ButtonType.Normal }) {
-              Text(
-                this.remaining() > MAX_BATCH_EXPAND_LINES
-                  ? `+${this.remaining()} more lines (+${MAX_BATCH_EXPAND_LINES})`
-                  : `+${this.remaining()} more lines`,
-              )
-                .fontSize(11)
+              Text('+10 ↓')
+                .fontSize(10.5)
                 .fontFamily('monospace')
                 .fontColor(this.pal().textSecondary)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                .padding({ left: 6, right: 6, top: 3, bottom: 3 })
             }
             .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
-            .borderRadius(6)
+            .borderRadius(5)
             .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
             .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onClick(() => {
-              this.expandBatch();
+              this.expandDown(10);
             })
-
-            if (this.canDown) {
-              Button({ type: ButtonType.Normal }) {
-                Text('+10 ↓')
-                  .fontSize(10.5)
-                  .fontFamily('monospace')
-                  .fontColor(this.pal().textSecondary)
-                  .padding({ left: 6, right: 6, top: 3, bottom: 3 })
-              }
-              .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
-              .borderRadius(5)
-              .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
-              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
-              .onClick(() => {
-                this.expandDown(10);
-              })
-            }
-
-            if (this.canUp) {
-              Button({ type: ButtonType.Normal }) {
-                Text('+10 ↑')
-                  .fontSize(10.5)
-                  .fontFamily('monospace')
-                  .fontColor(this.pal().textSecondary)
-                  .padding({ left: 6, right: 6, top: 3, bottom: 3 })
-              }
-              .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
-              .borderRadius(5)
-              .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
-              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
-              .onClick(() => {
-                this.expandUp(10);
-              })
-            }
           }
-          .width('100%')
-          .justifyContent(FlexAlign.Center)
-          .padding({ top: 5, bottom: 5 })
-          .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
-          .border({ width: { top: 0.5, bottom: 0.5 }, color: surfacesOf(this.pal()).hairline })
 
-          if (this.bottomShown > 0) {
-            ForEach(
-              this.sliceLines(
-                this.startLine + this.totalLines() - this.bottomShown,
-                this.startLine + this.totalLines() - 1,
-              ),
-              (item: NumberedLine) => {
-                this.ContextLineRow(item)
-              },
-              (item: NumberedLine) => `b-${item.lineNum}`,
-            )
+          if (this.canUp) {
+            Button({ type: ButtonType.Normal }) {
+              Text('+10 ↑')
+                .fontSize(10.5)
+                .fontFamily('monospace')
+                .fontColor(this.pal().textSecondary)
+                .padding({ left: 6, right: 6, top: 3, bottom: 3 })
+            }
+            .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
+            .borderRadius(5)
+            .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+            .onClick(() => {
+              this.expandUp(10);
+            })
           }
         }
         .width('100%')
+        .justifyContent(FlexAlign.Center)
+        .padding({ top: 5, bottom: 5 })
+        .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+        .border({ width: { top: 0.5, bottom: 0.5 }, color: surfacesOf(this.pal()).hairline })
+      }
+
+      if (this.bottomRows.length > 0) {
+        ForEach(this.bottomRows, (item: NumberedLine) => {
+          this.ContextLineRow(item)
+        }, (item: NumberedLine) => `b-${item.lineNum}`)
       }
     }
+    .width('100%')
   }
 }
 
 @Component
 struct ReviewFileCard {
-  @Prop file: TurnChangedFile = new TurnChangedFile('', '', '', '', 0, 0, '');
-  @Prop turnID: number = 0;
-  @Prop initialExpanded: boolean = true;
+  file: TurnChangedFile = new TurnChangedFile('', '', '', '', 0, 0, '');
+  turnID: number = 0;
+  initialExpanded: boolean = true;
   @Prop theme: string = 'dark';
   @StorageProp('appTheme') appTheme: string = '';
 
@@ -263,7 +261,10 @@ struct ReviewFileCard {
   @State expanded: boolean = true;
   @State ctxLoaded: boolean = false;
   @State hunks: ParsedHunk[] = [];
-  @State afterLines: string[] = [];
+  @State afterReady: boolean = false;
+
+  /** 普通成员存完整文件行，不走 @State/@Prop 深拷贝。 */
+  private afterLines: string[] = [];
 
   aboutToAppear(): void {
     this.expanded = this.initialExpanded;
@@ -301,6 +302,7 @@ struct ReviewFileCard {
         }
         if (res.available === true && res.binary !== true && res.after !== undefined && res.after.length > 0) {
           this.afterLines = res.after.split('\n');
+          this.afterReady = true;
         }
       })
       .catch(() => {
@@ -386,7 +388,7 @@ struct ReviewFileCard {
         } else {
           Column() {
             // 顶部未改动上下文
-            if (this.afterLines.length > 0 && this.hunks[0].newStart > 1) {
+            if (this.afterReady && this.hunks[0].newStart > 1) {
               ReviewGapBlock({
                 startLine: 1,
                 endLine: this.hunks[0].newStart - 1,
@@ -403,7 +405,7 @@ struct ReviewFileCard {
                   this.HunkLineRow(dl)
                 }, (dl: DiffLine, li: number) => `h-${idx}-${li}`)
 
-                if (this.afterLines.length > 0 && idx + 1 < this.hunks.length) {
+                if (this.afterReady && idx + 1 < this.hunks.length) {
                   ReviewGapBlock({
                     startLine: hunk.newEnd + 1,
                     endLine: this.hunks[idx + 1].newStart - 1,
@@ -418,7 +420,7 @@ struct ReviewFileCard {
             }, (hunk: ParsedHunk, idx: number) => `hk-${idx}-${hunk.newStart}`)
 
             // 尾部未改动上下文
-            if (this.afterLines.length > 0 && this.hunks[this.hunks.length - 1].newEnd < this.afterLines.length) {
+            if (this.afterReady && this.hunks[this.hunks.length - 1].newEnd < this.afterLines.length) {
               ReviewGapBlock({
                 startLine: this.hunks[this.hunks.length - 1].newEnd + 1,
                 endLine: this.afterLines.length,
@@ -445,12 +447,12 @@ struct ReviewFileCard {
 
 @Component
 export struct ReviewSheet {
-  @Prop turnLabel: string = '';
-  @Prop turnID: number = 0;
-  @Prop files: TurnChangedFile[] = [];
-  @Prop totalAdded: number = 0;
-  @Prop totalRemoved: number = 0;
-  @Prop focusPath: string = '';
+  turnLabel: string = '';
+  turnID: number = 0;
+  files: TurnChangedFile[] = [];
+  totalAdded: number = 0;
+  totalRemoved: number = 0;
+  focusPath: string = '';
   @Prop theme: string = 'dark';
   @StorageProp('appTheme') appTheme: string = '';
 
