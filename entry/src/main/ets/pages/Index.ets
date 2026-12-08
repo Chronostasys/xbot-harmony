@@ -6459,6 +6459,9 @@ struct Index {
           focusPath: this.reviewFocusPath,
           theme: this.themeName,
           onFetchContext: (turnID: number, path: string): Promise<TurnFileContext> => {
+            if (this.store === null) {
+              return Promise.resolve({ available: false } as TurnFileContext);
+            }
             return this.store.fetchTurnFileContext(turnID, path);
           },
           onClose: () => {
@@ -8024,7 +8027,9 @@ struct Index {
               usage: this.usage,
               theme: this.themeName,
               onRefresh: () => {
-                void this.store.loadStatus();
+                if (this.store !== null) {
+                  void this.store.loadStatus();
+                }
               },
             })
           }
@@ -10462,7 +10467,7 @@ struct Index {
   }
 
   private promptTextForTurn(turnID: number): string {
-    if (turnID <= 0) {
+    if (turnID <= 0 || this.store === null) {
       return '';
     }
     const rows: ChatRow[] = this.store.rows;
@@ -12256,7 +12261,7 @@ struct Index {
           this.toast(msg, TOAST_KIND_COPY);
         },
         subAgentOpenable: true,
-        cwd: this.store.cwd,
+        cwd: this.store !== null ? this.store.cwd : '',
         onOpenReview: (summary: TurnDiffSummary, focusPath: string) => {
           this.reviewTurnLabel = this.promptTextForTurn(row.turnID);
           this.reviewTurnID = row.turnID;
@@ -12267,7 +12272,9 @@ struct Index {
           this.showReview = true;
         },
         onRateFeedback: (target: number) => {
-          void this.store.submitFeedback(row, target, this.promptTextForTurn(row.turnID));
+          if (this.store !== null) {
+            void this.store.submitFeedback(row, target, this.promptTextForTurn(row.turnID));
+          }
         },
         onOpenSubAgent: (sessionKey: string) => {
           this.openSubAgentSession(sessionKey);

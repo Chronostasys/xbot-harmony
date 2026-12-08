@@ -279,7 +279,7 @@ struct ReviewFileCard {
       Text(dl.text)
         .fontSize(11.5)
         .fontFamily('monospace')
-        .fontColor(this.pal().text)
+        .fontColor(this.pal().textPrimary)
         .layoutWeight(1)
     }
     .width('100%')
@@ -298,7 +298,7 @@ struct ReviewFileCard {
         Text(this.file.fileName)
           .fontSize(FS_CAPTION)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.pal().text)
+          .fontColor(this.pal().textPrimary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         if (this.file.dirPath.length > 0) {
@@ -479,7 +479,7 @@ export struct ReviewSheet {
             Text('Review')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
-              .fontColor(this.pal().text)
+              .fontColor(this.pal().textPrimary)
               .layoutWeight(1)
             Button({ type: ButtonType.Normal }) {
               SymbolGlyph($r('sys.symbol.xmark'))
@@ -533,7 +533,7 @@ export struct ReviewSheet {
             .borderRadius(R_MD)
           Text(this.turnLabel.length > 0 ? this.turnLabel : `${this.files.length} files changed`)
             .fontSize(FS_META)
-            .fontColor(this.pal().text)
+            .fontColor(this.pal().textPrimary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)

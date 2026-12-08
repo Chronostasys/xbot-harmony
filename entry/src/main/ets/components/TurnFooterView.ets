@@ -69,7 +69,7 @@ export struct TurnFooterView {
       Row({ space: 4 }) {
         if (this.replyText.length > 0) {
           Button({ type: ButtonType.Normal }) {
-            SymbolGlyph(this.copied ? $r('sys.symbol.checkmark') : $r('sys.symbol.doc_on_doc'))
+            SymbolGlyph(this.copied ? $r('sys.symbol.checkmark') : $r('sys.symbol.rectangle_on_rectangle'))
               .fontSize(14)
               .fontColor([this.copied ? COLOR_ADD : this.pal().textMuted])
           }
@@ -142,7 +142,7 @@ export struct TurnFooterView {
           Text(`${summary.files.length} ${summary.files.length === 1 ? 'file' : 'files'} changed`)
             .fontSize(FS_CAPTION)
             .fontWeight(FontWeight.Medium)
-            .fontColor(this.pal().text)
+            .fontColor(this.pal().textPrimary)
           Text(`+${summary.totalAdded}`)
             .fontSize(FS_META)
             .fontFamily('monospace')
@@ -170,7 +170,7 @@ export struct TurnFooterView {
             Text('Review')
               .fontSize(FS_META)
               .fontWeight(FontWeight.Medium)
-              .fontColor(this.pal().text)
+              .fontColor(this.pal().textPrimary)
           }
           .padding({ left: 10, right: 10, top: 5, bottom: 5 })
         }
@@ -194,7 +194,7 @@ export struct TurnFooterView {
               Text(file.fileName)
                 .fontSize(FS_META)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(this.pal().text)
+                .fontColor(this.pal().textPrimary)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
               if (file.dirPath.length > 0) {
