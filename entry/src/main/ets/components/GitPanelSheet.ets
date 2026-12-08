@@ -36,14 +36,29 @@ import {
   GitChange, GitCommitRow, GitLog, gitDiffFiles, gitFileDir, gitFileName, gitStatText,
   gitStatusLetter, gitStatusTone,
 } from '../core/gitpanel';
+import { fsCodeLanguage } from '../core/files';
 import { t as i18nT } from '../core/i18n';
 
 /** 虚拟化 Diff 行数据源（LazyForEach 支撑任意大 diff，不再硬截断 400 行）。 */
 class GitDiffDataSource implements IDataSource {
   private lines: DiffLine[] = [];
   private listeners: DataChangeListener[] = [];
+  maxCols: number = 0;
 
   setLines(next: DiffLine[]): void {
+    let widest: number = 0;
+    for (let i = 0; i < next.length; i++) {
+      const s: string = next[i].text;
+      let cols: number = 0;
+      for (let j = 0; j < s.length; j++) {
+        const c: number = s.charCodeAt(j);
+        cols += c === 9 ? 4 : (c > 0x7f ? 2 : 1);
+      }
+      if (cols > widest) {
+        widest = cols;
+      }
+    }
+    this.maxCols = widest;
     this.lines = next;
     for (let i = 0; i < this.listeners.length; i++) {
       this.listeners[i].onDataReloaded();
@@ -195,9 +210,15 @@ export struct GitPanelSheet {
   private fullFileForPath: string = '';
   private diffDs: GitDiffDataSource = new GitDiffDataSource();
   private diffDsSource: string = '';
+  @State diffMaxCols: number = 0;
 
   aboutToAppear(): void {
     this.syncDiffDs();
+  }
+
+  private diffContentWidthVp(): number {
+    const needed: number = Math.ceil(LN_W * 2 + 24 + this.diffMaxCols * 7.2 + 40);
+    return needed > 360 ? needed : 360;
   }
 
   onDiffPathChanged(): void {
@@ -221,6 +242,7 @@ export struct GitPanelSheet {
     this.diffDsSource = this.diffText;
     const files: DiffFile[] = this.diffFiles();
     this.diffDs.setLines(files.length > 0 ? files[0].lines : []);
+    this.diffMaxCols = this.diffDs.maxCols;
   }
 
   private openFullFileView(): void {
@@ -474,6 +496,7 @@ export struct GitPanelSheet {
           : (ln.kind === DIFF_DEL ? this.skin().del : this.skin().sub))
         .copyOption(CopyOptions.LocalDevice)
     }
+    .width(this.diffContentWidthVp())
     .constraintSize({ minWidth: '100%' })
     .padding({ right: 16, top: 1, bottom: 1 })
     .backgroundColor(ln.kind === DIFF_ADD ? this.skin().well
@@ -484,6 +507,7 @@ export struct GitPanelSheet {
   @Builder
   HunkRow(ln: DiffLine) {
     Text(ln.text)
+      .width(this.diffContentWidthVp())
       .constraintSize({ minWidth: '100%' })
       .fontSize(fs('type.micro')).fontFamily('monospace').fontColor(this.skin().accent)
       .maxLines(1).textOverflow({ overflow: TextOverflow.Clip })
@@ -506,6 +530,7 @@ export struct GitPanelSheet {
           }
         }, (ln: DiffLine, li: number) => `gl${li}#${ln.kind}#${ln.oldNum}#${ln.newNum}`)
       }
+      .width(this.diffContentWidthVp())
       .constraintSize({ minWidth: '100%' })
       .height('100%')
       .cachedCount(10)
@@ -764,6 +789,7 @@ export struct GitPanelSheet {
               Column() {
                 CodeViewer({
                   content: this.fullFileText,
+                  language: fsCodeLanguage(gitFileName(this.diffPath), ''),
                   theme: this.theme,
                   softWrap: this.fullSoftWrap,
                 })

@@ -881,11 +881,13 @@ export struct FilesSheet {
             .scrollBar(BarState.Auto)
             .align(Alignment.TopStart)
           } else {
-            // 代码/纯文本走原生虚拟化 CodeViewer（行号 + 横向自由滚动，绝不塞进 Markdown code block 硬折行）
+            // 代码/纯文本走原生虚拟化 CodeViewer（行号 + Prism4j 语法高亮 + 横向自由滚动，绝不硬折行）
             Column() {
               CodeViewer({
                 content: this.previewText,
+                language: fsCodeLanguage(baseNameOf(this.previewPath), this.previewLanguage),
                 theme: this.theme,
+                mdTheme: this.mdTheme,
                 softWrap: this.codeSoftWrap,
                 fontScale: this.fontScale,
               })

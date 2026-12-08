@@ -4,12 +4,15 @@
  * 设计要点：
  *   1. 不把代码塞进 MarkdownView code block，杜绝围栏冲突与强行 hard wrap；
  *   2. 纵向 `List` + `LazyForEach` + `cachedCount(8)` 虚拟化，万行大文件零卡顿；
- *   3. 默认单行不折行（`maxLines(1)` + 横向 `Scroll(ScrollDirection.Horizontal)`），
- *      也支持用户按需开启软换行（`softWrap = true`）；
- *   4. 行号列等宽右对齐，与代码正文严格逐行对齐。
+ *   3. 逐行复用 Prism4j 语法高亮（`core/highlight.ets` + `core/mdview.ets:codeTokenColor`），
+ *      仅高亮当前可视区 ~25 行，永不触发整文件 20KB 截断且配色与聊天代码块完全一致；
+ *   4. 非换行模式下预计算最长行显示列宽并显式赋给 `List.width(contentWidthVp)`，
+ *      确保外层 `Scroll(ScrollDirection.Horizontal)` 在 ArkUI 下真正可左右自由滚动。
  */
 import { Palette, paletteOf, surfacesOf } from '../core/theme';
-import { surfaceFillOf } from '../core/design';
+import { HlSpan, highlightCode } from '../core/highlight';
+import { codeTokenColor } from '../core/mdview';
+import { codeBgOf, DEFAULT_MD_THEME } from '../core/mdtheme';
 
 class CodeLineItem {
   num: number;
@@ -21,16 +24,40 @@ class CodeLineItem {
   }
 }
 
+/** 计算单行显示列宽（ASCII=1，Tab=4，CJK/宽字符=2），用于给横向 Scroll 内的 List 设真实宽度。 */
+function visualColsOf(line: string): number {
+  let cols: number = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c: number = line.charCodeAt(i);
+    if (c === 9) {
+      cols += 4;
+    } else if (c > 0x7f) {
+      cols += 2;
+    } else {
+      cols += 1;
+    }
+  }
+  return cols;
+}
+
 class CodeLineDataSource implements IDataSource {
   private lines: CodeLineItem[] = [];
   private listeners: DataChangeListener[] = [];
+  maxCols: number = 0;
 
   setContent(raw: string): number {
     const parts: string[] = raw.length > 0 ? raw.split('\n') : [];
     const next: CodeLineItem[] = new Array<CodeLineItem>(parts.length);
+    let widest: number = 0;
     for (let i = 0; i < parts.length; i++) {
-      next[i] = new CodeLineItem(i + 1, parts[i]);
+      const line: string = parts[i];
+      next[i] = new CodeLineItem(i + 1, line);
+      const cols: number = visualColsOf(line);
+      if (cols > widest) {
+        widest = cols;
+      }
     }
+    this.maxCols = widest;
     this.lines = next;
     for (let i = 0; i < this.listeners.length; i++) {
       this.listeners[i].onDataReloaded();
@@ -66,24 +93,37 @@ class CodeLineDataSource implements IDataSource {
 @Component
 export struct CodeViewer {
   @Prop @Watch('onContentChanged') content: string = '';
+  @Prop language: string = '';
   @Prop theme: string = 'dark';
+  @Prop mdTheme: string = DEFAULT_MD_THEME;
   @StorageProp('appTheme') appTheme: string = '';
+  @StorageProp('mdTheme') appMdTheme: string = '';
   @Prop softWrap: boolean = false;
   @Prop fontScale: number = 1;
 
   @State lineCount: number = 0;
+  @State maxCols: number = 0;
   private ds: CodeLineDataSource = new CodeLineDataSource();
 
   aboutToAppear(): void {
-    this.lineCount = this.ds.setContent(this.content);
+    this.syncContent();
   }
 
   onContentChanged(): void {
+    this.syncContent();
+  }
+
+  private syncContent(): void {
     this.lineCount = this.ds.setContent(this.content);
+    this.maxCols = this.ds.maxCols;
   }
 
   private themeId(): string {
     return this.appTheme.length > 0 ? this.appTheme : this.theme;
+  }
+
+  private mdThemeId(): string {
+    return this.appMdTheme.length > 0 ? this.appMdTheme : (this.mdTheme.length > 0 ? this.mdTheme : DEFAULT_MD_THEME);
   }
 
   private pal(): Palette {
@@ -105,6 +145,23 @@ export struct CodeViewer {
     return Math.round(12 * scale * 10) / 10;
   }
 
+  /** 横向 Scroll 内 List 的真实宽度（vp）：大于屏宽时触发 ArkUI 横向滚动，彻底解决长行被裁/滚不动。 */
+  private contentWidthVp(): number {
+    const charW: number = this.codeFontSize() * 0.65;
+    const needed: number = Math.ceil(this.gutterWidth() + 10 + this.maxCols * charW + 40);
+    return needed > 360 ? needed : 360;
+  }
+
+  private lineSpans(line: string): HlSpan[] {
+    if (line.length === 0) {
+      return [new HlSpan(' ', '')];
+    }
+    if (this.language.length === 0) {
+      return [new HlSpan(line, '')];
+    }
+    return highlightCode(line, this.language);
+  }
+
   @Builder
   CodeRow(item: CodeLineItem) {
     Row({ space: 10 }) {
@@ -116,25 +173,34 @@ export struct CodeViewer {
         .textAlign(TextAlign.End)
         .flexShrink(0)
       if (this.softWrap) {
-        Text(item.text.length > 0 ? item.text : ' ')
-          .fontSize(this.codeFontSize())
-          .lineHeight(Math.round(this.codeFontSize() * 1.5))
-          .fontFamily('monospace')
-          .fontColor(this.pal().textPrimary)
-          .wordBreak(WordBreak.BREAK_WORD)
-          .layoutWeight(1)
-          .copyOption(CopyOptions.LocalDevice)
+        Text() {
+          ForEach(this.lineSpans(item.text), (sp: HlSpan, si: number) => {
+            Span(sp.text)
+              .fontColor(codeTokenColor(sp.key, this.pal(), this.mdThemeId()))
+          }, (sp: HlSpan, si: number) => `w-${item.num}-${si}-${sp.key}-${sp.text.length}`)
+        }
+        .fontSize(this.codeFontSize())
+        .lineHeight(Math.round(this.codeFontSize() * 1.5))
+        .fontFamily('monospace')
+        .wordBreak(WordBreak.BREAK_WORD)
+        .layoutWeight(1)
+        .copyOption(CopyOptions.LocalDevice)
       } else {
-        Text(item.text.length > 0 ? item.text : ' ')
-          .fontSize(this.codeFontSize())
-          .lineHeight(Math.round(this.codeFontSize() * 1.5))
-          .fontFamily('monospace')
-          .fontColor(this.pal().textPrimary)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Clip })
-          .copyOption(CopyOptions.LocalDevice)
+        Text() {
+          ForEach(this.lineSpans(item.text), (sp: HlSpan, si: number) => {
+            Span(sp.text)
+              .fontColor(codeTokenColor(sp.key, this.pal(), this.mdThemeId()))
+          }, (sp: HlSpan, si: number) => `s-${item.num}-${si}-${sp.key}-${sp.text.length}`)
+        }
+        .fontSize(this.codeFontSize())
+        .lineHeight(Math.round(this.codeFontSize() * 1.5))
+        .fontFamily('monospace')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Clip })
+        .copyOption(CopyOptions.LocalDevice)
       }
     }
+    .width(this.softWrap ? '100%' : this.contentWidthVp())
     .constraintSize({ minWidth: '100%' })
     .padding({ left: 6, right: 16, top: 1, bottom: 1 })
     .alignItems(VerticalAlign.Top)
@@ -154,12 +220,12 @@ export struct CodeViewer {
       .cachedCount(8)
       .scrollBar(BarState.Auto)
       .edgeEffect(EdgeEffect.Spring)
-      .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
+      .backgroundColor(codeBgOf(this.mdThemeId(), this.pal()))
       .borderRadius(10)
       .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
       .clip(true)
     } else {
-      // 非换行模式：横向 Scroll 包裹虚拟化纵向 List，支持任意宽代码行双向自由滚动
+      // 非换行模式：List 必须显式给宽 `contentWidthVp()`，外层横向 Scroll 才会产生真实横滚范围
       Scroll() {
         List() {
           LazyForEach(this.ds, (item: CodeLineItem) => {
@@ -168,6 +234,7 @@ export struct CodeViewer {
             }
           }, (item: CodeLineItem) => `cl-${item.num}`)
         }
+        .width(this.contentWidthVp())
         .constraintSize({ minWidth: '100%' })
         .height('100%')
         .cachedCount(8)
@@ -179,7 +246,7 @@ export struct CodeViewer {
       .width('100%')
       .height('100%')
       .align(Alignment.TopStart)
-      .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
+      .backgroundColor(codeBgOf(this.mdThemeId(), this.pal()))
       .borderRadius(10)
       .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
       .clip(true)
