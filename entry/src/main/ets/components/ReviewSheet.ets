@@ -151,19 +151,22 @@ struct ReviewGapBlock {
         .fontFamily('monospace')
         .fontColor(this.pal().textMuted)
         .textAlign(TextAlign.End)
+        .flexShrink(0)
       Text(' ')
         .width(12)
         .fontSize(11)
         .fontFamily('monospace')
-      Text(item.text)
+        .flexShrink(0)
+      Text(item.text.length > 0 ? item.text : ' ')
         .fontSize(11.5)
         .fontFamily('monospace')
         .fontColor(this.pal().textSecondary)
-        .layoutWeight(1)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Clip })
     }
-    .width('100%')
-    .padding({ left: 4, right: 8, top: 1, bottom: 1 })
-    .alignItems(VerticalAlign.Top)
+    .constraintSize({ minWidth: '100%' })
+    .padding({ left: 4, right: 12, top: 1, bottom: 1 })
+    .alignItems(VerticalAlign.Center)
   }
 
   build() {
@@ -229,9 +232,9 @@ struct ReviewGapBlock {
             })
           }
         }
-        .width('100%')
-        .justifyContent(FlexAlign.Center)
-        .padding({ top: 5, bottom: 5 })
+        .constraintSize({ minWidth: '100%' })
+        .justifyContent(FlexAlign.Start)
+        .padding({ left: 10, right: 10, top: 5, bottom: 5 })
         .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
         .border({ width: { top: 0.5, bottom: 0.5 }, color: surfacesOf(this.pal()).hairline })
       }
@@ -242,7 +245,8 @@ struct ReviewGapBlock {
         }, (item: NumberedLine) => `b-${item.lineNum}`)
       }
     }
-    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .constraintSize({ minWidth: '100%' })
   }
 }
 
@@ -320,22 +324,25 @@ struct ReviewFileCard {
         .fontFamily('monospace')
         .fontColor(this.pal().textMuted)
         .textAlign(TextAlign.End)
+        .flexShrink(0)
       Text(dl.kind === 'add' ? '+' : (dl.kind === 'del' ? '-' : ' '))
         .width(12)
         .fontSize(11)
         .fontFamily('monospace')
         .fontColor(dl.kind === 'add' ? COLOR_ADD : (dl.kind === 'del' ? COLOR_DEL : this.pal().textMuted))
         .textAlign(TextAlign.Center)
-      Text(dl.text)
+        .flexShrink(0)
+      Text(dl.text.length > 0 ? dl.text : ' ')
         .fontSize(11.5)
         .fontFamily('monospace')
         .fontColor(this.pal().textPrimary)
-        .layoutWeight(1)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Clip })
     }
-    .width('100%')
-    .padding({ left: 4, right: 8, top: 1, bottom: 1 })
+    .constraintSize({ minWidth: '100%' })
+    .padding({ left: 4, right: 12, top: 1, bottom: 1 })
     .backgroundColor(dl.kind === 'add' ? BG_ADD : (dl.kind === 'del' ? BG_DEL : Color.Transparent))
-    .alignItems(VerticalAlign.Top)
+    .alignItems(VerticalAlign.Center)
   }
 
   build() {
@@ -387,53 +394,63 @@ struct ReviewFileCard {
             .fontColor(this.pal().textMuted)
             .padding(SP_3)
         } else {
-          Column() {
-            // 顶部未改动上下文
-            if (this.afterReady && this.hunks[0].newStart > 1) {
-              ReviewGapBlock({
-                startLine: 1,
-                endLine: this.hunks[0].newStart - 1,
-                afterLines: this.afterLines,
-                canDown: false,
-                canUp: true,
-                theme: this.themeId(),
-              })
-            }
-
-            ForEach(this.hunks, (hunk: ParsedHunk, idx: number) => {
-              Column() {
-                ForEach(hunk.lines, (dl: DiffLine, li: number) => {
-                  this.HunkLineRow(dl)
-                }, (dl: DiffLine, li: number) => `h-${idx}-${li}`)
-
-                if (this.afterReady && idx + 1 < this.hunks.length) {
-                  ReviewGapBlock({
-                    startLine: hunk.newEnd + 1,
-                    endLine: this.hunks[idx + 1].newStart - 1,
-                    afterLines: this.afterLines,
-                    canDown: true,
-                    canUp: true,
-                    theme: this.themeId(),
-                  })
-                }
+          // 横向滚动容器：代码行永不硬折行（no hard wrap），长行丝滑横滚
+          Scroll() {
+            Column() {
+              // 顶部未改动上下文
+              if (this.afterReady && this.hunks[0].newStart > 1) {
+                ReviewGapBlock({
+                  startLine: 1,
+                  endLine: this.hunks[0].newStart - 1,
+                  afterLines: this.afterLines,
+                  canDown: false,
+                  canUp: true,
+                  theme: this.themeId(),
+                })
               }
-              .width('100%')
-            }, (hunk: ParsedHunk, idx: number) => `hk-${idx}-${hunk.newStart}`)
 
-            // 尾部未改动上下文
-            if (this.afterReady && this.hunks[this.hunks.length - 1].newEnd < this.afterLines.length) {
-              ReviewGapBlock({
-                startLine: this.hunks[this.hunks.length - 1].newEnd + 1,
-                endLine: this.afterLines.length,
-                afterLines: this.afterLines,
-                canDown: true,
-                canUp: false,
-                theme: this.themeId(),
-              })
+              ForEach(this.hunks, (hunk: ParsedHunk, idx: number) => {
+                Column() {
+                  ForEach(hunk.lines, (dl: DiffLine, li: number) => {
+                    this.HunkLineRow(dl)
+                  }, (dl: DiffLine, li: number) => `h-${idx}-${li}`)
+
+                  if (this.afterReady && idx + 1 < this.hunks.length) {
+                    ReviewGapBlock({
+                      startLine: hunk.newEnd + 1,
+                      endLine: this.hunks[idx + 1].newStart - 1,
+                      afterLines: this.afterLines,
+                      canDown: true,
+                      canUp: true,
+                      theme: this.themeId(),
+                    })
+                  }
+                }
+                .alignItems(HorizontalAlign.Start)
+                .constraintSize({ minWidth: '100%' })
+              }, (hunk: ParsedHunk, idx: number) => `hk-${idx}-${hunk.newStart}`)
+
+              // 尾部未改动上下文
+              if (this.afterReady && this.hunks[this.hunks.length - 1].newEnd < this.afterLines.length) {
+                ReviewGapBlock({
+                  startLine: this.hunks[this.hunks.length - 1].newEnd + 1,
+                  endLine: this.afterLines.length,
+                  afterLines: this.afterLines,
+                  canDown: true,
+                  canUp: false,
+                  theme: this.themeId(),
+                })
+              }
             }
+            .alignItems(HorizontalAlign.Start)
+            .constraintSize({ minWidth: '100%' })
+            .padding({ top: SP_1, bottom: SP_1 })
           }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Auto)
           .width('100%')
-          .padding({ top: SP_1, bottom: SP_1 })
+          .align(Alignment.TopStart)
+          .clip(true)
           .border({ width: { top: 0.5 }, color: surfacesOf(this.pal()).hairline })
         }
       }

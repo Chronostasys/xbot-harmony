@@ -20,7 +20,7 @@
 import { Palette, paletteOf, ShadowLayer, shadowLayersOf } from '../core/theme';
 import {
   baseNameOf, filterFsEntries, FK_DIR, FK_IMAGE, FK_MARKDOWN, FsCrumb, FsFileEntry,
-  fileKindOf, fsCodeFence, fsCodeLanguage,
+  fileKindOf, fsCodeLanguage,
   fsCrumbs, fsFilterEmptyText, fsFilterPlaceholder,
   fsHiddenToggleLabel, FsRow, FsSearchEntry, fsRowsForDir, fsRowsForSearch,
   fsSearchEmptyText, fsSearchSummary, FS_SEARCH_LIMIT, parentPath, resolveMdImages,
@@ -35,6 +35,7 @@ import {
 import { drawerTransition } from './anim';
 import { MarkdownView } from './MarkdownView';
 import { AuthImage } from './AuthImage';
+import { CodeViewer } from './CodeViewer';
 import { animBase } from './anim';
 import { t as i18nT } from '../core/i18n';
 
@@ -202,6 +203,9 @@ export struct FilesSheet {
   /** 复制条目路径（web `FileExplorer.tsx:379-382` 的 `navigator.clipboard.writeText` ⇒ 页面 toast）。 */
   onCopyPath: (filePath: string) => void = () => {
   };
+  /** 复制文件全文。 */
+  onCopyContent: (text: string) => void = () => {
+  };
   /** 「加入聊天」：页面把 `@path` 提及时插进输入框（web `insertIntoChat(\`@${path}\`)`）。 */
   onAddToChat: (filePath: string) => void = () => {
   };
@@ -231,6 +235,10 @@ export struct FilesSheet {
   };
 
   private ds: FsDataSource = new FsDataSource();
+  /** 代码预览是否软换行：默认 false = 横向自由滚动（绝不强行 hard wrap）。 */
+  @State codeSoftWrap: boolean = false;
+  /** Markdown 文件是否切到源码视图（默认 false = 渲染预览）。 */
+  @State mdRawMode: boolean = false;
 
   /**
    * 内联过滤查询 + 过滤后的可见条目（对齐 web `sidebar/FileExplorer.tsx:124-131` 的
@@ -526,45 +534,59 @@ export struct FilesSheet {
       .alignItems(VerticalAlign.Center)
 
       if (this.previewPath.length === 0) {
-        // ── 面包屑（横向滚动；点任一段回跳）──────────────────────────────────
-        Scroll() {
-          Row({ space: SPACE_XS }) {
-            ForEach(this.crumbs(), (c: FsCrumb, i: number) => {
-              if (i > 0) {
-                SymbolGlyph($r('sys.symbol.chevron_right'))
-                  .fontSize(typeOf('type.micro').size)
-                  .fontColor([this.tint('icon')])
-              }
-              // 面包屑段：**真实 ≥44 热区**由 Row 承载（⛔ 小 Text 自带 padding 只有 16vp；
-              // `hit_target_pad` 的实测/台账一致性会红）。
-              Row() {
-                Text(c.label)
-                  .fontSize(typeOf('type.caption').size)
-                  .fontColor(this.tint(i === this.crumbs().length - 1 ? 'accentSoft' : 'secondary'))
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  // 动态宽度上限（H1：横向上下文里不允许无界文本）
-                  .constraintSize({ maxWidth: CRUMB_MAX })
-              }
-              .height(HIT_TARGET_MIN)
-              .padding({ left: SPACE_XS, right: SPACE_XS })
-              .justifyContent(FlexAlign.Center)
-              .alignItems(VerticalAlign.Center)
-              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-              .onClick(() => {
-                this.onNavigate(c.path);
-              })
-            }, (c: FsCrumb, i: number) => `crumb-${i}-${c.path}`)
+        // ── 面包屑（返回上级 + 横向滚动；点任一段回跳）──────────────────────────
+        Row({ space: SPACE_XS }) {
+          if (this.path.length > 1 && this.path !== '/') {
+            Row() {
+              SymbolGlyph($r('sys.symbol.chevron_left'))
+                .fontSize(typeOf('type.caption').size)
+                .fontColor([this.tint('accentSoft')])
+            }
+            .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
+            .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+            .accessibilityText(i18nT('返回上级目录'))
+            .onClick(() => {
+              this.onNavigate(parentPath(this.path));
+            })
           }
-          .alignItems(VerticalAlign.Center)
+          Scroll() {
+            Row({ space: SPACE_XS }) {
+              ForEach(this.crumbs(), (c: FsCrumb, i: number) => {
+                if (i > 0) {
+                  SymbolGlyph($r('sys.symbol.chevron_right'))
+                    .fontSize(typeOf('type.micro').size)
+                    .fontColor([this.tint('icon')])
+                }
+                Row() {
+                  Text(c.label)
+                    .fontSize(typeOf('type.caption').size)
+                    .fontColor(this.tint(i === this.crumbs().length - 1 ? 'accentSoft' : 'secondary'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ maxWidth: CRUMB_MAX })
+                }
+                .height(HIT_TARGET_MIN)
+                .padding({ left: SPACE_XS, right: SPACE_XS })
+                .justifyContent(FlexAlign.Center)
+                .alignItems(VerticalAlign.Center)
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                .onClick(() => {
+                  this.onNavigate(c.path);
+                })
+              }, (c: FsCrumb, i: number) => `crumb-${i}-${c.path}`)
+            }
+            .alignItems(VerticalAlign.Center)
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .layoutWeight(1)
+          .constraintSize({ minHeight: HIT_TARGET_MIN })
+          .align(Alignment.Start)
+          .clip(true)
         }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
         .width('100%')
-        .constraintSize({ minHeight: HIT_TARGET_MIN })
-        .align(Alignment.Start)
-        // 横向滚动容器必须自 clip（`horizontal_overflow_gate` H0 硬判：内容溢出不留外溢）。
-        .clip(true)
+        .alignItems(VerticalAlign.Center)
 
         // ── 内联过滤（对齐 web `FileExplorer` 的搜索框：名称大小写不敏感子串）──────
         if (this.entries.length > 0) {
@@ -732,6 +754,7 @@ export struct FilesSheet {
           }
           .layoutWeight(1)
           .width('100%')
+          .cachedCount(6)
           .scrollBar(BarState.Off)
           .divider({ strokeWidth: STROKE_HAIRLINE, color: this.tint('hairline'), startMargin: INSET_ROW_X })
         }
@@ -769,34 +792,107 @@ export struct FilesSheet {
             FsNotice({ theme: this.theme, icon: $r('sys.symbol.picture'), text: '图片加载中…', tone: 'secondary' })
           }
         } else {
-          // **文本类（markdown + 代码/纯文本）走同一渲染器**：
-          //   · markdown ⇒ 原样（`MarkdownView` 的文档路径）；
-          //   · 其余 ⇒ 包成**围栏代码块**（`fsCodeFence`）⇒ 直接复用聊天侧同一套
-          //     Prism4j 高亮 / 复制条 / `wrapCode` 溢出策略 —— ⛔ 面板**不另写**一个"文件代码视图"
-          //     （否则同一个 .py 在聊天里高亮、在文件面板里是灰字，全站两副面孔）。
-          //   ⚠️ 行号不做：本仓没有"行号槽 + 横向滚动"的成熟布局，硬上会引入 gutter 随内容横滚的错位
-          //     （宁可没有，也不做一个错的）。
-          Scroll() {
-            MarkdownView({
-              // P1-2（2026-10-14）：markdown ⇒ 渲染**前**把相对图片引用改写为绝对路径
-              //（baseDir = 所在目录，web `FilePanel.tsx:71-81` 的 baseDir 同语义；
-              // 详见 `core/files.ets resolveMdImages` 头注释——共享组件 MarkdownView
-              // 零改动，聊天/技能宿主零回归面）。非 md ⇒ 围栏代码（原样）。
-              text: fileKindOf(baseNameOf(this.previewPath), false) === FK_MARKDOWN
-                ? resolveMdImages(this.previewText, parentPath(this.previewPath))
-                : fsCodeFence(baseNameOf(this.previewPath), this.previewLanguage, this.previewText),
-              theme: this.theme,
-              mdTheme: this.mdTheme,
-              fontScale: this.fontScale,
-              wrapCode: this.wrapCode,
+          // ── 文件预览工具栏（语言 + 横滚/换行切换 + Markdown 预览/源码切换 + 复制 + @引用）──
+          Row({ space: SPACE_XS }) {
+            Text(this.previewLanguage.length > 0 ? this.previewLanguage : 'text')
+              .fontSize(typeOf('type.micro').size)
+              .fontFamily('monospace')
+              .fontColor(this.tint('muted'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Blank()
+            if (fileKindOf(baseNameOf(this.previewPath), false) === FK_MARKDOWN) {
+              Row() {
+                Text(this.mdRawMode ? i18nT('预览') : i18nT('源码'))
+                  .fontSize(typeOf('type.caption').size)
+                  .fontColor(this.tint('accentSoft'))
+              }
+              .height(32)
+              .padding({ left: 8, right: 8 })
+              .backgroundColor(this.tint('input'))
+              .borderRadius(RADIUS_CHIP)
+              .alignItems(VerticalAlign.Center)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+              .onClick(() => {
+                this.mdRawMode = !this.mdRawMode;
+              })
+            }
+            if (fileKindOf(baseNameOf(this.previewPath), false) !== FK_MARKDOWN || this.mdRawMode) {
+              Row() {
+                Text(this.codeSoftWrap ? i18nT('横滚') : i18nT('换行'))
+                  .fontSize(typeOf('type.caption').size)
+                  .fontColor(this.tint('secondary'))
+              }
+              .height(32)
+              .padding({ left: 8, right: 8 })
+              .backgroundColor(this.tint('input'))
+              .borderRadius(RADIUS_CHIP)
+              .alignItems(VerticalAlign.Center)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+              .onClick(() => {
+                this.codeSoftWrap = !this.codeSoftWrap;
+              })
+            }
+            Row() {
+              Text(i18nT('复制'))
+                .fontSize(typeOf('type.caption').size)
+                .fontColor(this.tint('secondary'))
+            }
+            .height(32)
+            .padding({ left: 8, right: 8 })
+            .backgroundColor(this.tint('input'))
+            .borderRadius(RADIUS_CHIP)
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+            .onClick(() => {
+              this.onCopyContent(this.previewText);
+            })
+            Row() {
+              Text('@')
+                .fontSize(typeOf('type.caption').size)
+                .fontColor(this.tint('accentSoft'))
+            }
+            .height(32)
+            .padding({ left: 8, right: 8 })
+            .backgroundColor(this.tint('input'))
+            .borderRadius(RADIUS_CHIP)
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+            .onClick(() => {
+              this.onAddToChat(this.previewPath);
             })
           }
-          .layoutWeight(1)
           .width('100%')
-          .scrollBar(BarState.Off)
-          // ⛔ `Scroll` 的内容**默认垂直居中**（真机取证：109B 的小文件被顶到面板正中间，
-          //    上下各留半屏空白，看着像"没加载完"）⇒ 文件预览必须**顶对齐**（Apple 文件查看器同）。
-          .align(Alignment.TopStart)
+          .padding({ bottom: SPACE_XS })
+          .alignItems(VerticalAlign.Center)
+
+          if (fileKindOf(baseNameOf(this.previewPath), false) === FK_MARKDOWN && !this.mdRawMode) {
+            Scroll() {
+              MarkdownView({
+                text: resolveMdImages(this.previewText, parentPath(this.previewPath)),
+                theme: this.theme,
+                mdTheme: this.mdTheme,
+                fontScale: this.fontScale,
+                wrapCode: this.wrapCode,
+              })
+            }
+            .layoutWeight(1)
+            .width('100%')
+            .scrollBar(BarState.Auto)
+            .align(Alignment.TopStart)
+          } else {
+            // 代码/纯文本走原生虚拟化 CodeViewer（行号 + 横向自由滚动，绝不塞进 Markdown code block 硬折行）
+            Column() {
+              CodeViewer({
+                content: this.previewText,
+                theme: this.theme,
+                softWrap: this.codeSoftWrap,
+                fontScale: this.fontScale,
+              })
+            }
+            .layoutWeight(1)
+            .width('100%')
+          }
         }
       }
     }

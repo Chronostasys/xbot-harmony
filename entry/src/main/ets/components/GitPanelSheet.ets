@@ -30,6 +30,7 @@ import {
 import { fs, fw } from './SettingsRows';
 // 弹层开合过渡：唯一出口 = 底座 `sheetTransition()`（⛔ 不自造第二套入场语言）。
 import { sheetTransition } from './anim';
+import { CodeViewer } from './CodeViewer';
 import { DIFF_ADD, DIFF_DEL, DIFF_HUNK, DiffFile, DiffLine } from '../core/diffparse';
 import {
   GitChange, GitCommitRow, GitLog, gitDiffFiles, gitFileDir, gitFileName, gitStatText,
@@ -37,8 +38,43 @@ import {
 } from '../core/gitpanel';
 import { t as i18nT } from '../core/i18n';
 
-/** diff 行数上限（超出的部分**截断并显式告知**，⛔ 不静默丢内容）。 */
-const MAX_DIFF_LINES: number = 400;
+/** 虚拟化 Diff 行数据源（LazyForEach 支撑任意大 diff，不再硬截断 400 行）。 */
+class GitDiffDataSource implements IDataSource {
+  private lines: DiffLine[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  setLines(next: DiffLine[]): void {
+    this.lines = next;
+    for (let i = 0; i < this.listeners.length; i++) {
+      this.listeners[i].onDataReloaded();
+    }
+  }
+
+  totalCount(): number {
+    return this.lines.length;
+  }
+
+  getData(index: number): DiffLine {
+    if (index < 0 || index >= this.lines.length) {
+      return this.lines[0];
+    }
+    return this.lines[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const idx: number = this.listeners.indexOf(listener);
+    if (idx >= 0) {
+      this.listeners.splice(idx, 1);
+    }
+  }
+}
+
 /** diff 行号列宽（同 `ToolPopover`）。 */
 const LN_W: number = 30;
 /** 面板高度：与 `SessionStatsSheet` 同（内容多的列表面板）。 */
@@ -84,11 +120,6 @@ interface GitSkin {
   accent: string;
 }
 
-/** 只取前 N 行（⛔ 不静默截断：`DiffBody` 里另有一行显式告知）。 */
-function diffHeadLines(lines: DiffLine[], max: number): DiffLine[] {
-  return lines.length > max ? lines.slice(0, max) : lines;
-}
-
 /** 提交行副行：`作者 · 时间`（缺项自动省略，⛔ 不留孤立分隔符）。 */
 function commitSubOf(r: GitCommitRow): string {
   const parts: string[] = [];
@@ -127,8 +158,8 @@ export struct GitPanelSheet {
   /** `list` | `diff` | `commit`。 */
   @Prop mode: string = 'list';
   // ── diff 形态 ────────────────────────────────────────────────────────────
-  @Prop diffPath: string = '';
-  @Prop diffText: string = '';
+  @Prop @Watch('onDiffPathChanged') diffPath: string = '';
+  @Prop @Watch('onDiffTextChanged') diffText: string = '';
   @Prop diffAdds: number = 0;
   @Prop diffDels: number = 0;
   /** diff 所属 commit（空 = 工作区）。 */
@@ -153,6 +184,76 @@ export struct GitPanelSheet {
   /** 从 diff/commit 形态返回列表。 */
   onBack: () => void = () => {
   };
+  /** 读取当前 diff 对应文件的完整内容（供「完整文件」模式用）。 */
+  onReadFullFile: (path: string) => Promise<string> = async () => '';
+
+  @State diffViewMode: string = 'diff';
+  @State fullFileText: string = '';
+  @State fullFileLoading: boolean = false;
+  @State fullFileErr: string = '';
+  @State fullSoftWrap: boolean = false;
+  private fullFileForPath: string = '';
+  private diffDs: GitDiffDataSource = new GitDiffDataSource();
+  private diffDsSource: string = '';
+
+  aboutToAppear(): void {
+    this.syncDiffDs();
+  }
+
+  onDiffPathChanged(): void {
+    if (this.diffPath !== this.fullFileForPath) {
+      this.diffViewMode = 'diff';
+      this.fullFileText = '';
+      this.fullFileErr = '';
+      this.fullFileLoading = false;
+      this.fullFileForPath = '';
+    }
+  }
+
+  onDiffTextChanged(): void {
+    this.syncDiffDs();
+  }
+
+  private syncDiffDs(): void {
+    if (this.diffDsSource === this.diffText) {
+      return;
+    }
+    this.diffDsSource = this.diffText;
+    const files: DiffFile[] = this.diffFiles();
+    this.diffDs.setLines(files.length > 0 ? files[0].lines : []);
+  }
+
+  private openFullFileView(): void {
+    this.diffViewMode = 'full';
+    if (this.fullFileForPath === this.diffPath && this.fullFileText.length > 0) {
+      return;
+    }
+    const target: string = this.diffPath;
+    if (target.length === 0) {
+      return;
+    }
+    this.fullFileLoading = true;
+    this.fullFileErr = '';
+    this.onReadFullFile(target)
+      .then((content: string) => {
+        if (this.diffPath !== target) {
+          return;
+        }
+        this.fullFileForPath = target;
+        this.fullFileText = content;
+        this.fullFileLoading = false;
+        if (content.length === 0) {
+          this.fullFileErr = '无法读取完整文件内容（文件可能已删除或为二进制）';
+        }
+      })
+      .catch(() => {
+        if (this.diffPath !== target) {
+          return;
+        }
+        this.fullFileLoading = false;
+        this.fullFileErr = '读取完整文件失败';
+      });
+  }
 
   private palCache: Palette | null = null;
   private palThemeCache: string = '';
@@ -346,35 +447,35 @@ export struct GitPanelSheet {
     })
   }
 
-  /** 单个 diff 行：双列行号 + 标记 + 内容（视觉与 `ToolPopover` 的 diff 卡逐项一致）。 */
+  /** 单个 diff 行：双列行号 + 标记 + 单行不折行代码（配合横向 Scroll 自由横滚）。 */
   @Builder
   DiffRow(ln: DiffLine) {
     Row() {
       Text(ln.oldNum > 0 ? `${ln.oldNum}` : '')
         .width(LN_W).textAlign(TextAlign.End)
         .fontSize(fs('type.micro')).fontFamily('monospace').fontColor(this.skin().muted)
+        .flexShrink(0)
       Text(ln.newNum > 0 ? `${ln.newNum}` : '')
         .width(LN_W).textAlign(TextAlign.End)
         .fontSize(fs('type.micro')).fontFamily('monospace').fontColor(this.skin().muted)
         .margin({ right: SPACE_HAIR })
+        .flexShrink(0)
       Text(ln.kind === DIFF_ADD ? '+' : (ln.kind === DIFF_DEL ? '-' : ' '))
-        .width(10).fontSize(fs('type.micro')).fontFamily('monospace')
+        .width(12).fontSize(fs('type.micro')).fontFamily('monospace')
         .fontColor(ln.kind === DIFF_ADD ? this.skin().add
           : (ln.kind === DIFF_DEL ? this.skin().del : this.skin().muted))
+        .flexShrink(0)
       Text(ln.text.length > 0 ? ln.text : ' ')
         .fontSize(fs('type.micro')).fontFamily('monospace')
-        // ⛔ 不折行（web `whitespace-pre`）：长行由 diff 卡整体承担。
         .wordBreak(WordBreak.NORMAL)
         .maxLines(1)
-        // 显式 overflow（门禁 text_truncation：`maxLines` 必须配 `textOverflow`）。
-        // `Clip` 而非 `Ellipsis` —— diff 行加省略号会让人以为**内容本身**被截断。
         .textOverflow({ overflow: TextOverflow.Clip })
-        // 水平溢出：正文必须能收缩（与行号/标记列同 Row ⇒ 取余下宽度）。
-        .layoutWeight(1)
         .fontColor(ln.kind === DIFF_ADD ? this.skin().add
           : (ln.kind === DIFF_DEL ? this.skin().del : this.skin().sub))
         .copyOption(CopyOptions.LocalDevice)
     }
+    .constraintSize({ minWidth: '100%' })
+    .padding({ right: 16, top: 1, bottom: 1 })
     .backgroundColor(ln.kind === DIFF_ADD ? this.skin().well
       : (ln.kind === DIFF_DEL ? this.skin().delBg : this.skin().card))
   }
@@ -383,39 +484,38 @@ export struct GitPanelSheet {
   @Builder
   HunkRow(ln: DiffLine) {
     Text(ln.text)
-      .width('100%')
+      .constraintSize({ minWidth: '100%' })
       .fontSize(fs('type.micro')).fontFamily('monospace').fontColor(this.skin().accent)
-      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      .maxLines(1).textOverflow({ overflow: TextOverflow.Clip })
       .backgroundColor(this.skin().hunk)
-      .padding({ left: SPACE_HAIR, right: SPACE_HAIR })
+      .padding({ left: SPACE_HAIR, right: 16, top: 2, bottom: 2 })
   }
 
-  /** diff 正文（一个文件；超出上限**截断并告知**）。 */
+  /** diff 正文（横向 Scroll + 纵向 LazyForEach 虚拟化：不截断、不裁剪、不硬折行）。 */
   @Builder
-  DiffBody(f: DiffFile) {
+  DiffBody(_f: DiffFile) {
     Scroll() {
-      Column({ space: 0 }) {
-        // 超过上限时**先**给出显式提示（⛔ 静默截断会让用户以为文件就这么短）。
-        if (f.lines.length > MAX_DIFF_LINES) {
-          Text(`仅显示前 ${MAX_DIFF_LINES} 行（共 ${f.lines.length} 行）`)
-            .width('100%').fontSize(fs('type.micro')).fontColor(this.skin().muted)
-            .padding({ left: SPACE_HAIR, bottom: SPACE_HAIR })
-        }
-        ForEach(diffHeadLines(f.lines, MAX_DIFF_LINES), (ln: DiffLine, li: number) => {
-          if (ln.kind === DIFF_HUNK) {
-            this.HunkRow(ln)
-          } else {
-            this.DiffRow(ln)
+      List() {
+        LazyForEach(this.diffDs, (ln: DiffLine, li: number) => {
+          ListItem() {
+            if (ln.kind === DIFF_HUNK) {
+              this.HunkRow(ln)
+            } else {
+              this.DiffRow(ln)
+            }
           }
-        }, (ln: DiffLine, li: number) => `gl${li}`)
+        }, (ln: DiffLine, li: number) => `gl${li}#${ln.kind}#${ln.oldNum}#${ln.newNum}`)
       }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
+      .constraintSize({ minWidth: '100%' })
+      .height('100%')
+      .cachedCount(10)
+      .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
     }
+    .scrollable(ScrollDirection.Horizontal)
     .width('100%').layoutWeight(1)
     .align(Alignment.TopStart)
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
     .backgroundColor(this.skin().card)
     .borderRadius(RADIUS_CARD)
     .border({ width: STROKE_HAIRLINE, color: this.skin().rule })
@@ -580,7 +680,7 @@ export struct GitPanelSheet {
         }
 
         if (this.mode === 'diff') {
-          // diff 形态：路径 + ± 统计 +（若来自 commit）来源。
+          // diff 形态：路径 + ± 统计 + 「Diff / 完整文件」一键切换。
           Row({ space: SPACE_XS }) {
             Text(this.diffPath)
               .fontSize(fs('type.caption')).fontFamily('monospace').fontColor(this.skin().sub)
@@ -593,7 +693,84 @@ export struct GitPanelSheet {
             }
           }.width('100%').alignItems(VerticalAlign.Center)
 
-          if (this.diffLoading) {
+          Row({ space: SPACE_XS }) {
+            Row() {
+              Text('Diff')
+                .fontSize(fs('type.caption'))
+                .fontColor(this.diffViewMode === 'diff' ? this.skin().accent : this.skin().sub)
+            }
+            .height(30)
+            .padding({ left: 10, right: 10 })
+            .backgroundColor(this.diffViewMode === 'diff' ? this.skin().well : Color.Transparent)
+            .borderRadius(RADIUS_CHIP)
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+            .onClick(() => {
+              this.diffViewMode = 'diff';
+            })
+
+            Row() {
+              Text(i18nT('完整文件'))
+                .fontSize(fs('type.caption'))
+                .fontColor(this.diffViewMode === 'full' ? this.skin().accent : this.skin().sub)
+            }
+            .height(30)
+            .padding({ left: 10, right: 10 })
+            .backgroundColor(this.diffViewMode === 'full' ? this.skin().well : Color.Transparent)
+            .borderRadius(RADIUS_CHIP)
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+            .onClick(() => {
+              this.openFullFileView();
+            })
+
+            Blank()
+
+            if (this.diffViewMode === 'full') {
+              Row() {
+                Text(this.fullSoftWrap ? i18nT('横滚') : i18nT('换行'))
+                  .fontSize(fs('type.caption'))
+                  .fontColor(this.skin().sub)
+              }
+              .height(30)
+              .padding({ left: 8, right: 8 })
+              .backgroundColor(this.skin().well)
+              .borderRadius(RADIUS_CHIP)
+              .alignItems(VerticalAlign.Center)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+              .onClick(() => {
+                this.fullSoftWrap = !this.fullSoftWrap;
+              })
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          if (this.diffViewMode === 'full') {
+            if (this.fullFileLoading) {
+              Column() {
+                LoadingProgress().width(ICON_LOADING).height(ICON_LOADING).color(this.skin().accent)
+              }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+            } else if (this.fullFileErr.length > 0) {
+              Column({ space: SPACE_XS }) {
+                SymbolGlyph($r('sys.symbol.doc_text'))
+                  .fontSize(typeOf('type.display').size).fontColor([this.skin().icon])
+                Text(this.fullFileErr)
+                  .fontSize(fs('type.caption')).fontColor(this.skin().sub)
+                  .textAlign(TextAlign.Center)
+                  .wordBreak(WordBreak.BREAK_ALL)
+              }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+            } else {
+              Column() {
+                CodeViewer({
+                  content: this.fullFileText,
+                  theme: this.theme,
+                  softWrap: this.fullSoftWrap,
+                })
+              }
+              .width('100%').layoutWeight(1)
+            }
+          } else if (this.diffLoading) {
             Column() {
               LoadingProgress().width(ICON_LOADING).height(ICON_LOADING).color(this.skin().accent)
             }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)

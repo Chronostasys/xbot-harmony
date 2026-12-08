@@ -4058,20 +4058,43 @@ export class ChatStore {
     }
   }
 
-  /** 按需拉取某轮次单个改动文件的完整上下文与 diff（`GET /api/turn-diff`）。 */
+  /** 按需拉取某轮次单个改动文件的完整上下文与 diff（`GET /api/turn-diff`；若无 after 则回退 `/api/fs/read`）。 */
   async fetchTurnFileContext(turnID: number, filePath: string): Promise<TurnFileContext> {
     if (this.currentChatId.length === 0 || filePath.length === 0) {
       return { available: false };
     }
+    let res: TurnFileContext = { available: false };
     try {
       let q: string = `/api/turn-diff?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}&path=${encodeURIComponent(filePath)}`;
       if (turnID > 0) {
         q = `${q}&turn_id=${turnID}`;
       }
-      return await this.http.getAs<TurnFileContext>(q);
-    } catch (e) {
-      return { available: false };
+      res = await this.http.getAs<TurnFileContext>(q);
+    } catch {
+      res = { available: false };
     }
+    // 若 /api/turn-diff 未返回完整文件 after（例如远程 runner / 非 shadow.git 工作区），
+    // 回退调用 /api/fs/read 取当前文件内容，确保 Review 面板的上下「加载更多行」按钮始终可用。
+    if (res.binary !== true && (res.after === undefined || res.after.length === 0)) {
+      try {
+        let candidate: string = filePath;
+        if (!candidate.startsWith('/') && this.cwd.length > 0) {
+          const base: string = this.cwd.endsWith('/') ? this.cwd.slice(0, this.cwd.length - 1) : this.cwd;
+          candidate = `${base}/${candidate}`;
+        }
+        const fsRes: FsReadResult = await this.readFs(candidate);
+        if (!fsRes.isBinary && fsRes.content !== undefined && fsRes.content.length > 0) {
+          res.after = fsRes.content;
+          res.available = true;
+          if (res.source === undefined || res.source.length === 0) {
+            res.source = 'fs_read';
+          }
+        }
+      } catch {
+        // 文件可能已被删除或无权读取，保留已有 diff
+      }
+    }
+    return res;
   }
 
   /** 共享的 `get_active_progress` 快照（1s TTL + 按会话缓存；失败也缓存，避免风暴）。 */

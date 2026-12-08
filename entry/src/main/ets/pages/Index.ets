@@ -3562,11 +3562,13 @@ struct Index {
     this.touchPool(chatId);
   }
 
-  /** 标记最近使用（LRU）。 */
+  /** 维护打开的会话标签顺序：已存在时原地保留位置（不重排、不跳位），仅新标签追加到末尾。 */
   private touchPool(chatId: string): void {
-    const i: number = this.poolOrder.indexOf(chatId);
-    if (i >= 0) {
-      this.poolOrder.splice(i, 1);
+    if (chatId.length === 0) {
+      return;
+    }
+    if (this.poolOrder.indexOf(chatId) >= 0) {
+      return;
     }
     this.poolOrder.push(chatId);
   }
@@ -6363,6 +6365,9 @@ struct Index {
             onCopyPath: (f: string) => {
               this.copyFsPath(f);
             },
+            onCopyContent: (txt: string) => {
+              this.copyText(txt, i18nT('代码'));
+            },
             onAddToChat: (f: string) => {
               this.addFsToChat(f);
             },
@@ -6748,6 +6753,22 @@ struct Index {
             },
             onRefresh: () => {
               this.loadGitPanel();
+            },
+            onReadFullFile: async (filePath: string): Promise<string> => {
+              const st: ChatStore | null = this.store;
+              if (st === null || filePath.length === 0) {
+                return '';
+              }
+              let candidate: string = filePath;
+              if (!candidate.startsWith('/') && st.cwd.length > 0) {
+                const base: string = st.cwd.endsWith('/') ? st.cwd.slice(0, st.cwd.length - 1) : st.cwd;
+                candidate = `${base}/${candidate}`;
+              }
+              const res = await st.readFs(candidate);
+              if (res.isBinary || res.content === undefined) {
+                return '';
+              }
+              return res.content;
             },
             onLoadMore: () => {
               this.loadMoreGitLog();
@@ -8257,31 +8278,38 @@ struct Index {
                   // 选中态底色是**浅填充** `accentDeep`（浅色系 = 强调色 lighten(0.78)）⇒ 字色必须用
                   // `accentText`（角色定义即"强调色浅底上的文字"）；`onAccent` 是为**实心** accent 底
                   // 设计的白字，压在浅填充上浅色主题仅 1.1x（见对比度台账 B）
-                  // ⚡ 2026-10-20 丝滑动画：选中态文字颜色缓动
-                  .animation(animBase())
+                  .animation(animFast())
                   .fontColor(cid === this.currentChat ? this.pal().accentText : this.pal().textSecondary)
+                  .fontWeight(cid === this.currentChat ? FontWeight.Medium : FontWeight.Normal)
                   .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .constraintSize({ maxWidth: 90 })
+                  .constraintSize({ maxWidth: 96 })
                 if (this.tabRunning(cid)) {
                   Row().width(6).height(6).borderRadius(6 / 2).backgroundColor(this.pal().successText)
                 }
                 SymbolGlyph($r('sys.symbol.xmark')).fontSize(11).fontColor([colorOf(this.pal(), 'iconMuted')])
                   .accessibilityText(i18nT('关闭标签页'))
                   .onClick(() => {
+                    this.buzz(HAPTIC_EVENT_SELECT);
                     this.closeTab(cid);
                   })
               }
               .padding({ left: SPACE_XS, right: 6, top: SPACE_XXS, bottom: SPACE_XXS })
-              // ⚡ 2026-10-20 丝滑动画：选中态背景色缓动
-              .animation(animBase())
+              .animation(animFast())
               .backgroundColor(cid === this.currentChat ? this.pal().accentDeep : this.pal().surfaceAlt)
+              .scale({ x: cid === this.currentChat ? 1.02 : 1, y: cid === this.currentChat ? 1.02 : 1 })
               .borderRadius(RADIUS_CHIP)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
               .onClick(() => {
                 if (cid !== this.currentChat) {
+                  this.buzz(HAPTIC_EVENT_SELECT);
+                  // 首帧立刻切换选中态胶囊与触感反馈，再异步拉取目标会话历史，位置原地不动
+                  this.getUIContext().animateTo(animFast(), () => {
+                    this.currentChat = cid;
+                  });
                   this.switchSession(cid);
                 }
               })
-            }, (cid: string) => `tab-${cid}#${cid === this.currentChat}#${this.tabRunning(cid)}`)
+            }, (cid: string) => `tab-${cid}`)
           }
         }
         .scrollable(ScrollDirection.Horizontal)
