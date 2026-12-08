@@ -28,7 +28,6 @@ export struct TurnFooterView {
   @Prop iterations: HistoryIteration[] = [];
   @Prop changedFiles: ChangedFileStat[] = [];
   @Prop cwd: string = '';
-  @Prop replyText: string = '';
   @Prop timestamp: string = '';
   @Prop feedbackRating: number = 0;
   @Prop theme: string = 'dark';
@@ -36,11 +35,9 @@ export struct TurnFooterView {
 
   onOpenReview: (summary: TurnDiffSummary, focusPath: string) => void =
     (summary: TurnDiffSummary, focusPath: string) => {};
-  onCopyReply: (text: string) => void = (text: string) => {};
   onRate: (target: number) => void = (target: number) => {};
 
   @State filesExpanded: boolean = false;
-  @State copied: boolean = false;
 
   private themeId(): string {
     return this.appTheme.length > 0 ? this.appTheme : this.theme;
@@ -65,29 +62,8 @@ export struct TurnFooterView {
         this.ChangedFilesCard(this.diffSummary())
       }
 
-      // 2. 底部静态操作栏（复制 / 点赞 / 点踩 / 相对时间）
+      // 2. 底部静态操作栏（点赞 / 点踩 / 相对时间；复制已由长按菜单承担）
       Row({ space: 4 }) {
-        if (this.replyText.length > 0) {
-          Button({ type: ButtonType.Normal }) {
-            SymbolGlyph(this.copied ? $r('sys.symbol.checkmark') : $r('sys.symbol.rectangle_on_rectangle'))
-              .fontSize(14)
-              .fontColor([this.copied ? COLOR_ADD : this.pal().textMuted])
-          }
-          .width(28)
-          .height(28)
-          .backgroundColor(Color.Transparent)
-          .borderRadius(6)
-          .accessibilityText('复制回复')
-          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
-          .onClick(() => {
-            this.onCopyReply(this.replyText);
-            this.copied = true;
-            setTimeout(() => {
-              this.copied = false;
-            }, 1500);
-          })
-        }
-
         Button({ type: ButtonType.Normal }) {
           SymbolGlyph($r('sys.symbol.hand_thumbsup'))
             .fontSize(14)

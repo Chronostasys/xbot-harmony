@@ -481,15 +481,11 @@ export struct MessageRowView {
           iterations: this.row.iterations,
           changedFiles: this.row.changedFiles,
           cwd: this.cwd,
-          replyText: this.row.content,
           timestamp: this.row.timestamp,
           feedbackRating: this.row.feedbackRating,
           theme: this.themeId(),
           onOpenReview: (summary: TurnDiffSummary, focusPath: string) => {
             this.onOpenReview(summary, focusPath);
-          },
-          onCopyReply: (text: string) => {
-            this.onCopy(text, '回复');
           },
           onRate: (target: number) => {
             this.onRateFeedback(target);

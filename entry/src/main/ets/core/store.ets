@@ -1153,6 +1153,12 @@ export class ChatStore {
         const ts: string | undefined = r.turnID > 0 ? this.turnTimestampMap.get(r.turnID) : undefined;
         if (ts !== undefined && ts.length > 0 && r.timestamp.length === 0) {
           r.timestamp = ts;
+        } else if (!r.isLive && r.timestamp.length === 0) {
+          const nowIso: string = new Date().toISOString();
+          r.timestamp = nowIso;
+          if (r.turnID > 0) {
+            this.turnTimestampMap.set(r.turnID, nowIso);
+          }
         }
         const rated: number | undefined = this.feedbackRatings.get(r.id);
         r.feedbackRating = rated !== undefined ? rated : 0;
