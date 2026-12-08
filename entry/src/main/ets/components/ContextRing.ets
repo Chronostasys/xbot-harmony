@@ -37,6 +37,8 @@ export struct ContextRing {
   onRefresh: () => void = () => {};
 
   @State detailOpen: boolean = false;
+  /** 最近一次 popup 被系统 dismiss 的时间戳（ms），防止点锚点关闭时 onWillDismiss + onClick 竞态。 */
+  private lastDismissMs: number = 0;
 
   private canvasSettings: RenderingContextSettings = new RenderingContextSettings(true);
   private canvasCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.canvasSettings);
@@ -136,6 +138,9 @@ export struct ContextRing {
     .borderRadius(RADIUS_CHIP)
     .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onClick(() => {
+      if (!this.detailOpen && Date.now() - this.lastDismissMs < 280) {
+        return;
+      }
       const next: boolean = !this.detailOpen;
       this.detailOpen = next;
       if (next) {
@@ -157,7 +162,15 @@ export struct ContextRing {
       },
       width: CTX_POP_W,
       onWillDismiss: (action: DismissPopupAction) => {
+        this.lastDismissMs = Date.now();
         this.detailOpen = false;
+        action.dismiss();
+      },
+      onStateChange: (e) => {
+        if (!e.isVisible && this.detailOpen) {
+          this.lastDismissMs = Date.now();
+          this.detailOpen = false;
+        }
       },
     })
   }

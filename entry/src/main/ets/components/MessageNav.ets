@@ -230,6 +230,8 @@ export struct MessageNav {
 
   /** 面板是否展开（点击切换；点浮层外由 `onWillDismiss` 收起）。 */
   @State open: boolean = false;
+  /** 最近一次 popup 被系统 dismiss 的时间戳（ms），用于吞掉点锚点关闭时紧随其后的 onClick 竞态。 */
+  private lastDismissMs: number = 0;
 
   // ── 输出搜索（web 没有——原生超越）─────────────────────────────────────────
   // query 在本组件（TextInput 双向）；hits 由**页面**算（页面才有全行 `this.rows`）：
@@ -314,8 +316,37 @@ export struct MessageNav {
       r.active = a.seq === this.activeSeq;
       list.push(r);
     }
+    const prevLen: number = this.rows.length;
     this.rows = list;
     this.activeIdx = this.activeSeq > 0 ? extraCount + this.activeSeq - 1 : -1;
+    // 若面板正打开且远端大纲刚异步回填（在顶部插入了更早回合），重新锚定到当前/最新项，
+    // 防止视角停在最上方（第 1 条最早消息）。
+    if (this.open && list.length !== prevLen) {
+      this.scrollPanelToTarget(false);
+    }
+  }
+
+  private scrollPanelToTarget(smooth: boolean): void {
+    const headerOffset: number = this.outlineHasMore ? 1 : 0;
+    const maxIdx: number = this.rows.length - 1 + headerOffset;
+    if (maxIdx < 0) {
+      return;
+    }
+    const rawIdx: number = this.activeIdx >= 0
+      ? this.activeIdx + headerOffset
+      : (this.activeSeq > 0 ? this.activeSeq - 1 + headerOffset : maxIdx);
+    const targetIdx: number = Math.min(maxIdx, Math.max(0, rawIdx));
+    const align: ScrollAlign = targetIdx >= maxIdx ? ScrollAlign.END : ScrollAlign.CENTER;
+    setTimeout(() => {
+      if (!this.open) {
+        return;
+      }
+      try {
+        this.panelScroller.scrollToIndex(targetIdx, smooth, align);
+      } catch {
+        // popup 已关闭或 scroller 未绑定时忽略
+      }
+    }, 32);
   }
 
   /** `anchors` 与现有 `rows` 是否**结构一致**（同长 + 逐位 rowIndex/seq/文本相同）。 */
@@ -413,6 +444,11 @@ export struct MessageNav {
       })
       .accessibilityText(i18nT('消息目录'))
       .onClick(() => {
+        // 点锚点收起时 TouchDown 会先触发 onWillDismiss 把 open 置 false，随后 TouchUp
+        // 触发 onClick 若直接取反会把 open 翻回 true（并与原生退场动画竞态导致下次点击无反应）。
+        if (!this.open && Date.now() - this.lastDismissMs < 280) {
+          return;
+        }
         const nextOpen: boolean = !this.open;
         this.open = nextOpen;
         if (nextOpen) {
@@ -430,7 +466,15 @@ export struct MessageNav {
         shadow: { radius: shadowRadiusOf(this.pal(), 'overlay'), color: elevationColorOf(this.pal(), ELEV_OVERLAY), offsetX: 0, offsetY: 0 },
         width: PANEL_W,
         onWillDismiss: (action: DismissPopupAction) => {
+          this.lastDismissMs = Date.now();
           this.open = false;
+          action.dismiss();
+        },
+        onStateChange: (e) => {
+          if (!e.isVisible && this.open) {
+            this.lastDismissMs = Date.now();
+            this.open = false;
+          }
         },
       })
     }
@@ -497,21 +541,8 @@ export struct MessageNav {
     .scrollBar(BarState.Auto)                     // web `overflow-y-auto`
     .padding(PANEL_PAD)                           // web `p-1.5`
     .onAppear(() => {
-      // 展开时把当前条目滚到中间（web `:129-136`：`offsetTop - (clientHeight-h)/2`）。
-      // 延迟一帧确保 bindPopup 内 List 已完成首帧布局，并按 rows 真实长度钳位防越界崩溃。
-      const targetIdx: number = this.activeIdx >= 0
-        ? this.activeIdx + (this.outlineHasMore ? 1 : 0)
-        : (this.activeSeq > 0 ? this.activeSeq - 1 + (this.outlineHasMore ? 1 : 0) : -1);
-      const maxIdx: number = this.rows.length - 1 + (this.outlineHasMore ? 1 : 0);
-      if (targetIdx >= 0 && targetIdx <= maxIdx) {
-        setTimeout(() => {
-          try {
-            this.panelScroller.scrollToIndex(targetIdx, true, ScrollAlign.CENTER);
-          } catch {
-            // popup 已关闭时忽略
-          }
-        }, 16);
-      }
+      // 展开时把当前条目滚到中间，若尚无 activeSeq 则滚到列表最底部（最新消息）。
+      this.scrollPanelToTarget(false);
     })
       } else {
         // ── 搜索结果模式：全行命中列表（core/rowsearch 纯函数产物，页面回填 hits）。──
