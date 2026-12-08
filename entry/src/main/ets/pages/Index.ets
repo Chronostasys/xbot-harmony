@@ -184,6 +184,8 @@ import { appLog, log, logLineText, LogLine, logLinesNewestFirst } from '../core/
 import { MarkdownView } from '../components/MarkdownView';
 import { WebSurface } from '../components/WebSurface';
 import { ContextRing } from '../components/ContextRing';
+import { ReviewSheet } from '../components/ReviewSheet';
+import { TurnChangedFile, TurnDiffSummary, TurnFileContext } from '../core/turnreview';
 import { SettingsPanel, SETTINGS_TAB_ACCOUNT, SETTINGS_TAB_AGENT, SETTINGS_TAB_APPEARANCE, SETTINGS_TAB_ABOUT, SETTINGS_TAB_CHANNELS, SETTINGS_TAB_DEVELOPER, SETTINGS_TAB_LLM, SETTINGS_TAB_NOTIFY, SETTINGS_TAB_PLUGINS, SETTINGS_TAB_STORAGE, SETTINGS_TAB_TOOLS, SETTINGS_TAB_WEBUSERS } from '../components/SettingsPanel';
 import {
   COMMAND_INPUT_FOCUS, COMMAND_SESSION_NEW, COMMAND_SETTINGS_OPEN, COMMAND_SIDEBAR_TOGGLE,
@@ -876,6 +878,13 @@ struct Index {
 
   // ── 会话状态栏（todos / goal / token 用量 / cwd）──
   @State showStatus: boolean = false;
+  @State showReview: boolean = false;
+  @State reviewTurnLabel: string = '';
+  @State reviewTurnID: number = 0;
+  @State reviewFiles: TurnChangedFile[] = [];
+  @State reviewTotalAdded: number = 0;
+  @State reviewTotalRemoved: number = 0;
+  @State reviewFocusPath: string = '';
   /** LLM 选择栏（订阅/模型/上下文上限；服务端权威值） */
   @State showModel: boolean = false;
   @State llmCfg: LlmConfig | undefined = undefined;
@@ -2162,7 +2171,7 @@ struct Index {
   private anyModalOpen(): boolean {
     return this.showDrawer || this.showNewSession || this.showQueue || this.showPlugins
       || this.showFiles || this.showSkills || this.showSessionStats || this.showSelfCheck
-      || this.showStatus || this.showModel || this.showPanels || this.showTaskDetail
+      || this.showStatus || this.showReview || this.showModel || this.showPanels || this.showTaskDetail
       || this.showCronDetail || this.showGit || this.showSsh || this.showTerminal || this.showSettingsPanel
       || this.showLog
       || this.showPluginHost || this.sessMenuId.length > 0 || this.showSearchHits
@@ -2222,6 +2231,10 @@ struct Index {
     // 远程机器面板（顶层浮层，web 内置插件 `xbot.ssh-runner`）
     if (this.showSsh) {
       this.showSsh = false;
+      return true;
+    }
+    if (this.showReview) {
+      this.showReview = false;
       return true;
     }
     const code: OverlayCode = topOverlay(this.overlayState());
@@ -6436,12 +6449,30 @@ struct Index {
       //   运行面板（60% 底部 sheet）**盖住了详情卡的下半屏**（截图：详情只剩标题 + 消息块一半，
       //   「调度/下次运行/目标/ID」全被面板压住）。判据：`cron_detail.test.ts` ⑥q 钉**顺序**。
       // 会话状态（todos / goal / 用量 / cwd）
+      if (this.showReview) {
+        ReviewSheet({
+          turnLabel: this.reviewTurnLabel,
+          turnID: this.reviewTurnID,
+          files: this.reviewFiles,
+          totalAdded: this.reviewTotalAdded,
+          totalRemoved: this.reviewTotalRemoved,
+          focusPath: this.reviewFocusPath,
+          theme: this.themeName,
+          onFetchContext: (turnID: number, path: string): Promise<TurnFileContext> => {
+            return this.store.fetchTurnFileContext(turnID, path);
+          },
+          onClose: () => {
+            this.showReview = false;
+          },
+        })
+      }
       if (this.showStatus) {
         Stack() {
           Row() {
             Blank()
           }.width('100%').height('100%').onClick(() => {
             this.showStatus = false;
+    this.showReview = false;
           })
           // 会话状态面板（P1 抽出为组件：`components/StatusSheet.ets`）——判据仍在页面算，
           // 组件只吃算好的字符串 + 两个回调（弹层开关所有权留在页面，见 core/overlays.topOverlay）。
@@ -6462,6 +6493,7 @@ struct Index {
             subscription: this.store !== null ? this.store.sessionSubscription : '',
             onClose: () => {
               this.showStatus = false;
+    this.showReview = false;
             },
             onOpenModel: () => {
               this.anim(() => {
@@ -7989,7 +8021,11 @@ struct Index {
             ContextRing({
               percent: ctxPercent(this.usage),
               label: ctxLabel(this.usage),
+              usage: this.usage,
               theme: this.themeName,
+              onRefresh: () => {
+                void this.store.loadStatus();
+              },
             })
           }
           // ⛔ "详情"的 onClick 绑在**这层内 Row**（不是外层 Row）：环自己带点击（弹明细浮层），
@@ -10425,6 +10461,20 @@ struct Index {
     }
   }
 
+  private promptTextForTurn(turnID: number): string {
+    if (turnID <= 0) {
+      return '';
+    }
+    const rows: ChatRow[] = this.store.rows;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].role === 'user' && rows[i].turnID === turnID) {
+        const txt: string = rows[i].content.trim();
+        return txt.length > 80 ? txt.slice(0, 80) : txt;
+      }
+    }
+    return '';
+  }
+
   private openDrawer(): void {
     // ⛔ 浮层互斥（**反方向**）：抽屉在渲染序里是**最底层的浮层**（build 里 `if (this.showDrawer)`
     //   最先渲染，运行面板/任务详情/设置面都在其后 ⇒ z 序更高）⇒ 开抽屉前必须收掉它们，
@@ -10463,6 +10513,7 @@ struct Index {
     this.showFiles = false;
     this.showSelfCheck = false;
     this.showStatus = false;
+    this.showReview = false;
     this.showModel = false;
     this.showSettingsPanel = false;
     this.closePanels();
@@ -12205,6 +12256,19 @@ struct Index {
           this.toast(msg, TOAST_KIND_COPY);
         },
         subAgentOpenable: true,
+        cwd: this.store.cwd,
+        onOpenReview: (summary: TurnDiffSummary, focusPath: string) => {
+          this.reviewTurnLabel = this.promptTextForTurn(row.turnID);
+          this.reviewTurnID = row.turnID;
+          this.reviewFiles = summary.files;
+          this.reviewTotalAdded = summary.totalAdded;
+          this.reviewTotalRemoved = summary.totalRemoved;
+          this.reviewFocusPath = focusPath;
+          this.showReview = true;
+        },
+        onRateFeedback: (target: number) => {
+          void this.store.submitFeedback(row, target, this.promptTextForTurn(row.turnID));
+        },
         onOpenSubAgent: (sessionKey: string) => {
           this.openSubAgentSession(sessionKey);
         },

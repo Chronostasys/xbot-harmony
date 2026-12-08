@@ -21,7 +21,7 @@
  *     `usageText` 不同：那条文本在缺 percent 时会用 used/max 兜底；环**不做**兜底，
  *     这是 web 的原样行为 —— 别"顺手修"成兜底，否则环变告警的时机与 web 不一致）。
  */
-import { TokenUsage } from './types';
+import { ContextBreakdown, TokenUsage } from './types';
 
 /** 告警阈值（web `ContextRing.tsx:26`：`usagePercent >= 80`）。改这里 = 改 web 的同一处。 */
 export const CTX_HIGH_PERCENT: number = 80;
@@ -120,6 +120,117 @@ export function ctxTokensAsK(tokens: number): string {
     s = s.slice(0, s.length - 2);
   }
   return `${s}K`;
+}
+
+/** 五分类上下文圆环分段（与 web `CONTEXT_SEGMENTS` 同色同序）。 */
+export class ContextSegment {
+  key: string;
+  label: string;
+  color: string;
+  tokens: number;
+  /** 占 maxContext 的百分比（0..100），用于画圆弧与堆叠条。 */
+  pct: number;
+  /** 占当前 prompt_tokens 的百分比（0..100），用于图例明细。 */
+  sharePct: number;
+  /** 圆弧起始百分比偏移（0..100，从 12 点顺时针）。 */
+  offsetPct: number;
+
+  constructor(
+    key: string,
+    label: string,
+    color: string,
+    tokens: number,
+    pct: number,
+    sharePct: number,
+    offsetPct: number,
+  ) {
+    this.key = key;
+    this.label = label;
+    this.color = color;
+    this.tokens = tokens;
+    this.pct = pct;
+    this.sharePct = sharePct;
+    this.offsetPct = offsetPct;
+  }
+}
+
+export const CTX_SEG_SYSTEM_COLOR: string = '#6366F1';
+export const CTX_SEG_USER_COLOR: string = '#3B82F6';
+export const CTX_SEG_ASSISTANT_COLOR: string = '#10B981';
+export const CTX_SEG_THINKING_COLOR: string = '#8B5CF6';
+export const CTX_SEG_TOOLS_COLOR: string = '#F59E0B';
+
+export function ctxBreakdownTotal(b: ContextBreakdown | undefined): number {
+  if (b === undefined) {
+    return 0;
+  }
+  const s: number = b.system > 0 ? b.system : 0;
+  const u: number = b.user > 0 ? b.user : 0;
+  const a: number = b.assistant > 0 ? b.assistant : 0;
+  const th: number = b.thinking > 0 ? b.thinking : 0;
+  const t: number = b.tools > 0 ? b.tools : 0;
+  return s + u + a + th + t;
+}
+
+/** 计算 5 分类弧段与明细（无 breakdown 时返回空数组，调用方回退单色环）。 */
+export function ctxBreakdownSegments(u: TokenUsage | undefined): ContextSegment[] {
+  if (!ctxHasUsage(u) || u === undefined || u.breakdown === undefined) {
+    return [];
+  }
+  const b: ContextBreakdown = u.breakdown;
+  const total: number = ctxBreakdownTotal(b);
+  if (total <= 0) {
+    return [];
+  }
+  const drawn: number = ctxDrawnPercent(ctxPercent(u));
+  const keys: string[] = ['system', 'user', 'assistant', 'thinking', 'tools'];
+  const labels: string[] = ['系统 / 工具定义', '用户消息', '助手回复', '思考推理', '工具调用与输出'];
+  const colors: string[] = [
+    CTX_SEG_SYSTEM_COLOR,
+    CTX_SEG_USER_COLOR,
+    CTX_SEG_ASSISTANT_COLOR,
+    CTX_SEG_THINKING_COLOR,
+    CTX_SEG_TOOLS_COLOR,
+  ];
+  const values: number[] = [
+    b.system > 0 ? b.system : 0,
+    b.user > 0 ? b.user : 0,
+    b.assistant > 0 ? b.assistant : 0,
+    b.thinking > 0 ? b.thinking : 0,
+    b.tools > 0 ? b.tools : 0,
+  ];
+
+  const out: ContextSegment[] = [];
+  let cursor: number = 0;
+  for (let i = 0; i < keys.length; i++) {
+    const val: number = values[i];
+    const sharePct: number = (val / total) * 100;
+    const pct: number = (val / total) * drawn;
+    out.push(new ContextSegment(keys[i], labels[i], colors[i], val, pct, sharePct, cursor));
+    cursor += pct;
+  }
+  return out;
+}
+
+/** 上下文剩余余量（tokens，下限 0）。 */
+export function ctxHeadroom(u: TokenUsage | undefined): number {
+  if (u === undefined) {
+    return 0;
+  }
+  const used: number = u.prompt_tokens !== undefined ? u.prompt_tokens : 0;
+  const max: number = u.max_context_tokens !== undefined ? u.max_context_tokens : 0;
+  return max > used ? max - used : 0;
+}
+
+/** 饱和度状态标签（NOMINAL / ELEVATED / CRITICAL，对齐 web TelemetryRadarPopover）。 */
+export function ctxStatusLabel(percent: number): string {
+  if (percent >= 80) {
+    return 'CRITICAL';
+  }
+  if (percent >= 65) {
+    return 'ELEVATED';
+  }
+  return 'NOMINAL';
 }
 
 /**

@@ -23,6 +23,8 @@ import { COMPACTED_LABEL, splitMarker } from '../core/compaction';
 import { MarkdownView } from './MarkdownView';
 import { LiveTailView } from './LiveTailView';
 import { IterBlocksView } from './IterBlocksView';
+import { TurnFooterView } from './TurnFooterView';
+import { TurnDiffSummary } from '../core/turnreview';
 import { LlmErrorNotice } from './LlmErrorNotice';
 import { looksLikeLlmError } from '../core/llmerror';
 import { SubAgentTree } from './SubAgentTree';
@@ -133,6 +135,10 @@ export struct MessageRowView {
    * —— 无回调时卡片 `disabled`（点了无操作）。
    */
   @Prop subAgentOpenable: boolean = false;
+  @Prop cwd: string = '';
+  onOpenReview: (summary: TurnDiffSummary, focusPath: string) => void =
+    (summary: TurnDiffSummary, focusPath: string) => {};
+  onRateFeedback: (target: number) => void = (target: number) => {};
   onImage: (src: string) => void = (src: string) => {
   };
   /** 点 SubAgent 行 → 宿主切到该 SubAgent 会话（web `openSubAgent`）。 */
@@ -469,6 +475,26 @@ export struct MessageRowView {
       //   行对象里读"（那条路不产生 ArkUI 能看见的「值变化」⇒ 组件永不重建 ⇒ 流式期间全空）。
       if (this.liveActive) {
         this.LiveIterationBlock()
+      }
+      if (!this.row.isLive && !this.liveActive) {
+        TurnFooterView({
+          iterations: this.row.iterations,
+          changedFiles: this.row.changedFiles,
+          cwd: this.cwd,
+          replyText: this.row.content,
+          timestamp: this.row.timestamp,
+          feedbackRating: this.row.feedbackRating,
+          theme: this.themeId(),
+          onOpenReview: (summary: TurnDiffSummary, focusPath: string) => {
+            this.onOpenReview(summary, focusPath);
+          },
+          onCopyReply: (text: string) => {
+            this.onCopy(text, '回复');
+          },
+          onRate: (target: number) => {
+            this.onRateFeedback(target);
+          },
+        })
       }
     }
     .width('100%').alignItems(HorizontalAlign.Start)

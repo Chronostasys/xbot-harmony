@@ -42,10 +42,12 @@ import { normalizeWebIteration } from './agent_normalize';
 import { canonicalChatId, channelForChat } from './sessionpick';
 import { parseAgentChatID, ParsedAgentChatID } from './sessiongroup';
 import {
-  ForkResult, GoalInfo, HistoryOutlineData, HistoryTurnOutline, SearchHit,
+  ChangedFileStat, ForkResult, GoalInfo, HistoryOutlineData, HistoryTurnOutline, SearchHit,
   SessionProjectStat, SessionSearchHit, SessionsListCursorData, SessionsListData,
   SessionsSearchData, SessionStatus, TodoItem, TokenUsage, UploadResult,
 } from './types';
+import { TurnFileContext } from './turnreview';
+import { FeedbackRatingsResp, FeedbackSaveResp, FeedbackSubmitReq, toggleFeedbackRating } from './msgfeedback';
 import { liveProbeVerdict, probePhaseActive, PROBE_STALL } from './liveprobe';
 import { normalizeLocale, setLocale, t as i18nT } from './i18n';
 import { moveOrders, parseSearchHits, searchBody, SEARCH_LIMIT_DEFAULT, SearchBody, chatSwitchPath, chatSwitchChannel, ChatSwitchResult, parseChatSwitch } from './sessionops';
@@ -1141,6 +1143,21 @@ export class ChatStore {
       return;
     }
     const next: ChatRow[] = applyModel(this.shadow, this.rowCache);
+    for (let i = 0; i < next.length; i++) {
+      const r: ChatRow = next[i];
+      if (r.role === 'assistant') {
+        const cf: ChangedFileStat[] | undefined = r.turnID > 0 ? this.turnChangedFilesMap.get(r.turnID) : undefined;
+        if (cf !== undefined && cf.length > 0) {
+          r.changedFiles = cf;
+        }
+        const ts: string | undefined = r.turnID > 0 ? this.turnTimestampMap.get(r.turnID) : undefined;
+        if (ts !== undefined && ts.length > 0 && r.timestamp.length === 0) {
+          r.timestamp = ts;
+        }
+        const rated: number | undefined = this.feedbackRatings.get(r.id);
+        r.feedbackRating = rated !== undefined ? rated : 0;
+      }
+    }
     let structural: boolean = this.rows.length !== next.length;
     if (!structural) {
       for (let i = 0; i < next.length; i++) {
@@ -1180,6 +1197,9 @@ export class ChatStore {
   private resetRows(): void {
     this.state = initialChatState(this.currentChatId);
     this.rowCache = new Map();
+    this.turnChangedFilesMap = new Map();
+    this.turnTimestampMap = new Map();
+    this.feedbackRatings = new Map();
     this.rows = [];
   }
 
@@ -2268,6 +2288,9 @@ export class ChatStore {
     this.channel = 'web';
     this.state = initialChatState(chatId);
     this.rowCache = new Map();
+    this.turnChangedFilesMap = new Map();
+    this.turnTimestampMap = new Map();
+    this.feedbackRatings = new Map();
     this.rows = [];
     this.askUser = null;
     this.queue = [];
@@ -2412,6 +2435,9 @@ export class ChatStore {
     //   每漏一个就是一处串台）。
     this.state = initialChatState(chatId);
     this.rowCache = new Map();
+    this.turnChangedFilesMap = new Map();
+    this.turnTimestampMap = new Map();
+    this.feedbackRatings = new Map();
     this.rows = [];
     this.askUser = null;
     this.queue = [];
@@ -2440,6 +2466,9 @@ export class ChatStore {
     }
     this.loadStatus().catch(() => {
       // 状态非关键路径
+    });
+    this.loadFeedbackRatings().catch(() => {
+      // 评分回填非关键路径
     });
     // ⛔ 用户 2026-10-21 P0（「有一个**已完成的** goal，发消息后一开始根本不显示，第一个 toolcall
     //   被生成时才出来」）：`state.goal` 的**唯一**写入点是 progress 帧（第一次 toolcall 才有）
@@ -2943,6 +2972,7 @@ export class ChatStore {
     // 历史 → `history_replaced`（逐字对齐 web `integrate.ts` 的 historyToReplaced）：
     //   经状态机（**merge 语义**，不盲替换 —— 见 reduce.ets 的 history_replaced 注释；
     //   盲替换会抹掉"只存在于状态机、DB 快照还没有"的 in-flight/post-fetch commit）。
+    this.recordHistoryMeta(data.messages);
     this.history = ChatStore.toChatMessages(data.messages, 0);
     this.pushEvent(historyToReplaced(this.history, data.active_progress));
     // ⚠️ `active_progress` 在"没有在飞进度"的会话上是 **JSON null**（真机实测）⇒ 必须三态判空。
@@ -2997,6 +3027,7 @@ export class ChatStore {
       if (gen !== this.chatGen || this.currentChatId !== forChat) {
         return;
       }
+      this.recordHistoryMeta(data.messages);
       const older: ChatMessage[] = ChatStore.toChatMessages(data.messages, this.oldestId);
       // ⛔ 「全是重复 ⇒ 到底」停止条件（对齐 web `useChatMessages.ts:620-639` 的 `noExactDups`）：
       //    服务端 `has_more` 只保证「这批之后还有行」，但若这批**全部**是与本地已持有的同
@@ -3206,6 +3237,7 @@ export class ChatStore {
     if (!this.stillSame(gen, forChat)) {
       return;
     }
+    this.recordHistoryMeta(data.messages);
     this.history = ChatStore.toChatMessages(data.messages, 0);
     this.applyHistoryMeta(data);
     this.pushEvent(historyToReplaced(this.history, null));
@@ -3228,6 +3260,7 @@ export class ChatStore {
       if (!this.stillSame(gen, forChat)) {
         return;
       }
+      this.recordHistoryMeta(data.messages);
       const newer: ChatMessage[] = ChatStore.toChatMessages(data.messages, 0);
       const existing: Set<string> = new Set<string>();
       for (let i = 0; i < this.history.length; i++) {
@@ -3910,6 +3943,124 @@ export class ChatStore {
       this.onUpdate();
     } catch (e) {
       // 状态拉取失败不影响主链路（历史/发送优先）
+    }
+  }
+
+  /** 按 turnID 缓存折叠历史下发的轻量 `changed_files` 摘要与时间戳（切会话复位）。 */
+  private turnChangedFilesMap: Map<number, ChangedFileStat[]> = new Map<number, ChangedFileStat[]>();
+  private turnTimestampMap: Map<number, string> = new Map<number, string>();
+  /** 当前会话每条助手消息的点赞/点踩评分（1 / -1 / 0），与 `/api/feedback` 同步。 */
+  feedbackRatings: Map<string, number> = new Map<string, number>();
+
+  private recordHistoryMeta(messages: HistoryMessage[] | null | undefined): void {
+    if (!isPresent(messages)) {
+      return;
+    }
+    for (let i = 0; i < messages.length; i++) {
+      const m: HistoryMessage = messages[i];
+      const tid: number = m.turn_id !== undefined ? m.turn_id : 0;
+      if (tid <= 0 || m.role !== 'assistant') {
+        continue;
+      }
+      if (m.changed_files !== undefined && m.changed_files !== null && m.changed_files.length > 0) {
+        this.turnChangedFilesMap.set(tid, m.changed_files);
+      }
+      if (m.timestamp !== undefined && m.timestamp !== null && m.timestamp.length > 0) {
+        this.turnTimestampMap.set(tid, m.timestamp);
+      }
+    }
+  }
+
+  /** 拉取当前会话历史点赞/点踩评分（`GET /api/feedback`），刷新 `ChatRow.feedbackRating`。 */
+  async loadFeedbackRatings(): Promise<void> {
+    if (this.currentChatId.length === 0) {
+      return;
+    }
+    const gen: number = this.chatGen;
+    const forChat: string = this.currentChatId;
+    try {
+      const q: string = `/api/feedback?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}`;
+      const resp: FeedbackRatingsResp = await this.http.getAs<FeedbackRatingsResp>(q);
+      if (gen !== this.chatGen || forChat !== this.currentChatId) {
+        return;
+      }
+      const ratings: Record<string, number> | undefined = resp.ratings;
+      if (ratings !== undefined && ratings !== null) {
+        const keys: string[] = Object.keys(ratings);
+        for (let i = 0; i < keys.length; i++) {
+          const k: string = keys[i];
+          const v: number = ratings[k];
+          if (v === 1 || v === -1) {
+            this.feedbackRatings.set(k, v);
+          }
+        }
+      }
+      for (let i = 0; i < this.rows.length; i++) {
+        const r: ChatRow = this.rows[i];
+        const v: number | undefined = this.feedbackRatings.get(r.id);
+        if (v !== undefined && r.feedbackRating !== v) {
+          r.feedbackRating = v;
+        }
+      }
+      this.onUpdate();
+    } catch (e) {
+      // 评分加载失败不影响主链路
+    }
+  }
+
+  /** 提交或取消某条助手回复的点赞/点踩（乐观更新 + `POST /api/feedback` 落库 SQLite）。 */
+  async submitFeedback(row: ChatRow, target: number, promptText: string): Promise<boolean> {
+    if (this.currentChatId.length === 0 || row.id.length === 0) {
+      return false;
+    }
+    const prev: number = row.feedbackRating;
+    const next: number = toggleFeedbackRating(prev, target);
+    if (next === 0) {
+      this.feedbackRatings.delete(row.id);
+    } else {
+      this.feedbackRatings.set(row.id, next);
+    }
+    row.feedbackRating = next;
+    this.onUpdate();
+
+    try {
+      const body: FeedbackSubmitReq = new FeedbackSubmitReq(
+        this.channel,
+        this.wireChatId(),
+        row.turnID,
+        row.id,
+        next,
+        promptText,
+        row.content,
+      );
+      await this.http.postAs<FeedbackSaveResp>('/api/feedback', body);
+      return true;
+    } catch (e) {
+      // 回滚乐观态
+      if (prev === 0) {
+        this.feedbackRatings.delete(row.id);
+      } else {
+        this.feedbackRatings.set(row.id, prev);
+      }
+      row.feedbackRating = prev;
+      this.onUpdate();
+      return false;
+    }
+  }
+
+  /** 按需拉取某轮次单个改动文件的完整上下文与 diff（`GET /api/turn-diff`）。 */
+  async fetchTurnFileContext(turnID: number, filePath: string): Promise<TurnFileContext> {
+    if (this.currentChatId.length === 0 || filePath.length === 0) {
+      return { available: false };
+    }
+    try {
+      let q: string = `/api/turn-diff?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}&path=${encodeURIComponent(filePath)}`;
+      if (turnID > 0) {
+        q = `${q}&turn_id=${turnID}`;
+      }
+      return await this.http.getAs<TurnFileContext>(q);
+    } catch (e) {
+      return { available: false };
     }
   }
 

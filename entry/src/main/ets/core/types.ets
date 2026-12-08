@@ -139,6 +139,12 @@ export interface HistoryCompaction {
 }
 
 /** 历史消息行。 */
+export interface ChangedFileStat {
+  path: string;
+  added: number;
+  removed: number;
+}
+
 export interface HistoryMessage {
   id: number;
   role: string;
@@ -147,6 +153,7 @@ export interface HistoryMessage {
   timestamp?: string;
   iterations?: HistoryIteration[];
   regions_before?: number;
+  changed_files?: ChangedFileStat[];
   /**
    * 显式"无 turn"行（后端 `HistoryMessage.Standalone`）：命令行 `!cmd` 输出、
    * 以及**压缩标记的回落形态**（`[Compacted context]\n\n<summary>`）。
@@ -406,6 +413,12 @@ export class ChatRow implements IterList {
   queued: boolean = false;
   /** 渲染版本：每次内容变化自增（**整数**；仅诊断/锚点缓存用，不进外层 LazyForEach 键） */
   rev: number = 0;
+  /** 折叠历史 turn 的轻量改动文件摘要（跨会话/刷新保留 Review 入口）。 */
+  changedFiles: ChangedFileStat[] = [];
+  /** 消息时间戳（ISO 字符串，供底部相对时间展示）。 */
+  timestamp: string = '';
+  /** 消息评分（1=点赞, -1=点踩, 0=未评），与后端 /api/feedback 同步。 */
+  feedbackRating: number = 0;
   /**
    * live 行的**内容代际**：`core/render.ets:applyRow` 在 live 分支每次真正更新时 +1。
    * 页面 `syncLiveTail` 只比较这个整数（O(1)）来投递 `liveText/liveTools/liveBlocks`
@@ -528,6 +541,16 @@ export class PluginPanelInfo {
 }
 
 /** `/api/session/status` 返回的 token 用量（服务端 sessionTokenUsage 的键）。 */
+/** 上下文窗口五分类占用构成（与 web `ContextBreakdown` 同构）。 */
+export interface ContextBreakdown {
+  system: number;
+  user: number;
+  assistant: number;
+  thinking: number;
+  tools: number;
+  message_count: number;
+}
+
 export interface TokenUsage {
   available?: boolean;
   prompt_tokens?: number;
@@ -535,6 +558,8 @@ export interface TokenUsage {
   max_context_tokens?: number;
   /** 0..100 */
   usage_percent?: number;
+  breakdown?: ContextBreakdown;
+  updated_at?: number;
   model?: string;
   subscription_name?: string;
 }
