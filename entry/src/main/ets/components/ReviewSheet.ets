@@ -3,11 +3,12 @@
  *
  * - 从底部平滑滑入（`translate y` + 背景渐显），支持顶部手柄 1:1 跟手下拉关闭，点 `×` 或遮罩 1 步直退回对话。
  * - 按需调用 `onFetchContext(turnID, path)`（`GET /api/turn-diff`）补全完整文件上下文；
- * - 未改动区间自动折叠为 `[ +N more lines ]  [ +10 ↓ ]  [ +10 ↑ ]`，随时按需展开阅读上下文。
+ * - 未改动区间由独立 `@Component ReviewGapBlock` 承载（避免带参 `@Builder` 首帧快照不刷新），
+ *   并按有界步长（+10 / +50）分批展开，彻底杜绝大文件一次性挂载上千行导致主线程卡死。
  */
 import { Palette, paletteOf, surfacesOf } from '../core/theme';
 import { FS_CAPTION, FS_META, R_LG, R_MD, R_XL, SP_1, SP_2, SP_3 } from '../core/tokens';
-import { PRESS_OPACITY, RADIUS_CHIP, surfaceFillOf } from '../core/design';
+import { PRESS_OPACITY, surfaceFillOf } from '../core/design';
 import { DiffFile, DiffLine, parseUnifiedDiff } from '../core/diffparse';
 import {
   ParsedHunk,
@@ -21,18 +22,8 @@ const COLOR_DEL: string = '#F43F5E';
 const BG_ADD: string = '#1F10B981';
 const BG_DEL: string = '#1FF43F5E';
 const DISMISS_DRAG_VP: number = 96;
-
-class GapExpandState {
-  top: number;
-  bottom: number;
-  all: boolean;
-
-  constructor(top: number, bottom: number, all: boolean) {
-    this.top = top;
-    this.bottom = bottom;
-    this.all = all;
-  }
-}
+/** 单次点击「+N more lines」最多展开的行数上限，防止千行文件一次性挂载上千节点卡死主线程。 */
+const MAX_BATCH_EXPAND_LINES: number = 40;
 
 class NumberedLine {
   lineNum: number;
@@ -44,31 +35,22 @@ class NumberedLine {
   }
 }
 
+/**
+ * 独立 `@Component` 承载单个折叠上下文区间（避免带参 `@Builder` 首帧快照问题）。
+ * 状态完全内聚在 `@State topShown / bottomShown`，点击即刻增量渲染，且有界步长防主线程卡死。
+ */
 @Component
-struct ReviewFileCard {
-  @Prop file: TurnChangedFile = new TurnChangedFile('', '', '', '', 0, 0, '');
-  @Prop turnID: number = 0;
-  @Prop initialExpanded: boolean = true;
+struct ReviewGapBlock {
+  @Prop startLine: number = 1;
+  @Prop endLine: number = 0;
+  @Prop afterLines: string[] = [];
+  @Prop canDown: boolean = false;
+  @Prop canUp: boolean = false;
   @Prop theme: string = 'dark';
   @StorageProp('appTheme') appTheme: string = '';
 
-  onFetchContext: (turnID: number, path: string) => Promise<TurnFileContext> =
-    async (turnID: number, path: string): Promise<TurnFileContext> => {
-      return { available: false };
-    };
-
-  @State expanded: boolean = true;
-  @State ctxLoaded: boolean = false;
-  @State ctxDiff: string = '';
-  @State afterLines: string[] = [];
-  @State gapVersion: number = 0;
-
-  private gapStates: Map<string, GapExpandState> = new Map<string, GapExpandState>();
-
-  aboutToAppear(): void {
-    this.expanded = this.initialExpanded;
-    this.fetchFullContext();
-  }
+  @State topShown: number = 0;
+  @State bottomShown: number = 0;
 
   private themeId(): string {
     return this.appTheme.length > 0 ? this.appTheme : this.theme;
@@ -78,66 +60,63 @@ struct ReviewFileCard {
     return paletteOf(this.themeId());
   }
 
-  private fetchFullContext(): void {
-    if (this.file.path.length === 0) {
-      return;
+  private totalLines(): number {
+    if (this.endLine < this.startLine || this.afterLines.length === 0) {
+      return 0;
     }
-    this.onFetchContext(this.turnID, this.file.path)
-      .then((res: TurnFileContext) => {
-        this.ctxLoaded = true;
-        if (res.diff !== undefined && res.diff.length > 0) {
-          this.ctxDiff = res.diff;
-        }
-        if (res.available === true && res.binary !== true && res.after !== undefined && res.after.length > 0) {
-          this.afterLines = res.after.split('\n');
-        }
-      })
-      .catch(() => {
-        this.ctxLoaded = true;
-      });
+    const clampedEnd: number = this.endLine > this.afterLines.length ? this.afterLines.length : this.endLine;
+    return clampedEnd >= this.startLine ? clampedEnd - this.startLine + 1 : 0;
   }
 
-  private effectiveDiff(): string {
-    return this.ctxDiff.length > 0 ? this.ctxDiff : this.file.diff;
+  private remaining(): number {
+    const total: number = this.totalLines();
+    const shown: number = this.topShown + this.bottomShown;
+    return total > shown ? total - shown : 0;
   }
 
-  private parsedHunks(): ParsedHunk[] {
-    const src: string = this.effectiveDiff();
-    if (src.length === 0) {
-      return [];
-    }
-    const files: DiffFile[] = parseUnifiedDiff(src);
-    if (files.length === 0) {
-      return [];
-    }
-    return splitDiffIntoHunks(files[0]);
-  }
-
-  private getGapState(key: string): GapExpandState {
-    const existing: GapExpandState | undefined = this.gapStates.get(key);
-    return existing !== undefined ? existing : new GapExpandState(0, 0, false);
-  }
-
-  private expandGap(key: string, mode: string): void {
-    const cur: GapExpandState = this.getGapState(key);
-    if (mode === 'all') {
-      this.gapStates.set(key, new GapExpandState(cur.top, cur.bottom, true));
-    } else if (mode === 'down') {
-      this.gapStates.set(key, new GapExpandState(cur.top + 10, cur.bottom, cur.all));
-    } else {
-      this.gapStates.set(key, new GapExpandState(cur.top, cur.bottom + 10, cur.all));
-    }
-    this.gapVersion = this.gapVersion + 1;
-  }
-
-  private sliceLines(startLine: number, endLine: number): NumberedLine[] {
+  private sliceLines(fromLine: number, toLine: number): NumberedLine[] {
     const out: NumberedLine[] = [];
-    for (let ln = startLine; ln <= endLine; ln++) {
-      if (ln >= 1 && ln <= this.afterLines.length) {
+    if (toLine < fromLine) {
+      return out;
+    }
+    const maxLen: number = this.afterLines.length;
+    for (let ln = fromLine; ln <= toLine; ln++) {
+      if (ln >= 1 && ln <= maxLen) {
         out.push(new NumberedLine(ln, this.afterLines[ln - 1]));
       }
     }
     return out;
+  }
+
+  private expandDown(step: number): void {
+    const rem: number = this.remaining();
+    if (rem <= 0) {
+      return;
+    }
+    const add: number = step > rem ? rem : step;
+    this.topShown = this.topShown + add;
+  }
+
+  private expandUp(step: number): void {
+    const rem: number = this.remaining();
+    if (rem <= 0) {
+      return;
+    }
+    const add: number = step > rem ? rem : step;
+    this.bottomShown = this.bottomShown + add;
+  }
+
+  private expandBatch(): void {
+    const rem: number = this.remaining();
+    if (rem <= 0) {
+      return;
+    }
+    const step: number = rem <= MAX_BATCH_EXPAND_LINES ? rem : MAX_BATCH_EXPAND_LINES;
+    if (this.canDown) {
+      this.expandDown(step);
+    } else {
+      this.expandUp(step);
+    }
   }
 
   @Builder
@@ -164,35 +143,38 @@ struct ReviewFileCard {
     .alignItems(VerticalAlign.Top)
   }
 
-  @Builder
-  GapBlock(gapKey: string, startLine: number, endLine: number, canDown: boolean, canUp: boolean, _ver: number) {
-    if (endLine >= startLine && this.afterLines.length > 0) {
-      if (
-        this.getGapState(gapKey).all ||
-        (endLine - startLine + 1) <= 3 ||
-        (this.getGapState(gapKey).top + this.getGapState(gapKey).bottom) >= (endLine - startLine + 1)
-      ) {
+  build() {
+    if (this.totalLines() > 0) {
+      if (this.totalLines() <= 3 || this.remaining() === 0) {
         Column() {
-          ForEach(this.sliceLines(startLine, endLine), (item: NumberedLine) => {
-            this.ContextLineRow(item)
-          }, (item: NumberedLine) => `${gapKey}-${item.lineNum}`)
+          ForEach(
+            this.sliceLines(this.startLine, this.startLine + this.totalLines() - 1),
+            (item: NumberedLine) => {
+              this.ContextLineRow(item)
+            },
+            (item: NumberedLine) => `all-${item.lineNum}`,
+          )
         }
         .width('100%')
       } else {
         Column() {
-          if (this.getGapState(gapKey).top > 0) {
+          if (this.topShown > 0) {
             ForEach(
-              this.sliceLines(startLine, startLine + this.getGapState(gapKey).top - 1),
+              this.sliceLines(this.startLine, this.startLine + this.topShown - 1),
               (item: NumberedLine) => {
                 this.ContextLineRow(item)
               },
-              (item: NumberedLine) => `${gapKey}-t-${item.lineNum}`,
+              (item: NumberedLine) => `t-${item.lineNum}`,
             )
           }
 
           Row({ space: 8 }) {
             Button({ type: ButtonType.Normal }) {
-              Text(`+${(endLine - startLine + 1) - this.getGapState(gapKey).top - this.getGapState(gapKey).bottom} more lines`)
+              Text(
+                this.remaining() > MAX_BATCH_EXPAND_LINES
+                  ? `+${this.remaining()} more lines (+${MAX_BATCH_EXPAND_LINES})`
+                  : `+${this.remaining()} more lines`,
+              )
                 .fontSize(11)
                 .fontFamily('monospace')
                 .fontColor(this.pal().textSecondary)
@@ -203,10 +185,10 @@ struct ReviewFileCard {
             .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
             .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onClick(() => {
-              this.expandGap(gapKey, 'all');
+              this.expandBatch();
             })
 
-            if (canDown) {
+            if (this.canDown) {
               Button({ type: ButtonType.Normal }) {
                 Text('+10 ↓')
                   .fontSize(10.5)
@@ -219,11 +201,11 @@ struct ReviewFileCard {
               .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
               .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
               .onClick(() => {
-                this.expandGap(gapKey, 'down');
+                this.expandDown(10);
               })
             }
 
-            if (canUp) {
+            if (this.canUp) {
               Button({ type: ButtonType.Normal }) {
                 Text('+10 ↑')
                   .fontSize(10.5)
@@ -236,7 +218,7 @@ struct ReviewFileCard {
               .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
               .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
               .onClick(() => {
-                this.expandGap(gapKey, 'up');
+                this.expandUp(10);
               })
             }
           }
@@ -246,19 +228,84 @@ struct ReviewFileCard {
           .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
           .border({ width: { top: 0.5, bottom: 0.5 }, color: surfacesOf(this.pal()).hairline })
 
-          if (this.getGapState(gapKey).bottom > 0) {
+          if (this.bottomShown > 0) {
             ForEach(
-              this.sliceLines(endLine - this.getGapState(gapKey).bottom + 1, endLine),
+              this.sliceLines(
+                this.startLine + this.totalLines() - this.bottomShown,
+                this.startLine + this.totalLines() - 1,
+              ),
               (item: NumberedLine) => {
                 this.ContextLineRow(item)
               },
-              (item: NumberedLine) => `${gapKey}-b-${item.lineNum}`,
+              (item: NumberedLine) => `b-${item.lineNum}`,
             )
           }
         }
         .width('100%')
       }
     }
+  }
+}
+
+@Component
+struct ReviewFileCard {
+  @Prop file: TurnChangedFile = new TurnChangedFile('', '', '', '', 0, 0, '');
+  @Prop turnID: number = 0;
+  @Prop initialExpanded: boolean = true;
+  @Prop theme: string = 'dark';
+  @StorageProp('appTheme') appTheme: string = '';
+
+  onFetchContext: (turnID: number, path: string) => Promise<TurnFileContext> =
+    async (turnID: number, path: string): Promise<TurnFileContext> => {
+      return { available: false };
+    };
+
+  @State expanded: boolean = true;
+  @State ctxLoaded: boolean = false;
+  @State hunks: ParsedHunk[] = [];
+  @State afterLines: string[] = [];
+
+  aboutToAppear(): void {
+    this.expanded = this.initialExpanded;
+    this.parseHunksFrom(this.file.diff);
+    this.fetchFullContext();
+  }
+
+  private themeId(): string {
+    return this.appTheme.length > 0 ? this.appTheme : this.theme;
+  }
+
+  private pal(): Palette {
+    return paletteOf(this.themeId());
+  }
+
+  private parseHunksFrom(src: string): void {
+    if (src.length === 0) {
+      return;
+    }
+    const files: DiffFile[] = parseUnifiedDiff(src);
+    if (files.length > 0) {
+      this.hunks = splitDiffIntoHunks(files[0]);
+    }
+  }
+
+  private fetchFullContext(): void {
+    if (this.file.path.length === 0) {
+      return;
+    }
+    this.onFetchContext(this.turnID, this.file.path)
+      .then((res: TurnFileContext) => {
+        this.ctxLoaded = true;
+        if (res.diff !== undefined && res.diff.length > 0) {
+          this.parseHunksFrom(res.diff);
+        }
+        if (res.available === true && res.binary !== true && res.after !== undefined && res.after.length > 0) {
+          this.afterLines = res.after.split('\n');
+        }
+      })
+      .catch(() => {
+        this.ctxLoaded = true;
+      });
   }
 
   @Builder
@@ -331,7 +378,7 @@ struct ReviewFileCard {
 
       // Diff 正文
       if (this.expanded) {
-        if (this.parsedHunks().length === 0) {
+        if (this.hunks.length === 0) {
           Text(this.ctxLoaded ? '无详细差异内容' : '正在加载改动详情…')
             .fontSize(FS_META)
             .fontColor(this.pal().textMuted)
@@ -339,40 +386,47 @@ struct ReviewFileCard {
         } else {
           Column() {
             // 顶部未改动上下文
-            if (this.afterLines.length > 0 && this.parsedHunks().length > 0) {
-              this.GapBlock('lead', 1, this.parsedHunks()[0].newStart - 1, false, true, this.gapVersion)
+            if (this.afterLines.length > 0 && this.hunks[0].newStart > 1) {
+              ReviewGapBlock({
+                startLine: 1,
+                endLine: this.hunks[0].newStart - 1,
+                afterLines: this.afterLines,
+                canDown: false,
+                canUp: true,
+                theme: this.themeId(),
+              })
             }
 
-            ForEach(this.parsedHunks(), (hunk: ParsedHunk, idx: number) => {
+            ForEach(this.hunks, (hunk: ParsedHunk, idx: number) => {
               Column() {
                 ForEach(hunk.lines, (dl: DiffLine, li: number) => {
                   this.HunkLineRow(dl)
                 }, (dl: DiffLine, li: number) => `h-${idx}-${li}`)
 
-                if (this.afterLines.length > 0 && idx + 1 < this.parsedHunks().length) {
-                  this.GapBlock(
-                    `mid-${idx}`,
-                    hunk.newEnd + 1,
-                    this.parsedHunks()[idx + 1].newStart - 1,
-                    true,
-                    true,
-                    this.gapVersion,
-                  )
+                if (this.afterLines.length > 0 && idx + 1 < this.hunks.length) {
+                  ReviewGapBlock({
+                    startLine: hunk.newEnd + 1,
+                    endLine: this.hunks[idx + 1].newStart - 1,
+                    afterLines: this.afterLines,
+                    canDown: true,
+                    canUp: true,
+                    theme: this.themeId(),
+                  })
                 }
               }
               .width('100%')
             }, (hunk: ParsedHunk, idx: number) => `hk-${idx}-${hunk.newStart}`)
 
             // 尾部未改动上下文
-            if (this.afterLines.length > 0 && this.parsedHunks().length > 0) {
-              this.GapBlock(
-                'trail',
-                this.parsedHunks()[this.parsedHunks().length - 1].newEnd + 1,
-                this.afterLines.length,
-                true,
-                false,
-                this.gapVersion,
-              )
+            if (this.afterLines.length > 0 && this.hunks[this.hunks.length - 1].newEnd < this.afterLines.length) {
+              ReviewGapBlock({
+                startLine: this.hunks[this.hunks.length - 1].newEnd + 1,
+                endLine: this.afterLines.length,
+                afterLines: this.afterLines,
+                canDown: true,
+                canUp: false,
+                theme: this.themeId(),
+              })
             }
           }
           .width('100%')
