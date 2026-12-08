@@ -134,7 +134,6 @@ export struct ContextRing {
     .width(SP_7).height(SP_7)
     .alignContent(Alignment.Center)
     .borderRadius(RADIUS_CHIP)
-    .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
     .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
     .onClick(() => {
       const next: boolean = !this.detailOpen;
@@ -197,7 +196,6 @@ export struct ContextRing {
         .backgroundColor(Color.Transparent)
         .borderRadius(6)
         .accessibilityText('刷新上下文构成')
-        .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
         .onClick(() => {
           this.onRefresh();

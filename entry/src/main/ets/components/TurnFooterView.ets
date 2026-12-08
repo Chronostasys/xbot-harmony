@@ -155,7 +155,6 @@ export struct TurnFooterView {
         .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
         .borderRadius(RADIUS_CHIP)
         .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
-        .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
         .onClick(() => {
           this.onOpenReview(summary, '');
@@ -213,7 +212,6 @@ export struct TurnFooterView {
     .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
     .borderRadius(R_LG)
     .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
-    .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
     .geometryTransition(this.turnID > 0 ? `xbot-review-card-${this.turnID}` : '')
     .clip(true)
   }

@@ -190,7 +190,6 @@ struct ReviewGapBlock {
           .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
           .borderRadius(6)
           .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
-          .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
           .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
           .onClick(() => {
             this.expandBatch();
@@ -207,7 +206,6 @@ struct ReviewGapBlock {
             .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
             .borderRadius(5)
             .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
-            .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
             .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onClick(() => {
               this.expandDown(10);
@@ -225,7 +223,6 @@ struct ReviewGapBlock {
             .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
             .borderRadius(5)
             .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
-            .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
             .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
             .onClick(() => {
               this.expandUp(10);
@@ -562,7 +559,6 @@ export struct ReviewSheet {
         }
         .width('100%')
         .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-        .pointLight({ illuminated: IlluminatedType.BORDER_CONTENT })
         .border({ width: { bottom: 0.5 }, color: surfacesOf(this.pal()).hairline })
         .gesture(
           PanGesture({ direction: PanDirection.Down, distance: 4 })
