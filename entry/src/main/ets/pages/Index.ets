@@ -2284,7 +2284,7 @@ struct Index {
       return '';
     }
     const lp = s.liveProgress();
-    return `${s.currentChatId}|${s.rows.length}|${s.busy ? 1 : 0}|${lp.seq}|${lp.phase}|${s.historyLoading ? 1 : 0}|${s.hasMore ? 1 : 0}`;
+    return `${s.currentChatId}|${s.rows.length}|${s.busy ? 1 : 0}|${lp.eventSeq}|${lp.phase}|${lp.streamContent.length}|${s.historyLoading ? 1 : 0}|${s.hasMore ? 1 : 0}`;
   }
 
   /** 回前台必须**换掉**可能被系统冻结的 pulse 定时器；否则 `pulseTimer>=0` 会让
