@@ -28,7 +28,7 @@ import { ThinkingLine } from './ThinkingLine';
 import { AssistantOrb, ORB_MODE_THINKING, ORB_MODE_TOOL, ORB_MODE_SECONDARY } from './AssistantOrb';
 import { ToolPill, statusColorOf } from './ToolVisual';
 import { timelineNodeKind, timelineRailColorOf } from '../core/toolvisual';
-import { extractDiffStats } from '../core/diffparse';
+import { extractDiffStats, fileBadgeForTool } from '../core/diffparse';
 import { SyntheticCard } from './SyntheticCard';
 import { GenuiPanelCard } from './GenuiPanelCard';
 import { genuiCardSubtitle, genuiCardTitle, genuiCode, genuiRenderable } from '../core/genui';
@@ -844,6 +844,8 @@ return renderKind(t.status, t.exit_code, true);
                       chip: this.chip(t),
                       diffAdds: this.toolDiffAdds(t),
                       diffDels: this.toolDiffDels(t),
+                      fileBadgeTag: fileBadgeForTool(t.name, t.label, t.args).tag,
+                      fileBadgeColor: fileBadgeForTool(t.name, t.label, t.args).color,
                       live: this.live(t),
                       selected: this.popIdx === i,
                       theme: this.themeId(),

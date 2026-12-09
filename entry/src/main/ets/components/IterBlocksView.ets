@@ -36,7 +36,7 @@ import { genuiCardSubtitle, genuiCardTitle, genuiCode, genuiRenderable } from '.
 import { ThinkingLine } from './ThinkingLine';
 import { ToolPill, statusColorOf } from './ToolVisual';
 import { timelineNodeKind, timelineRailColorOf } from '../core/toolvisual';
-import { extractDiffStats } from '../core/diffparse';
+import { extractDiffStats, fileBadgeForTool } from '../core/diffparse';
 import { SyntheticCard } from './SyntheticCard';
 import { LlmErrorNotice } from './LlmErrorNotice';
 import { isSyntheticToolName } from '../core/synthhints';
@@ -378,12 +378,12 @@ export struct IterBlocksView {
 
   /** 编辑类工具 Diff 新增行数（>0 才在胶囊尾部展示 `+N`）。 */
   private toolDiffAdds(t: ToolProgress): number {
-    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary).adds;
+    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary, t.args, t.diff_adds, t.diff_dels).adds;
   }
 
   /** 编辑类工具 Diff 删除行数（>0 才在胶囊尾部展示 `-M`）。 */
   private toolDiffDels(t: ToolProgress): number {
-    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary).dels;
+    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary, t.args, t.diff_adds, t.diff_dels).dels;
   }
 
   /** 工具在 `it.tools` 里的**原始下标**（pill 唯一键的兜底）。 */
@@ -893,6 +893,8 @@ export struct IterBlocksView {
         chip: this.toolChip(t),
         diffAdds: this.toolDiffAdds(t),
         diffDels: this.toolDiffDels(t),
+        fileBadgeTag: fileBadgeForTool(t.name, t.label, t.args).tag,
+        fileBadgeColor: fileBadgeForTool(t.name, t.label, t.args).color,
         live: this.toolLive(t),
         selected: this.popKey.length > 0 && this.popKey === this.pillKeyOf(it, t, ti),
         pending: this.popPendingSlot.length > 0 && this.popPendingSlot === this.slotOf(it, ti),

@@ -66,6 +66,9 @@ export struct ToolPill {
   @Prop diffAdds: number = 0;
   /** Diff 删除行数（>0 时在胶囊尾部以玫瑰红 `-M` 紧凑展示）。 */
   @Prop diffDels: number = 0;
+  /** 文件语言微徽标（如 PY / RS / GO / TS / ETS / CU；非空时替代通用文档图标）。 */
+  @Prop fileBadgeTag: string = '';
+  @Prop fileBadgeColor: string = '';
   /** 是否"在飞"（运行/生成中）—— 决定扫光/柔影（**由调用方用 `isInFlight` 判好**）。 */
   @Prop live: boolean = false;
   /** 是否是当前打开浮层的那一枚（提亮一档）。 */
@@ -132,7 +135,20 @@ export struct ToolPill {
       .backgroundColor(surfaceFillOf(paletteOf(this.themeId()), 'surface.well'))
       .flexShrink(0)
 
-      if (toolCategoryOf(this.toolName).length > 0) {
+      if (this.fileBadgeTag.length > 0) {
+        Text(this.fileBadgeTag)
+          .fontSize(9)
+          .fontWeight(FontWeight.Bold)
+          .fontFamily('monospace')
+          .fontColor(this.fileBadgeColor.length > 0
+            ? this.fileBadgeColor
+            : coreStatusColorOf(this.kind, this.themeId()))
+          .backgroundColor(surfaceFillOf(paletteOf(this.themeId()), 'surface.well'))
+          .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+          .borderRadius(4)
+          .margin({ left: SPACE_XXS })
+          .flexShrink(0)
+      } else if (toolCategoryOf(this.toolName).length > 0) {
         SymbolGlyph(
           toolCategoryOf(this.toolName) === TOOL_CAT_SHELL
             ? $r('sys.symbol.chevron_right')
