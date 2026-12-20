@@ -28,7 +28,8 @@
  *   · 行样式只消费 **共享原子**（`SettingsToolRow`/`SettingsChipRow`/`SettingsValueRow`/
  *     `SettingsActionRow`/`SettingsGroupHeader`）+ `core/design.ets` 语义令牌（⛔ 禁字面量）。
  */
-import { Palette, paletteOf } from '../core/theme';
+import { Palette, paletteOf, isLightPalette } from '../core/theme';
+import { withAlpha } from '../core/bubble';
 import {
   KEY_ACCENT, KEY_CODE_WRAP, KEY_FONT_SCALE, KEY_LOCALE, KEY_MD_THEME, KEY_ORB,
   KEY_REASONING_DEFAULT, KEY_SEND_KEY, fontScaleFrom, fontScaleLabel, fontScalePresets,
@@ -39,8 +40,8 @@ import { ACCENT_PRESETS, accentLabel, contrastForeground, normalizeAccent, norma
 import { mdThemePickerDescription, normalizeMdTheme } from '../core/mdtheme';
 import { LOCALES, localeLabel, normalizeLocale } from '../core/i18n';
 import {
-  PRESS_OPACITY,   CONTROL_INPUT_H, HIT_TARGET_MIN, RADIUS_CHIP, SPACE_HAIR, SPACE_SM, SPACE_XS, SPACE_LG,
-  STROKE_HAIRLINE, colorOf, hairlineOf,
+  PRESS_OPACITY,   CONTROL_INPUT_H, HIT_TARGET_MIN, RADIUS_CARD, RADIUS_CHIP, SPACE_HAIR, SPACE_MD, SPACE_SM,
+  SPACE_XS, SPACE_LG, STROKE_HAIRLINE, colorOf, hairlineOf, structuralRuleOf, surfaceFillOf,
 } from '../core/design';
 import {
   fs, fw, lh, SettingsActionRow, SettingsChipRow, SettingsGroupHeader, SettingsToolRow, SettingsValueRow, tc,
@@ -152,166 +153,215 @@ export struct SettingsAppearance {
     return out;
   }
 
+  /** 浅色主题极轻柔发丝 + 空气感投影；深色主题结构发丝。 */
+  private cardBorderColor(): string {
+    return isLightPalette(this.pal()) ? withAlpha(this.pal().border, 0.45) : hairlineOf(this.pal());
+  }
+
+  private cardShadow(): ShadowOptions {
+    return isLightPalette(this.pal())
+      ? { radius: 12, color: withAlpha(this.pal().textPrimary, 0.04), offsetX: 0, offsetY: 2 }
+      : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 };
+  }
+
   build() {
     // 内容长（12 项 + 5 个分组头）⇒ **必须可滚动**，否则超出部分被裁切
     // （与其余分区同款：`Scroll` 承载 + `layoutWeight(1)`）。
     Scroll() {
-      Column({ space: 0 }) {
-      // ═══ 外观 ═══════════════════════════════════════════════════════════════
-      SettingsGroupHeader({ title: '外观', theme: this.theme })
+      Column({ space: SPACE_SM }) {
+        // ═══ 强调色与主题 ═══════════════════════════════════════════════════════
+        Column({ space: 0 }) {
+          // 强调色：预设色板 + 「跟随主题」
+          SettingsValueRow({
+            label: settingLabel(KEY_ACCENT),
+            description: '只覆盖强调色家族，亮度阶梯不变。',
+            value: this.accentHex().length > 0 ? accentLabel(this.accentHex()) : i18nT('跟随主题'),
+            theme: this.theme,
+          })
+          this.AccentSwatches()
+          this.AccentCustomInput()
 
-      // ⛔ **没有**独立的「应用主题」行：主题只有**一项**（下面的 markdown 主题），
-      //    应用明暗由它**派生**（web 权威 `providers/theme.tsx:101` `modeForTheme(mdTheme)`）。
-      //    历史：本行曾并列「深色/浅色/极光/星云/极简白」⇒ 两套主题互相打脸（用户亲报）。
+          Divider()
+            .strokeWidth(STROKE_HAIRLINE)
+            .color(hairlineOf(this.pal()))
+            .padding({ left: SPACE_MD, right: SPACE_MD })
+            .margin({ top: SPACE_SM, bottom: SPACE_SM })
 
-      // 强调色：预设色板 + 「跟随主题」；颜色圆点不是文本 chip ⇒ 单列一段（无对应原子）
-      SettingsValueRow({
-        label: settingLabel(KEY_ACCENT),
-        description: '只覆盖强调色家族，亮度阶梯不变。',
-        value: this.accentHex().length > 0 ? accentLabel(this.accentHex()) : i18nT('跟随主题'),
-        theme: this.theme,
-      })
-      this.AccentSwatches()
-      this.AccentCustomInput()
+          SettingsMdThemePicker({
+            theme: this.theme,
+            label: settingLabel(KEY_MD_THEME),
+            description: mdThemePickerDescription(),
+            value: this.mdThemeId(),
+            onSelect: (id: string) => {
+              this.onSetSetting(KEY_MD_THEME, id);
+            },
+          })
+        }
+        .width('100%')
+        .padding({ left: 4, right: 4, top: SPACE_XS, bottom: SPACE_SM })
+        .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+        .borderRadius(RADIUS_CARD)
+        .border({ width: STROKE_HAIRLINE, color: this.cardBorderColor() })
+        .shadow(this.cardShadow())
 
-      SettingsMdThemePicker({
-        theme: this.theme,
-        label: settingLabel(KEY_MD_THEME),
-        description: mdThemePickerDescription(),
-        value: this.mdThemeId(),
-        onSelect: (id: string) => {
-          this.onSetSetting(KEY_MD_THEME, id);
-        },
-      })
+        // ═══ 语言 ═══════════════════════════════════════════════════════════════
+        Column({ space: 0 }) {
+          SettingsChipRow({
+            label: `${settingLabel(KEY_LOCALE)} / Language`,
+            description: '切换后立即生效，与 Web 端共用同一份语言设置。',
+            value: this.localeId(),
+            options: this.localeOptions(),
+            labels: this.localeLabels(),
+            theme: this.theme,
+            onSelect: (v: string) => { this.onSetSetting(KEY_LOCALE, normalizeLocale(v)); },
+          })
+        }
+        .width('100%')
+        .padding({ left: SPACE_MD, right: SPACE_MD, top: SPACE_XS, bottom: SPACE_XS })
+        .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+        .borderRadius(RADIUS_CARD)
+        .border({ width: STROKE_HAIRLINE, color: this.cardBorderColor() })
+        .shadow(this.cardShadow())
 
-      SettingsValueRow({
-        label: settingLabel(KEY_LOCALE),
-        description: '界面文案语言（与 Web 端共用同一份 i18n 表）。',
-        value: localeLabel(this.localeId()),
-        theme: this.theme,
-      })
-      SettingsChipRow({
-        label: '语言 / Language',
-        description: '切换后立即生效；写入 `xbot-locale`，与 Web 端同步。',
-        value: this.localeId(),
-        options: this.localeOptions(),
-        labels: this.localeLabels(),
-        theme: this.theme,
-        onSelect: (v: string) => { this.onSetSetting(KEY_LOCALE, normalizeLocale(v)); },
-      })
+        // ═══ 文字与阅读 ═════════════════════════════════════════════════════════
+        SettingsGroupHeader({ title: '文字与阅读', theme: this.theme })
 
-      // ═══ 文字与阅读 ═════════════════════════════════════════════════════════
-      SettingsGroupHeader({ title: '文字与阅读', theme: this.theme })
+        Column({ space: 0 }) {
+          SettingsChipRow({
+            label: settingLabel(KEY_FONT_SCALE),
+            description: '消息正文的整体缩放。',
+            value: `${this.fontScale()}`,
+            options: this.fontOptions(),
+            labels: this.fontLabels(),
+            theme: this.theme,
+            onSelect: (v: string) => {
+              this.onSetSetting(KEY_FONT_SCALE, v);
+            },
+          })
+          Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal()))
 
-      SettingsChipRow({
-        label: settingLabel(KEY_FONT_SCALE),
-        description: '消息正文的整体缩放。',
-        value: `${this.fontScale()}`,
-        options: this.fontOptions(),
-        labels: this.fontLabels(),
-        theme: this.theme,
-        onSelect: (v: string) => {
-          this.onSetSetting(KEY_FONT_SCALE, v);
-        },
-      })
+          SettingsToolRow({
+            label: settingLabel(KEY_CODE_WRAP),
+            description: '代码块超出宽度时自动换行（关闭则横向滚动）。',
+            isOn: this.wrapCode(),
+            mono: false,
+            theme: this.theme,
+            onToggle: (_names: string[], next: boolean) => {
+              this.onSetSetting(KEY_CODE_WRAP, next ? '1' : '0');
+            },
+          })
+          Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal()))
 
-      SettingsToolRow({
-        label: settingLabel(KEY_CODE_WRAP),
-        description: '代码块超出宽度时自动换行（关闭则横向滚动）。',
-        isOn: this.wrapCode(),
-        mono: false,
-        theme: this.theme,
-        onToggle: (_names: string[], next: boolean) => {
-          this.onSetSetting(KEY_CODE_WRAP, next ? '1' : '0');
-        },
-      })
+          SettingsToolRow({
+            label: settingLabel(KEY_REASONING_DEFAULT),
+            description: '新会话默认展开思考过程。',
+            isOn: this.reasoningDefault(),
+            mono: false,
+            theme: this.theme,
+            onToggle: (_names: string[], next: boolean) => {
+              this.onSetSetting(KEY_REASONING_DEFAULT, next ? '1' : '0');
+            },
+          })
+          Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal()))
 
-      SettingsToolRow({
-        label: settingLabel(KEY_REASONING_DEFAULT),
-        description: '新会话默认展开思考过程。',
-        isOn: this.reasoningDefault(),
-        mono: false,
-        theme: this.theme,
-        onToggle: (_names: string[], next: boolean) => {
-          this.onSetSetting(KEY_REASONING_DEFAULT, next ? '1' : '0');
-        },
-      })
+          SettingsToolRow({
+            label: settingLabel(KEY_ORB),
+            description: '助手在飞时的光球指示（关闭后为静态）。',
+            isOn: this.orbOn(),
+            mono: false,
+            theme: this.theme,
+            onToggle: (_names: string[], next: boolean) => {
+              this.onSetSetting(KEY_ORB, next ? '1' : '0');
+            },
+          })
+        }
+        .width('100%')
+        .padding({ left: SPACE_MD, right: SPACE_MD, top: SPACE_XS, bottom: SPACE_XS })
+        .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+        .borderRadius(RADIUS_CARD)
+        .border({ width: STROKE_HAIRLINE, color: this.cardBorderColor() })
+        .shadow(this.cardShadow())
 
-      SettingsToolRow({
-        label: settingLabel(KEY_ORB),
-        description: '助手在飞时的光球指示（关闭后为静态）。',
-        isOn: this.orbOn(),
-        mono: false,
-        theme: this.theme,
-        onToggle: (_names: string[], next: boolean) => {
-          this.onSetSetting(KEY_ORB, next ? '1' : '0');
-        },
-      })
+        // ═══ 界面 ═══════════════════════════════════════════════════════════════
+        SettingsGroupHeader({ title: '界面', theme: this.theme })
 
-      // ═══ 界面 ═══════════════════════════════════════════════════════════════
-      SettingsGroupHeader({ title: '界面', theme: this.theme })
+        Column({ space: 0 }) {
+          SettingsChipRow({
+            label: settingLabel(KEY_SEND_KEY),
+            description: '输入框内的发送快捷键。',
+            value: this.sendKeyMode(),
+            options: [SEND_KEY_ENTER, SEND_KEY_MOD_ENTER],
+            labels: [sendKeyLabel(SEND_KEY_ENTER), sendKeyLabel(SEND_KEY_MOD_ENTER)],
+            theme: this.theme,
+            onSelect: (v: string) => {
+              this.onSetSetting(KEY_SEND_KEY, v);
+            },
+          })
+          Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal()))
 
-      // §21.122bu（用户定向 2026-10-16）：**「聊天界面承载」行已降级**到「维护」组末尾 ——
-      // 用户原话「保留，但是这个入口不该显眼。这个主要调试用和 fallback」。
-      // 日常形态**唯一** = 原生渲染（见 `core/surfaces.surfaceOf`，聊天面恒为 native）。
-      SettingsChipRow({
-        label: settingLabel(KEY_SEND_KEY),
-        description: '输入框内的发送快捷键。',
-        value: this.sendKeyMode(),
-        options: [SEND_KEY_ENTER, SEND_KEY_MOD_ENTER],
-        labels: [sendKeyLabel(SEND_KEY_ENTER), sendKeyLabel(SEND_KEY_MOD_ENTER)],
-        theme: this.theme,
-        onSelect: (v: string) => {
-          this.onSetSetting(KEY_SEND_KEY, v);
-        },
-      })
+          // 通知提醒：开关反映**系统授权状态**（应用不能自行开关系统通知，只能申请/提示）
+          SettingsToolRow({
+            label: '通知提醒',
+            description: '开关反映系统授权状态；应用只能申请或跳转系统设置。',
+            isOn: this.notifyOn,
+            mono: false,
+            theme: this.theme,
+            onToggle: (_names: string[], next: boolean) => {
+              this.onSetNotify(next);
+            },
+          })
+        }
+        .width('100%')
+        .padding({ left: SPACE_MD, right: SPACE_MD, top: SPACE_XS, bottom: SPACE_XS })
+        .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+        .borderRadius(RADIUS_CARD)
+        .border({ width: STROKE_HAIRLINE, color: this.cardBorderColor() })
+        .shadow(this.cardShadow())
 
-      // 通知提醒：开关反映**系统授权状态**（应用不能自行开关系统通知，只能申请/提示）
-      SettingsToolRow({
-        label: '通知提醒',
-        description: '开关反映系统授权状态；应用只能申请或跳转系统设置。',
-        isOn: this.notifyOn,
-        mono: false,
-        theme: this.theme,
-        onToggle: (_names: string[], next: boolean) => {
-          this.onSetNotify(next);
-        },
-      })
+        // ═══ 维护 ═══════════════════════════════════════════════════════════════
+        SettingsGroupHeader({ title: '维护', theme: this.theme })
 
-      // ═══ 维护 ═══════════════════════════════════════════════════════════════
-      SettingsGroupHeader({ title: '维护', theme: this.theme })
-      SettingsActionRow({
-        label: '重新读取设置',
-        description: '从服务端重拉全部偏好（排障用）。',
-        action: '刷新',
-        theme: this.theme,
-         onAction: () => {
-         this.onRefresh();
-        },
-      })
+        Column({ space: 0 }) {
+          SettingsActionRow({
+            label: '重新读取设置',
+            description: '从服务端重拉全部偏好（排障用）。',
+            action: '刷新',
+            flush: true,
+            theme: this.theme,
+            onAction: () => {
+              this.onRefresh();
+            },
+          })
+          Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal()))
 
-      // §21.122bu：**调试 / fallback** 专用 —— 「聊天界面承载」从「界面」组降级到这里。
-      // 用户定向：「保留，但是这个入口不该显眼。这个主要调试用和 fallback」。
-      SettingsChipRow({
-        label: '聊天界面（调试）',
-        description: '调试 / fallback：整页切成内嵌 Web UI（与 web 逐字同源）。日常请保持「原生」。',
-        value: this.surfaceWeb ? SURFACE_WEB : SURFACE_NATIVE,
-        options: [SURFACE_NATIVE, SURFACE_WEB],
-        labels: ['原生', '内嵌网页'],
-        theme: this.theme,
-        onSelect: (v: string) => {
-         this.onSetSurface(v === SURFACE_WEB);
-        },
-      })
-    }
+          // §21.122bu：**调试 / fallback** 专用 —— 「聊天界面承载」从「界面」组降级到这里。
+          SettingsChipRow({
+            label: '聊天界面（调试）',
+            description: '调试 / fallback：整页切成内嵌 Web UI（与 web 逐字同源）。日常请保持「原生」。',
+            value: this.surfaceWeb ? SURFACE_WEB : SURFACE_NATIVE,
+            options: [SURFACE_NATIVE, SURFACE_WEB],
+            labels: ['原生', '内嵌网页'],
+            theme: this.theme,
+            onSelect: (v: string) => {
+              this.onSetSurface(v === SURFACE_WEB);
+            },
+          })
+        }
+        .width('100%')
+        .padding({ left: SPACE_MD, right: SPACE_MD, top: SPACE_XS, bottom: SPACE_XS })
+        .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+        .borderRadius(RADIUS_CARD)
+        .border({ width: STROKE_HAIRLINE, color: this.cardBorderColor() })
+        .shadow(this.cardShadow())
+      }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
-      .padding({ bottom: SPACE_LG })
-      }
+      .padding({ left: SPACE_MD, right: SPACE_MD, top: SPACE_XS, bottom: SPACE_LG })
+    }
       .width('100%')
       .layoutWeight(1)
       .edgeEffect(EdgeEffect.Spring)
-      .scrollBar(BarState.Auto)
+      .scrollBar(BarState.Off)
       .align(Alignment.Top)
   }
 
@@ -327,21 +377,26 @@ export struct SettingsAppearance {
   AccentSwatches() {
     Row() {
       ForEach(ACCENT_PRESETS, (hex: string) => {
+        // 44×44 透明真实命中盒内嵌 32×32 精巧色圆：保住 Apple HIG 命中下限，同时色圆之间有 12vp 舒展呼吸
         Stack({ alignContent: Alignment.Center }) {
-          if (this.accentHex().toUpperCase() === hex) {
-            SymbolGlyph($r('sys.symbol.checkmark'))
-              .fontSize(SPACE_SM)
-              .fontColor([contrastForeground(hex)])
+          Stack({ alignContent: Alignment.Center }) {
+            if (this.accentHex().toUpperCase() === hex) {
+              SymbolGlyph($r('sys.symbol.checkmark'))
+                .fontSize(SPACE_SM)
+                .fontColor([contrastForeground(hex)])
+            }
           }
+          .width(32)
+          .height(32)
+          .borderRadius(16)
+          .backgroundColor(hex)
+          .border({
+            width: this.accentHex().toUpperCase() === hex ? 2 : STROKE_HAIRLINE,
+            color: this.accentHex().toUpperCase() === hex ? this.pal().textPrimary : hairlineOf(this.pal()),
+          })
         }
         .width(HIT_TARGET_MIN)
         .height(HIT_TARGET_MIN)
-        .borderRadius(HIT_TARGET_MIN / 2)
-        .backgroundColor(hex)
-        .border({
-          width: this.accentHex().toUpperCase() === hex ? 2 : STROKE_HAIRLINE,
-          color: this.accentHex().toUpperCase() === hex ? this.pal().textPrimary : hairlineOf(this.pal()),
-        })
         .margin({ bottom: SPACE_XS })
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .accessibilityText(i18nT('强调色 ') + hex)
@@ -351,15 +406,19 @@ export struct SettingsAppearance {
       }, (hex: string) => `ac-${hex}`)
       // 「跟随主题」：清空该项 ⇒ 页面 `pal()` 原样返回主题色板
       Stack({ alignContent: Alignment.Center }) {
-        SymbolGlyph($r('sys.symbol.arrow_counterclockwise'))
-          .fontSize(SPACE_SM)
-          .fontColor([this.pal().textSecondary])
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph($r('sys.symbol.arrow_counterclockwise'))
+            .fontSize(SPACE_SM)
+            .fontColor([this.pal().textSecondary])
+        }
+        .width(32)
+        .height(32)
+        .borderRadius(16)
+        .backgroundColor(this.pal().surfaceAlt)
+        .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
       }
       .width(HIT_TARGET_MIN)
       .height(HIT_TARGET_MIN)
-      .borderRadius(HIT_TARGET_MIN / 2)
-      .backgroundColor(this.pal().surfaceAlt)
-      .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
       .margin({ bottom: SPACE_XS })
       .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
       .accessibilityText(i18nT('跟随主题'))
@@ -368,15 +427,8 @@ export struct SettingsAppearance {
       })
     }
     .width('100%')
-    // ⚠️ 2026-10-13（目标③）：由 `Flex(wrap)` 改 **`Row` + `SpaceBetween`**。
-    //    真机量测（`uitest dumpLayout`，密度 149px = 44vp）：色板可用宽 **350vp**；
-    //    原实现每圆点 = 44 + 右 margin 8 = **52vp 步距** ⇒ 7 枚 = **364vp > 350vp** ⇒ 必然换行，
-    //    第 7 枚（「跟随主题」）**独占第二行** = 视觉孤儿（截图可见）。
-    //    ⛔ 不能靠缩小圆点修（44 = `HIT_TARGET_MIN` 是**真机命中的下限**，见 AGENTS.md）；
-    //    ⇒ 去掉逐项右 margin、改由 `SpaceBetween` 分配：7 × 44 = **308vp ≤ 350vp** ⇒ **恒一行**，
-    //    且首尾与上方标签对齐（"调色板一行到底" = Apple palette 行的口径）。
     .justifyContent(FlexAlign.SpaceBetween)
-    .padding({ left: SPACE_SM, right: SPACE_SM })
+    .padding({ left: SPACE_XS, right: SPACE_XS })
   }
 
   /**

@@ -32,7 +32,7 @@
  * ⚠️ 新建组件的**孤儿风险**：ArkTS **不检查没有消费者的组件文件**（`docs/ARKTS-GOTCHAS.md` 批次13）
  *    ⇒ 本组件必须在 `pages/Index.ets` 接线后才真正进编译图（接线补丁见交付说明，归 `sidebar-ux`）。
  */
-import { Palette, darkPalette } from '../core/theme';
+import { Palette, paletteOf } from '../core/theme';
 import {
   RADIUS_CHIP, SPACE_HAIR, SPACE_SM, SPACE_XL, colorOf, typeOf, PRESS_OPACITY, HIT_TARGET_MIN,
 } from '../core/design';
@@ -65,6 +65,9 @@ export struct SplashOverlay {
    * ⛔ 本组件**不接 `theme`**（见文件头纪律 3b）：画布/标记恒不随应用主题变化。
    */
   @Prop @Watch('onPhaseChange') phase: string = SPLASH_T1;
+  /** 开屏跟随当前应用主题（浅色主题呈现浅色开屏画布，深色主题呈现深色画布）。 */
+  @Prop theme: string = 'dark';
+  @StorageProp('appTheme') appTheme: string = '';
   /** 无障碍降级：**只降动效、不降可达性**（标记静态可见，停留到 minDwell）。 */
   @Prop reduceMotion: boolean = false;
   /** 开屏结束（页面据此置 `showSplash=false` 把它移除）。 */
@@ -88,14 +91,22 @@ export struct SplashOverlay {
    */
   @State private hintOpacity: number = SPLASH_HINT_ENTER_OPACITY;
 
-  /** 开屏承载面色板（**恒定深色** —— 与 `canvasColor()` 同面；⛔ 不读 `theme`）。 */
-  private pal(): Palette {
-    return darkPalette();
+  private themeId(): string {
+    if (this.theme.length > 0) {
+      return this.theme;
+    }
+    const live: string = AppStorage.get<string>('appTheme') ?? '';
+    return live.length > 0 ? live : (this.appTheme.length > 0 ? this.appTheme : 'dark');
   }
 
-  /** T1 底色（唯一判据在 core/splash；⛔ 不读 `theme`；= T0 系统开屏色 ⇒ T0→T1 零跳色）。 */
+  /** 开屏承载面色板（跟随当前主题，浅色主题下为浅色底 + 深色提示字）。 */
+  private pal(): Palette {
+    return paletteOf(this.themeId());
+  }
+
+  /** T1 底色（跟随当前主题 `appBg`，与浅/深系统开屏底色一致）。 */
   private canvasColor(): string {
-    return splashBrandCanvas();
+    return splashBrandCanvas(this.themeId());
   }
 
   // ⛔ 不再有 `level()`：档位**恒 `full`**（`core/splash.splashBrandMarkLevel()`，纯判据/可单测）

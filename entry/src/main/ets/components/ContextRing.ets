@@ -69,9 +69,9 @@ export struct ContextRing {
       return this.pal().statusError;
     }
     if (this.percent >= 65) {
-      return '#F59E0B';
+      return this.pal().warn;
     }
-    return '#10B981';
+    return this.pal().successText;
   }
 
   private onVisualChange(): void {

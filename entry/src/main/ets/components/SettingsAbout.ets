@@ -302,62 +302,90 @@ export struct SettingsAbout {
       } else {
         Scroll() {
           Column({ space: SP_3 }) {
-            // ── 版本主卡：版本号徽标 + 元信息行 ──
-            Column({ space: SP_2 }) {
+            // ── 版本主卡：单行版本徽标 + 去重后的元信息行（消除重复「版本」行）──
+            Column({ space: 0 }) {
               Row({ space: SP_2 }) {
-                Text(i18nT('版本'))
+                Text(i18nT('当前版本'))
                   .fontSize(FS_CAPTION)
                   .fontColor(this.secondaryText())
+                  .layoutWeight(1)
                 Text(this.versionBadge())
-                  .fontSize(FS_BODY)
-                  .fontColor(this.pal().onAccent)
+                  .fontSize(FS_CAPTION)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.pal().accentText)
                   .fontFamily('monospace')
-                  // H1：版本号是**值语义**、在 `Row({space:SP_2})` 内且此前**无收缩手**
-                  // ⇒ 长版本串（含 commit/构建号）会顶宽；补单行省略。
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .padding({ left: SP_2, right: SP_2, top: 1, bottom: 1 })
-                  .backgroundColor(this.pal().accent)
+                  .padding({ left: SP_2 + 2, right: SP_2 + 2, top: 3, bottom: 3 })
+                  .backgroundColor(this.pal().accentDeep)
                   .borderRadius(R_MD)
               }
               .width('100%')
+              .alignItems(VerticalAlign.Center)
+              .padding({ bottom: SP_2 + 2 })
 
-              ForEach(this.lines(), (l: MetaLine) => {
-                Row({ space: SP_2 }) {
-                  Text(l.label)
-                    .fontSize(FS_CAPTION)
-                    .fontColor(this.secondaryText())
-                    .width(88)
-                  Text(l.value)
-                    .fontSize(FS_CAPTION)
-                    .fontColor(this.pal().textPrimary)
-                    .fontFamily('monospace')
-                    .maxLines(2)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .layoutWeight(1)
+              ForEach(this.lines(), (l: MetaLine, idx: number) => {
+                if (l.label !== '版本') {
+                  Column() {
+                    Divider().strokeWidth(1).color(this.pal().border)
+                    Row({ space: SP_2 }) {
+                      Text(l.label)
+                        .fontSize(FS_CAPTION)
+                        .fontColor(this.secondaryText())
+                        .width(84)
+                      Text(l.value)
+                        .fontSize(FS_CAPTION)
+                        .fontColor(this.pal().textPrimary)
+                        .fontFamily('monospace')
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .textAlign(TextAlign.End)
+                        .layoutWeight(1)
+                    }
+                    .width('100%')
+                    .padding({ top: SP_2 + 2, bottom: SP_2 + 2 })
+                    .alignItems(VerticalAlign.Top)
+                  }
+                  .width('100%')
                 }
-                .width('100%')
-                .alignItems(VerticalAlign.Top)
               }, (l: MetaLine) => `meta|${l.label}`)
             }
             .width('100%')
-            .padding(SP_4)
+            .padding({ left: SP_4, right: SP_4, top: SP_3 + 2, bottom: SP_2 })
             .backgroundColor(this.pal().surface)
             .borderRadius(R_XL)
             .border({ width: 1, color: this.pal().border })
 
-            // ── 更新卡（检查 + 应用内更新）──
+            // ── 更新卡（左信息右动作紧凑布局，避免大片空框）──
             Column({ space: SP_2 }) {
-              Text(i18nT('更新'))
-                .fontSize(FS_BODY)
-                .fontColor(this.pal().textPrimary)
-                .width('100%')
-              Text(updateStatusText(this.check))
-                .fontSize(FS_CAPTION)
-                .fontColor(this.secondaryText())
-                .width('100%')
+              Row({ space: SP_3 }) {
+                Column({ space: 2 }) {
+                  Text(i18nT('更新'))
+                    .fontSize(FS_BODY)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.pal().textPrimary)
+                    .width('100%')
+                  Text(updateStatusText(this.check))
+                    .fontSize(FS_CAPTION)
+                    .fontColor(this.secondaryText())
+                    .width('100%')
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
 
-              // current → latest · 发布说明（外链，可点）
+                SettingsButton({
+                  label: this.checking ? '检查中…' : '检查更新',
+                  kind: 'secondary',
+                  busy: this.checking,
+                  theme: this.theme,
+                  onTap: () => {
+                    void this.checkUpdate();
+                  },
+                })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
               if (this.check !== undefined && this.check.hasUpdate === true
                 && !applySucceeded(this.applyState)) {
                 Row({ space: SP_1 }) {
@@ -368,11 +396,6 @@ export struct SettingsAbout {
                     Text(i18nT('发布说明'))
                       .constraintSize({ minHeight: HIT_TARGET_MIN })
                       .fontSize(FS_CAPTION)
-                      // ⛔ 目标⑤：这是**链接/可点文字**（FS_CAPTION=12，normal 字号）⇒ 需 AA_TEXT 4.5。
-                      //    `accent` 是**非文本/图形** role（3.0）⇒ 压卡片面 `surface` 实算 dark 仅
-                      //    **4.43**（porcelain 4.70 勉强）⇒ 不足 ⇒ 改走本仓为"链接/可点文字"定义的
-                      //    `accentSoft`（4.5 档；porcelain 5.57 / dark 9.19 / light 6.70 / aurora 12.01 /
-                      //    nebula 8.31，全 ≥4.5）。下划线用**同一 role** ⇒ 色相不劈叉。
                       .fontColor(this.pal().accentSoft)
                       .decoration({ type: TextDecorationType.Underline, color: this.pal().accentSoft })
                       .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
@@ -385,28 +408,6 @@ export struct SettingsAbout {
                 .alignItems(VerticalAlign.Center)
               }
 
-              // 检查更新按钮
-              Row() {
-                Blank()
-                Text(this.checking ? i18nT('检查中…') : i18nT('检查更新'))
-                  .fontSize(FS_CAPTION)
-                  .fontColor(this.pal().textPrimary)
-                  .padding({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_2 })
-                  // ⛔ 命中区 ≥ `HIT_TARGET_MIN`(44, Apple HIG)：原先只靠 padding 撑高（≈32）⇒ 低于阈值。
-                  .constraintSize({ minHeight: HIT_TARGET_MIN })
-                  .backgroundColor(this.pal().surfaceAlt)
-                  .borderRadius(R_LG)
-                  .border({ width: 1, color: this.pal().borderStrong })
-                  .opacity(this.checking ? 0.5 : 1)
-                  .enabled(!this.checking)
-                  .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-                  .onClick(() => {
-                    void this.checkUpdate();
-                  })
-              }
-              .width('100%')
-
-              // 更新按钮（有可用新版 + 未跳过 + tag 非空时出现）
               if (canApplyUpdate(this.check) && this.applyState === APPLY_IDLE) {
                 Row() {
                   Blank()
@@ -497,37 +498,39 @@ export struct SettingsAbout {
             .borderRadius(R_XL)
             .border({ width: 1, color: this.pal().border })
 
-            // ── 重启卡（两步确认 + 40s 轮询 + 可见失败/超时）──
+            // ── 重启卡（紧凑横向动作卡 + 两步确认）──
             Column({ space: SP_2 }) {
-              Text(i18nT('重启服务'))
-                .fontSize(FS_BODY)
-                .fontColor(this.pal().textPrimary)
-                .width('100%')
-              Text(restartHintText(this.info !== undefined ? this.info.managedBy : undefined))
-                .fontSize(FS_CAPTION)
-                .fontColor(this.secondaryText())
-                .width('100%')
-
-              if (!restartShowConfirm(this.restartState)) {
-                Row() {
-                  Blank()
-                  Text(restartBusy(this.restartState) ? i18nT('重启中…') : i18nT('重启服务'))
-                    .constraintSize({ minHeight: HIT_TARGET_MIN })
-                    .fontSize(FS_CAPTION)
+              Row({ space: SP_3 }) {
+                Column({ space: 2 }) {
+                  Text(i18nT('重启服务'))
+                    .fontSize(FS_BODY)
+                    .fontWeight(FontWeight.Medium)
                     .fontColor(this.pal().textPrimary)
-                    .padding({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_2 })
-                    .backgroundColor(this.pal().surfaceAlt)
-                    .borderRadius(R_LG)
-                    .border({ width: 1, color: this.pal().borderStrong })
-                    .opacity(restartBusy(this.restartState) ? 0.5 : 1)
-                    .enabled(!restartBusy(this.restartState))
-                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-                    .onClick(() => {
-                      this.confirmRestart();
-                    })
+                    .width('100%')
+                  Text(restartHintText(this.info !== undefined ? this.info.managedBy : undefined))
+                    .fontSize(FS_CAPTION)
+                    .fontColor(this.secondaryText())
+                    .width('100%')
                 }
-                .width('100%')
-              } else {
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+
+                if (!restartShowConfirm(this.restartState)) {
+                  SettingsButton({
+                    label: restartBusy(this.restartState) ? '重启中…' : '重启服务',
+                    kind: 'secondary',
+                    busy: restartBusy(this.restartState),
+                    theme: this.theme,
+                    onTap: () => {
+                      this.confirmRestart();
+                    },
+                  })
+                }
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              if (restartShowConfirm(this.restartState)) {
                 Text(i18nT('确认重启服务？重启期间连接会短暂中断，且不可撤销。'))
                   .fontSize(FS_CAPTION)
                   .fontColor(this.pal().dangerText)
@@ -590,13 +593,13 @@ export struct SettingsAbout {
         .width('100%')
         .layoutWeight(1)
         .edgeEffect(EdgeEffect.Spring)
-        .scrollBar(BarState.Auto)
+        .scrollBar(BarState.Off)
         .align(Alignment.Top)
       }
     }
     .width('100%')
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Start)
-    .padding({ left: SP_5, right: SP_5, top: SP_4, bottom: SP_4 })
+    .padding({ left: SP_4, right: SP_4, top: SP_2, bottom: SP_4 })
   }
 }

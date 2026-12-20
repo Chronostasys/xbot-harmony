@@ -15,7 +15,7 @@
  *   T7 全函数：违反前置 ⇒ 丢弃（已过时）或拉权威（缺口），**不猜测**。
  */
 import type {
-  AckIntent, Block, ChatID, DetailInput, DoneFrame, Effect, FailIntent, FinalFrame, Frame, IterNum, KeepaliveFrame,
+  AckIntent, Block, ChatID, Compaction, CompactionFrame, DetailInput, DoneFrame, Effect, FailIntent, FinalFrame, Frame, IterNum, KeepaliveFrame,
   LiveIter, OpenFrame, SendIntent, SessionFrame, State, StepResult, TickFrame, ToolMeta, ToolRec, ToolStatus,
   Seq, ToolTick, TurnID, TurnRec, UserLine, TextPatch,
 } from './model_types';
@@ -30,6 +30,62 @@ const EMPTY_TOOLS: readonly ToolRec[] = [];
 /** 已提交块的最大号（0 = 还没有块）。 */
 export function lastBlockIter(t: TurnRec): number {
   return t.blocks.length === 0 ? 0 : t.blocks[t.blocks.length - 1].iteration;
+}
+
+function compactionTimestampSec(ts: string | undefined): number | null {
+  if (ts === undefined || ts.length === 0) return null;
+  const ms: number = Date.parse(ts);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+function sameCompaction(a: Compaction, b: Compaction): boolean {
+  if (a.afterIteration !== b.afterIteration) return false;
+  if (a.content !== b.content) return false;
+  const tsA: string = a.timestamp !== undefined ? a.timestamp : '';
+  const tsB: string = b.timestamp !== undefined ? b.timestamp : '';
+  if (tsA === tsB) return true;
+  // 同一压缩点的两种来源（SSE compaction 帧的 .000Z 与 progress_structured/DB 的无毫秒 RFC3339）
+  const secA: number | null = compactionTimestampSec(a.timestamp);
+  const secB: number | null = compactionTimestampSec(b.timestamp);
+  if (secA !== null && secB !== null) return Math.abs(secA - secB) <= 2;
+  return tsA.length === 0 || tsB.length === 0;
+}
+
+export function mergeModelCompactions(
+  base: readonly Compaction[],
+  incoming: readonly Compaction[] | undefined,
+): readonly Compaction[] {
+  if (incoming === undefined || incoming.length === 0) return base;
+  if (base.length === 0) {
+    if (incoming.length <= 1) return incoming;
+    const deduped: Compaction[] = [];
+    for (let i = 0; i < incoming.length; i++) {
+      const inc: Compaction = incoming[i];
+      let dup: boolean = false;
+      for (let k = 0; k < deduped.length; k++) {
+        if (sameCompaction(deduped[k], inc)) { dup = true; break; }
+      }
+      if (!dup) deduped.push(inc);
+    }
+    deduped.sort((a: Compaction, b: Compaction) => a.afterIteration - b.afterIteration);
+    return deduped;
+  }
+  let changed: boolean = false;
+  const out: Compaction[] = base.slice();
+  for (let i = 0; i < incoming.length; i++) {
+    const inc: Compaction = incoming[i];
+    let exists: boolean = false;
+    for (let k = 0; k < out.length; k++) {
+      if (sameCompaction(out[k], inc)) { exists = true; break; }
+    }
+    if (!exists) {
+      out.push(inc);
+      changed = true;
+    }
+  }
+  if (!changed) return base;
+  out.sort((a: Compaction, b: Compaction) => a.afterIteration - b.afterIteration);
+  return out;
 }
 
 /** 工具号盖章（T5-c）：块内工具恒带块号；这是"恰好一次"判据能成立的前提。 */
@@ -91,14 +147,17 @@ export function mergeToolMeta(prev: ToolMeta | undefined, next: ToolMeta | undef
   const detail: string | undefined = pickStr(next.detail, prev.detail);
   const summary: string | undefined = pickStr(next.summary, prev.summary);
   const toolHints: string | undefined = pickStr(next.toolHints, prev.toolHints);
+  const diffAdds: number | undefined = next.diffAdds !== undefined && next.diffAdds > 0 ? next.diffAdds : prev.diffAdds;
+  const diffDels: number | undefined = next.diffDels !== undefined && next.diffDels > 0 ? next.diffDels : prev.diffDels;
   const uiMode: string | undefined = pickStr(next.uiMode, prev.uiMode);
   const uiLibs: string | undefined = pickStr(next.uiLibs, prev.uiLibs);
   if (name === next.name && args === next.args && detail === next.detail
     && summary === next.summary && toolHints === next.toolHints
+    && diffAdds === next.diffAdds && diffDels === next.diffDels
     && uiMode === next.uiMode && uiLibs === next.uiLibs) {
     return next;
   }
-  return { name, uiMode, uiLibs, toolHints, args, detail, summary };
+  return { name, uiMode, uiLibs, toolHints, diffAdds, diffDels, args, detail, summary };
 }
 
 /** 工具可变态的合并：状态/标签以**新值**为准；`exitCode` 缺省保留旧值（轻帧不带它）。 */
@@ -175,6 +234,7 @@ export function mergeToolLists(prevIn: readonly ToolRec[] | undefined,
 function sameMeta(a: ToolMeta, b: ToolMeta): boolean {
   return a.name === b.name && a.args === b.args && a.detail === b.detail
     && a.summary === b.summary && a.toolHints === b.toolHints
+    && a.diffAdds === b.diffAdds && a.diffDels === b.diffDels
     && a.uiMode === b.uiMode && a.uiLibs === b.uiLibs;
 }
 
@@ -605,14 +665,15 @@ function onTick(s: State, f: TickFrame): StepResult {
     const reasoning: string = pr.length > b.reasoning.length ? pr : b.reasoning;
     const tools: readonly ToolRec[] = f.tools !== undefined && f.tools.length > 0
       ? applyToolTicks(b.tools, f.tools, b.iteration) : b.tools;
+    const compactions: readonly Compaction[] = mergeModelCompactions(t.compactions, f.compactions);
     const live: LiveIter | null = liveAt(s, f.turn, f.iteration) !== null ? null : s.live;
-    if (content === b.content && reasoning === b.reasoning && tools === b.tools) {
+    if (content === b.content && reasoning === b.reasoning && tools === b.tools && compactions === t.compactions) {
       return { state: { ...s, seq: seqAfter(s, f), live }, effects: [] };   // 无变化 ⇒ 零重建
     }
     const blocks: Block[] = t.blocks.slice();
     blocks[idx] = { ...b, content, reasoning, tools };
     const turns = new Map<TurnID, TurnRec>(s.turns);
-    turns.set(f.turn, { ...t, blocks });
+    turns.set(f.turn, { ...t, blocks, compactions });
     return { state: { ...s, seq: seqAfter(s, f), turns, live }, effects: [] };
   }
   if (f.iteration < last) {
@@ -652,15 +713,31 @@ function onTick(s: State, f: TickFrame): StepResult {
       assignedCalls(s, f.turn)),
     genui: f.genui,
   };
+  const compactions: readonly Compaction[] = mergeModelCompactions(t.compactions, f.compactions);
   const turns = new Map<TurnID, TurnRec>(s.turns);
   turns.set(f.turn, {
     ...t,
+    compactions,
     phase: f.phase,
     streaming: f.streaming,
     streamStats: f.stats !== undefined ? f.stats : t.streamStats,
     tokenUsage: f.usage !== undefined ? f.usage : t.tokenUsage,
   });
   return { state: { ...s, seq: seqAfter(s, f), turns, live }, effects: missingEffects(s.chat, f.turn, missing) };
+}
+
+function onCompaction(s: State, f: CompactionFrame): StepResult {
+  const t: TurnRec | undefined = s.turns.get(f.turn);
+  if (t === undefined) {
+    return { state: { ...s, seq: seqAfter(s, f) }, effects: [] };
+  }
+  const compactions: readonly Compaction[] = mergeModelCompactions(t.compactions, [f.compaction]);
+  if (compactions === t.compactions) {
+    return { state: { ...s, seq: seqAfter(s, f) }, effects: [] };
+  }
+  const turns = new Map<TurnID, TurnRec>(s.turns);
+  turns.set(f.turn, { ...t, compactions });
+  return { state: { ...s, seq: seqAfter(s, f), turns }, effects: [] };
 }
 
 
@@ -1100,7 +1177,7 @@ function onFail(s: State, f: FailIntent): StepResult {
 
 function isFrame(x: Frame | { kind: string }): x is Frame {
   const k = (x as { kind: string }).kind;
-  return k === 'open' || k === 'tick' || k === 'done' || k === 'final' || k === 'session' || k === 'keepalive';
+  return k === 'open' || k === 'tick' || k === 'done' || k === 'final' || k === 'session' || k === 'keepalive' || k === 'compaction';
 }
 
 /**
@@ -1208,6 +1285,7 @@ export function step(s: State, input: Frame | SendIntent | AckIntent | FailInten
       case 'final': return onFinal(s, fr);
       case 'session': return onSession(s, fr);
       case 'keepalive': return onKeepalive(s, fr);
+      case 'compaction': return onCompaction(s, fr);
       default: return { state: s, effects: [] };
     }
   }

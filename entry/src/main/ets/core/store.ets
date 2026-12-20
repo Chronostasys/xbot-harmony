@@ -1184,7 +1184,13 @@ export class ChatStore {
       if (cps === undefined || cps.length === 0) {
         continue;
       }
-      csig += `${next[i].id}:${cps.length}:${cps[0].afterIteration};`;
+      csig += `${next[i].id}:${cps.length}`;
+      for (let k = 0; k < cps.length; k++) {
+        const cp = cps[k];
+        const clen: number = cp.content !== undefined ? cp.content.length : 0;
+        csig += `/${cp.afterIteration}:${clen}:${cp.timestamp !== undefined ? cp.timestamp : ''}`;
+      }
+      csig += ';';
     }
     if (csig !== this.compactionSig) {
       this.compactionSig = csig;
@@ -2667,9 +2673,15 @@ export class ChatStore {
         release();
         return;
       }
-      this.loadHistory().catch(() => {
-        // loadHistory 已把可读错误写进 historyError；这里只防未处理 rejection
-      }).then(() => {
+      // ⛔ 用户正在浏览历史碎片窗口（`hasNewer === true`）时，回前台绝不用默认尾部
+      //   `loadHistory()` 覆盖当前历史片段（否则切回 App 会把用户直接拽回会话最底端）。
+      //   会话列表 / status / goal 照常刷新；用户想看最新时点"回到最新"即可。
+      const historyStep: Promise<void> = this.hasNewer
+        ? Promise.resolve()
+        : this.loadHistory().catch(() => {
+          // loadHistory 已把可读错误写进 historyError；这里只防未处理 rejection
+        });
+      historyStep.then(() => {
         // ⛔ 权威**会话状态**也必须一起对齐（用户 2026-10-21：切后台回来 todo/goal 常不同步）：
         //   todos / token 用量走 `/api/session/status`，goal 走 `get_goal` RPC。两者都非关键路径
         //   （失败保留本地值），但**必须**在每次 resync 时发一次，否则后台期间的目标/todo 变更
@@ -2974,12 +2986,9 @@ export class ChatStore {
     if (gen !== this.chatGen || this.currentChatId !== forChat) {
       return;
     }
-    this.applyHistoryMeta(data);
-    // 历史 → `history_replaced`（逐字对齐 web `integrate.ts` 的 historyToReplaced）：
-    //   经状态机（**merge 语义**，不盲替换 —— 见 reduce.ets 的 history_replaced 注释；
-    //   盲替换会抹掉"只存在于状态机、DB 快照还没有"的 in-flight/post-fetch commit）。
     this.recordHistoryMeta(data.messages);
     this.history = ChatStore.toChatMessages(data.messages, 0);
+    this.applyHistoryMeta(data, false);
     this.pushEvent(historyToReplaced(this.history, data.active_progress));
     // ⚠️ `active_progress` 在"没有在飞进度"的会话上是 **JSON null**（真机实测）⇒ 必须三态判空。
     // ⛔ 且这一支**不得**炸掉整次历史加载：它只是"顺带恢复在飞态"，失败必须降级为"无在飞态"，
@@ -2993,6 +3002,7 @@ export class ChatStore {
       }
     }
     this.onUpdate();
+    void this.fetchOutline(0, 60);
   }
 
   /** 上拉加载更早历史（`before_id` 游标）。 */
@@ -3056,7 +3066,7 @@ export class ChatStore {
         return;
       }
       this.history = fresh.concat(this.history);
-      this.applyHistoryMeta(data);
+      this.applyHistoryMeta(data, true);
       console.debug(`[LM] ok fresh=${fresh.length} hasMore=${this.hasMore ? 1 : 0} oldest=${this.oldestId} hist=${this.history.length}`);
       // 分页只增量喂历史（active 快照传 null —— 不得动 live turn）。
       this.pushEvent(historyToReplaced(this.history, null));
@@ -3202,7 +3212,28 @@ export class ChatStore {
       }
       const turns: HistoryTurnOutline[] = arrOrEmpty(data.turns);
       if (beforeId <= 0) {
-        this.outlineTurns = turns;
+        if (this.outlineTurns.length > 0 && turns.length > 0) {
+          const freshIds: Set<number> = new Set<number>();
+          for (let i = 0; i < turns.length; i++) {
+            const fid: number = turns[i].db_id ?? turns[i].id ?? 0;
+            if (fid > 0) {
+              freshIds.add(fid);
+            }
+          }
+          const firstFreshId: number = turns[0].db_id ?? turns[0].id ?? 0;
+          const olderKeep: HistoryTurnOutline[] = [];
+          for (let i = 0; i < this.outlineTurns.length; i++) {
+            const oid: number = this.outlineTurns[i].db_id ?? this.outlineTurns[i].id ?? 0;
+            if (oid > 0 && firstFreshId > 0 && oid < firstFreshId && !freshIds.has(oid)) {
+              olderKeep.push(this.outlineTurns[i]);
+            }
+          }
+          this.outlineTurns = olderKeep.length > 0 ? olderKeep.concat(turns) : turns;
+          this.outlineHasMore = olderKeep.length > 0 ? this.outlineHasMore : (data.has_more === true);
+        } else {
+          this.outlineTurns = turns;
+          this.outlineHasMore = data.has_more === true;
+        }
       } else {
         const seen: Set<number> = new Set<number>();
         for (let i = 0; i < this.outlineTurns.length; i++) {
@@ -3219,11 +3250,11 @@ export class ChatStore {
           }
         }
         this.outlineTurns = prepend.concat(this.outlineTurns);
+        this.outlineHasMore = data.has_more === true;
       }
       if (typeof data.total === 'number') {
         this.outlineTotal = data.total;
       }
-      this.outlineHasMore = data.has_more === true;
       this.onUpdate();
     } catch {
       // 大纲失败降级使用本地已加载行，不阻断主界面
@@ -3233,45 +3264,66 @@ export class ChatStore {
     }
   }
 
-  /** 随机定位跳转至任意历史消息窗口（`around_id` / `around_turn_id`）。 */
-  async jumpToHistory(aroundId: number, aroundTurnId: number): Promise<void> {
+  /** 防止并发 jumpToHistory 竞态覆写较新跳转结果。 */
+  private jumpReqSeq: number = 0;
+
+  /** 随机定位跳转至任意历史消息窗口（`around_id` / `around_turn_id`，对齐 web `jumpToHistory`）。 */
+  async jumpToHistory(aroundId: number, aroundTurnId: number): Promise<boolean> {
     if (this.demoMode || this.currentChatId.length === 0) {
-      return;
+      return false;
     }
     const gen: number = this.chatGen;
     const forChat: string = this.currentChatId;
+    const seq: number = ++this.jumpReqSeq;
     const data: HistoryData = await this.http.postAs<HistoryData>(
       '/api/history',
       new HistoryReq(this.channel, this.wireChatId(), 60, 0, 0, aroundId, aroundTurnId),
     );
-    if (!this.stillSame(gen, forChat)) {
-      return;
+    if (!this.stillSame(gen, forChat) || seq !== this.jumpReqSeq) {
+      return false;
     }
-    this.recordHistoryMeta(data.messages);
-    this.history = ChatStore.toChatMessages(data.messages, 0);
-    this.applyHistoryMeta(data);
+    const rawMsgs: HistoryMessage[] = arrOrEmpty(data.messages);
+    if (rawMsgs.length === 0) {
+      return false;
+    }
+    // ⛔ 必须先破坏性复位状态机与影子（对齐 web `store.clear()`）：
+    //   跳转窗口可能早于当前本地最大 turn，若不清空 shadow，`isStaleSnapshot` 会因
+    //   `incMaxTurn < maxLocal` 整批丢弃跳转窗口，表现为点击大纲毫无反应。
+    this.resetStateMachine();
+    this.recordHistoryMeta(rawMsgs);
+    this.history = ChatStore.toChatMessages(rawMsgs, aroundId > 0 ? aroundId : aroundTurnId);
+    this.applyHistoryMeta(data, false);
+    this.refreshNewestId(rawMsgs);
     this.pushEvent(historyToReplaced(this.history, null));
-    this.onUpdate();
+    return true;
   }
 
-  /** 历史跳转窗口内向下加载更新消息（`after_id` 游标）。 */
-  async loadNewer(): Promise<void> {
+  /** 历史跳转窗口内向下加载更新消息（`after_id` 游标，对齐 web `loadNewer`）。 */
+  async loadNewer(): Promise<boolean> {
     if (this.demoMode || !this.hasNewer || this.loadingNewer || this.newestId <= 0) {
-      return;
+      return false;
     }
     const gen: number = this.chatGen;
     const forChat: string = this.currentChatId;
+    const afterId: number = this.newestId;
     this.loadingNewer = true;
+    this.onUpdate();
     try {
       const data: HistoryData = await this.http.postAs<HistoryData>(
         '/api/history',
-        new HistoryReq(this.channel, this.wireChatId(), 60, 0, this.newestId),
+        new HistoryReq(this.channel, this.wireChatId(), 60, 0, afterId),
       );
       if (!this.stillSame(gen, forChat)) {
-        return;
+        return false;
       }
-      this.recordHistoryMeta(data.messages);
-      const newer: ChatMessage[] = ChatStore.toChatMessages(data.messages, 0);
+      const rawMsgs: HistoryMessage[] = arrOrEmpty(data.messages);
+      if (rawMsgs.length === 0) {
+        this.hasNewer = false;
+        this.onUpdate();
+        return false;
+      }
+      this.recordHistoryMeta(rawMsgs);
+      const newer: ChatMessage[] = ChatStore.toChatMessages(rawMsgs, afterId);
       const existing: Set<string> = new Set<string>();
       for (let i = 0; i < this.history.length; i++) {
         existing.add(this.history[i].id);
@@ -3282,19 +3334,31 @@ export class ChatStore {
           fresh.push(newer[i]);
         }
       }
-      if (fresh.length === 0) {
+      const maxBatchId: number = ChatStore.maxDbIdOf(rawMsgs, newer);
+      if (fresh.length === 0 && maxBatchId <= afterId) {
         this.hasNewer = false;
         this.onUpdate();
-        return;
+        return false;
       }
-      this.history = this.history.concat(fresh);
+      if (fresh.length > 0) {
+        this.history = this.history.concat(fresh);
+        this.pushEvent(historyToReplaced(this.history, null));
+      }
+      if (maxBatchId > afterId) {
+        this.newestId = maxBatchId;
+      } else {
+        this.refreshNewestId(rawMsgs);
+      }
       this.hasNewer = data.has_newer === true;
-      this.refreshNewestId();
-      this.pushEvent(historyToReplaced(this.history, null));
       this.onUpdate();
+      return true;
+    } catch {
+      return false;
     } finally {
-      this.loadingNewer = false;
-      this.onUpdate();
+      if (this.stillSame(gen, forChat)) {
+        this.loadingNewer = false;
+        this.onUpdate();
+      }
     }
   }
 
@@ -3303,28 +3367,52 @@ export class ChatStore {
     if (this.demoMode) {
       return;
     }
+    this.resetStateMachine();
     this.hasNewer = false;
+    this.newestId = 0;
     await this.loadHistoryInner();
   }
 
-  private refreshNewestId(): void {
+  private static maxDbIdOf(rawMsgs?: HistoryMessage[] | null, msgs?: ChatMessage[]): number {
     let maxId: number = 0;
-    for (let i = 0; i < this.history.length; i++) {
-      const raw: string = this.history[i].id;
-      const n: number = Number.parseInt(raw, 10);
-      if (!Number.isNaN(n) && n > maxId) {
-        maxId = n;
+    if (rawMsgs !== undefined && rawMsgs !== null) {
+      for (let i = 0; i < rawMsgs.length; i++) {
+        const rid: number | null | undefined = rawMsgs[i].id;
+        if (rid !== undefined && rid !== null && rid > maxId) {
+          maxId = rid;
+        }
       }
     }
+    if (msgs !== undefined) {
+      for (let i = 0; i < msgs.length; i++) {
+        const db: number | undefined = msgs[i].dbID;
+        if (db !== undefined && db > maxId) {
+          maxId = db;
+        }
+        const raw: string = msgs[i].id;
+        const stripped: string = raw.startsWith('m-') ? raw.slice(2) : raw;
+        const n: number = Number.parseInt(stripped, 10);
+        if (!Number.isNaN(n) && n > maxId) {
+          maxId = n;
+        }
+      }
+    }
+    return maxId;
+  }
+
+  private refreshNewestId(rawMsgs?: HistoryMessage[] | null): void {
+    const maxId: number = ChatStore.maxDbIdOf(rawMsgs, this.history);
     if (maxId > 0) {
       this.newestId = maxId;
     }
   }
 
-  private applyHistoryMeta(data: HistoryData): void {
+  private applyHistoryMeta(data: HistoryData, preserveNewer: boolean = false): void {
     this.hasMore = data.has_more === true;
-    this.hasNewer = data.has_newer === true;
-    this.refreshNewestId();
+    if (!preserveNewer) {
+      this.hasNewer = data.has_newer === true;
+      this.refreshNewestId(data.messages);
+    }
     // ⚠️ 外来 JSON：`oldest_id` 可能是 null（服务端 nil → null）；直接赋值会把 null 塞进
     //    数值字段，之后当 `before_id` 发出去就是脏请求 ⇒ 必须三态判空
     const oldest: number | null | undefined = data.oldest_id;
@@ -4847,7 +4935,9 @@ export class ChatStore {
     this.shadowRows = new Map<string, ChatRow>();
     this.history = [];
     this.hasMore = false;
+    this.hasNewer = false;
     this.oldestId = 0;
+    this.newestId = 0;
     if (sameChat && keepRunning) {
       // ⛔ 审计：busy→idle 只允许「无 toolcall 迭代 / 后端 idle」两种证据；
       //   消息状态机重置（断洞重载、rewind）**不得**顺手把 busy 关掉。
@@ -5186,6 +5276,10 @@ export class ChatStore {
       //   （实测：每 ~230ms 重拉一次、`rows` 每次 +8：212→220→228→…，屏幕永不落定）。
       //   ⇒ 合并策略：**在飞**或**刚拉过**（< `RESYNC_MIN_MS`）直接丢弃这一次 ——
       //   重载总是取**最新**快照，丢弃不会让画面更旧；间隔到点后仍会重新校准。
+      if (this.hasNewer) {
+        console.debug(`[SWITCH] resyncSkippedFragmented sid=${this.sid} chatId=${this.currentChatId}`);
+        return;
+      }
       const now: number = Date.now();
       if (this.resyncInFlight || now - this.resyncAt < ChatStore.RESYNC_MIN_MS) {
         console.debug(`[SWITCH] resyncCoalesced sid=${this.sid} chatId=${this.currentChatId} dt=${now - this.resyncAt} inFlight=${this.resyncInFlight ? 1 : 0}`);

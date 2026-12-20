@@ -10,7 +10,7 @@
  */
 import type { Block, Compaction, LegacyLine, LiveIter, State, SubAgentNode, ToolRec, TurnRec, UserLine } from './model_types';
 import { newTurn, toolStatusOf } from './model_types';
-import { mergeToolLists } from './model_step';
+import { mergeModelCompactions, mergeToolLists } from './model_step';
 
 /** 历史行（结构面；与 `core/types.ChatMessage` 同形，避免 `.ts` import `.ets`）。 */
 export interface WireHistoryMessage {
@@ -42,7 +42,9 @@ export interface WireHistoryMessage {
 /** turn 内压缩点（`protocol/events.go:317 HistoryCompaction` 的线格式）。 */
 export interface WireCompaction {
   readonly after_iteration?: number;
+  readonly afterIteration?: number;
   readonly content?: string;
+  readonly timestamp?: string;
 }
 
 export interface WireHistoryIteration {
@@ -73,6 +75,7 @@ export interface WireLiveSnapshot {
   readonly completedTools?: readonly WireHistoryTool[];
   readonly streamingTools?: readonly WireHistoryTool[];
   readonly genui?: string;
+  readonly compactions?: readonly WireCompaction[];
 }
 
 interface WireHistoryTool {
@@ -80,6 +83,7 @@ interface WireHistoryTool {
   readonly label?: string;
   readonly status?: string;
   readonly elapsed_ms?: number;
+  readonly elapsedMs?: number;
   readonly summary?: string;
   readonly detail?: string;
   readonly args?: string;
@@ -89,23 +93,41 @@ interface WireHistoryTool {
   readonly exitCode?: number;
   readonly iteration?: number;
   readonly ui_mode?: string;
+  readonly uiMode?: string;
   readonly gen_chars?: number;
+  readonly genChars?: number;
   readonly tool_hints?: string;
+  readonly toolHints?: string;
+  readonly diff_adds?: number;
+  readonly diffAdds?: number;
+  readonly diff_dels?: number;
+  readonly diffDels?: number;
 }
 
 
 function toToolRecOf(t: WireHistoryTool, iteration: number, idx: number): ToolRec {
   const rawCall: string | undefined = t.call_id !== undefined && t.call_id !== ''
     ? t.call_id : (t.callID !== undefined && t.callID !== '' ? t.callID : undefined);
+  // ⛔ 历史路径经过 `normalizeWebTool` 会把 snake_case 归一为 camelCase（`uiMode`/`elapsedMs`/
+  //   `genChars`/`toolHints`），而直接 wire 快照仍是 snake_case；两侧必须同时兜住，
+  //   否则重进会话后 `uiMode` 丢失 ⇒ `display_html` 退化成普通工具 pill 永不渲染。
+  const uiMode: string | undefined = t.ui_mode !== undefined ? t.ui_mode : t.uiMode;
+  const toolHints: string | undefined = t.tool_hints !== undefined ? t.tool_hints : t.toolHints;
+  const rawAdds: number | undefined = t.diff_adds !== undefined ? t.diff_adds : t.diffAdds;
+  const rawDels: number | undefined = t.diff_dels !== undefined ? t.diff_dels : t.diffDels;
+  const diffAdds: number | undefined = rawAdds !== undefined && rawAdds > 0 ? rawAdds : undefined;
+  const diffDels: number | undefined = rawDels !== undefined && rawDels > 0 ? rawDels : undefined;
+  const genChars: number = t.gen_chars !== undefined ? t.gen_chars : (t.genChars !== undefined ? t.genChars : 0);
+  const elapsedMs: number = t.elapsed_ms !== undefined ? t.elapsed_ms : (t.elapsedMs !== undefined ? t.elapsedMs : 0);
   return {
     call: rawCall !== undefined ? rawCall : `${iteration}#${idx}`,
     iteration,
-    meta: { name: t.name, uiMode: t.ui_mode, args: t.args, detail: t.detail, summary: t.summary, toolHints: t.tool_hints },
+    meta: { name: t.name, uiMode, args: t.args, detail: t.detail, summary: t.summary, toolHints, diffAdds, diffDels },
     state: {
       status: toolStatusOf(t.status),
       label: t.label !== undefined ? t.label : t.name,
-      genChars: t.gen_chars !== undefined ? t.gen_chars : 0,
-      elapsedMs: t.elapsed_ms !== undefined ? t.elapsed_ms : 0,
+      genChars,
+      elapsedMs,
       exitCode: t.exit_code !== undefined ? t.exit_code : t.exitCode,
     },
   };
@@ -115,28 +137,7 @@ function wireIterToBlock(w: WireHistoryIteration): Block {
   const tools: ToolRec[] = [];
   const src: readonly WireHistoryTool[] = w.tools === undefined ? [] : w.tools;
   for (let i = 0; i < src.length; i++) {
-    const t: WireHistoryTool = src[i];
-    const rawCall: string | undefined = t.call_id !== undefined && t.call_id !== ''
-      ? t.call_id : (t.callID !== undefined && t.callID !== '' ? t.callID : undefined);
-    tools.push({
-      call: rawCall !== undefined ? rawCall : `${w.iteration}#${i}`,
-      iteration: w.iteration,                       // T5-c：块内工具号 == 块号
-      meta: {
-        name: t.name,
-        uiMode: t.ui_mode,
-        args: t.args,
-        detail: t.detail,
-        summary: t.summary,
-        toolHints: t.tool_hints,
-      },
-      state: {
-        status: toolStatusOf(t.status),
-        label: t.label !== undefined ? t.label : t.name,
-        genChars: t.gen_chars !== undefined ? t.gen_chars : 0,
-        elapsedMs: t.elapsed_ms !== undefined ? t.elapsed_ms : 0,
-        exitCode: t.exit_code !== undefined ? t.exit_code : t.exitCode,
-      },
-    });
+    tools.push(toToolRecOf(src[i], w.iteration, i));
   }
   return {
     iteration: w.iteration,
@@ -415,7 +416,7 @@ export function hydrate(prev: State, messages: readonly WireHistoryMessage[], se
    *   ⇒ 收集起来，循环结束后挂到锚点 turn 的 `compactions`（`afterIteration = 0` ⇒ 渲染在该 turn
    *     顶部，复用既有 `CompactionDividerRow`（可展开摘要））。⛔ 绝不当 user 行。
    */
-  const orphanCompactions: { readonly turn: number; readonly content: string }[] = [];
+  const orphanCompactions: { readonly turn: number; readonly content: string; readonly timestamp?: string }[] = [];
   for (let i = 0; i < messages.length; i++) {
     const m: WireHistoryMessage = messages[i];
     const turn: number = m.turnID !== undefined && m.turnID !== null ? m.turnID : 0;
@@ -429,6 +430,7 @@ export function hydrate(prev: State, messages: readonly WireHistoryMessage[], se
         turn: m.anchorTurnID !== undefined && m.anchorTurnID !== null && m.anchorTurnID > 0
           ? m.anchorTurnID : turn,
         content: rawContent,
+        timestamp: m.timestamp !== undefined && m.timestamp.length > 0 ? m.timestamp : undefined,
       });
       continue;   // ⛔ 不进 user 槽、也不落 legacy（落 legacy 会画成 user 气泡）
     }
@@ -542,9 +544,11 @@ export function hydrate(prev: State, messages: readonly WireHistoryMessage[], se
     if (m.compactions !== undefined) {
       for (let i = 0; i < m.compactions.length; i++) {
         const hc = m.compactions[i];
-        const after: number = hc.after_iteration === undefined ? 0 : hc.after_iteration;
+        const after: number = hc.after_iteration !== undefined
+          ? hc.after_iteration : (hc.afterIteration !== undefined ? hc.afterIteration : 0);
         const text: string = hc.content === undefined ? '' : hc.content;
-        comps.push({ afterIteration: after, content: text });
+        const ts: string | undefined = hc.timestamp !== undefined && hc.timestamp.length > 0 ? hc.timestamp : undefined;
+        comps.push({ afterIteration: after, content: text, timestamp: ts });
       }
     }
     turns.set(turn, {
@@ -578,7 +582,7 @@ export function hydrate(prev: State, messages: readonly WireHistoryMessage[], se
       }
     }
     if (!dup) {
-      merged.push({ afterIteration: 0, content: oc.content });
+      merged.push({ afterIteration: 0, content: oc.content, timestamp: oc.timestamp });
       turns.set(oc.turn, { ...rec2, compactions: merged });
     }
   }
@@ -636,6 +640,26 @@ export function hydrate(prev: State, messages: readonly WireHistoryMessage[], se
       tools: ownTools,
       genui: snap.genui !== undefined ? snap.genui : '',
     };
+    // 活跃回合的在飞压缩点（刷新/重连恢复时由 active_progress.compactions 下发）
+    if (snap.compactions !== undefined && snap.compactions.length > 0) {
+      const snapComps: Compaction[] = [];
+      for (let i = 0; i < snap.compactions.length; i++) {
+        const sc = snap.compactions[i];
+        snapComps.push({
+          afterIteration: sc.after_iteration !== undefined
+            ? sc.after_iteration : (sc.afterIteration !== undefined ? sc.afterIteration : 0),
+          content: sc.content !== undefined ? sc.content : '',
+          timestamp: sc.timestamp !== undefined && sc.timestamp.length > 0 ? sc.timestamp : undefined,
+        });
+      }
+      const existingTurn: TurnRec | undefined = turns.get(active.turnID);
+      if (existingTurn !== undefined) {
+        turns.set(active.turnID, {
+          ...existingTurn,
+          compactions: mergeModelCompactions(existingTurn.compactions, snapComps),
+        });
+      }
+    }
   }
   // ⛔ **历史是权威替换**（不是合并）：本函数只负责"这份快照描述的状态"。
   //   「快照是否过时」由**调用方**用单调性判据拒绝（`model_bridge.isStaleSnapshot`：

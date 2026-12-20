@@ -19,7 +19,8 @@ import {
   ROLE_DANGER, ROLE_MUTED, ROLE_SUCCESS, ST_DONE, ST_ERROR, ST_GENERATING, ST_KILLED, ST_PENDING, ST_RUNNING,
   statusColorRole,
 } from './toolstatus';
-import { hairlineOf, surfaceFillOf } from './design';
+import { hairlineOf, insetHairlineOf, surfaceFillOf } from './design';
+import { withAlpha } from './bubble';
 
 /** 在飞 pill 的柔影半径（vp）—— 浅色系用它把"在飞"读作悬浮卡片而非发光体。 */
 export const PILL_LIVE_GLOW_RADIUS: number = 12;
@@ -215,4 +216,113 @@ export function timelineNodeKind(kinds: string[]): string {
 /** 1px 精密时间线轨道色（与结构性发丝同源，零硬编码色）。 */
 export function timelineRailColorOf(theme: string): string {
   return hairlineOf(paletteMemo(theme));
+}
+
+/** 胶囊实际表面底色：失败态叠加极淡危险 tint，其余走标准 `pillBgOf`。 */
+export function pillSurfaceBgOf(kind: string, selected: boolean, theme: string): string {
+  if (kind === ST_ERROR && !selected) {
+    const p: Palette = paletteMemo(theme);
+    return withAlpha(p.dangerText, isLightPalette(p) ? 0.08 : 0.11);
+  }
+  return pillBgOf(kind, selected, theme);
+}
+
+/** 胶囊边框色：选中/进行中走状态色、失败走柔化危险边、常态走极细发丝。 */
+export function pillBorderColorOf(kind: string, selected: boolean, live: boolean, theme: string): string {
+  const p: Palette = paletteMemo(theme);
+  if (selected) {
+    return statusColorOf(kind, theme);
+  }
+  if (kind === ST_ERROR) {
+    return withAlpha(p.dangerText, isLightPalette(p) ? 0.42 : 0.48);
+  }
+  if (live) {
+    return withAlpha(p.accent, isLightPalette(p) ? 0.45 : 0.52);
+  }
+  return insetHairlineOf(p);
+}
+
+/** 拆分后的工具胶囊文案：主名（Medium 主色）+ 可选摘要参数（Regular 次要色）。 */
+export class ToolPillLabelParts {
+  title: string = '';
+  param: string = '';
+
+  constructor(title: string, param: string) {
+    this.title = title;
+    this.param = param;
+  }
+}
+
+/**
+ * 参数美化（对齐 web `FoldedToolGroup.tsx:formatParam`）：
+ *   · `{"task_id": ["3f8f492a"]}` → `task_id: 3f8f492a`
+ *   · `{"todos": [{...}, {...}]}` → `todos (2)`
+ *   · 非 JSON / 解析失败一律原样返回，绝不吞信息。
+ */
+export function formatToolParam(raw: string): string {
+  const text: string = raw.trim();
+  if (text.length < 2 || text.charAt(0) !== '{' || text.charAt(text.length - 1) !== '}') {
+    return text;
+  }
+  try {
+    const obj: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
+    if (obj === null || typeof obj !== 'object') {
+      return text;
+    }
+    const keys: string[] = Object.keys(obj);
+    const parts: string[] = [];
+    for (let i = 0; i < keys.length && parts.length < 2; i++) {
+      const k: string = keys[i];
+      const v: Object = obj[k];
+      if (v === null || v === undefined) {
+        continue;
+      }
+      if (Array.isArray(v)) {
+        const arr: Object[] = v as Object[];
+        if (arr.length === 0) {
+          parts.push(`${k}: []`);
+        } else if (typeof arr[0] === 'object' && arr[0] !== null) {
+          parts.push(`${k} (${arr.length})`);
+        } else {
+          const vals: string[] = [];
+          for (let j = 0; j < arr.length && j < 3; j++) {
+            vals.push(`${arr[j]}`);
+          }
+          parts.push(`${k}: ${vals.join(', ')}`);
+        }
+      } else if (typeof v === 'object') {
+        continue;
+      } else {
+        parts.push(`${k}: ${v}`);
+      }
+    }
+    return parts.length > 0 ? parts.join(' · ') : text;
+  } catch (_e) {
+    return text;
+  }
+}
+
+/**
+ * 把原始 `ToolProgress.label` 拆成「工具主名 + 美化参数」两段。
+ *   · `Shell: cd /Users/...` → title=`Shell`, param=`cd /Users/...`
+ *   · `task_wait: {"task_id": ["abc"]}` → title=`task_wait`, param=`task_id: abc`
+ *   · `bg:33b1f8e3`（无 `": "`）→ title=`bg:33b1f8e3`, param=``
+ */
+export function splitToolPillLabel(label: string, toolName: string): ToolPillLabelParts {
+  const raw: string = label.trim();
+  const fallback: string = toolName.trim();
+  if (raw.length === 0) {
+    return new ToolPillLabelParts(fallback.length > 0 ? fallback : 'tool', '');
+  }
+  const sep: number = raw.indexOf(': ');
+  if (sep > 0) {
+    const head: string = raw.substring(0, sep).trim();
+    const tail: string = raw.substring(sep + 2).trim();
+    if (head.length > 0) {
+      const pretty: string = formatToolParam(tail);
+      const param: string = pretty.toLowerCase() === head.toLowerCase() ? '' : pretty;
+      return new ToolPillLabelParts(head, param);
+    }
+  }
+  return new ToolPillLabelParts(raw, '');
 }

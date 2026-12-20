@@ -23,6 +23,7 @@ export interface HistProgress {
   stream_content?: string;
   reasoning_stream_content?: string;
   iteration_history?: unknown[];
+  compactions?: unknown[];
   active_tools?: unknown[];
   completed_tools?: unknown[];
   streaming_tools?: unknown[];
@@ -93,6 +94,8 @@ export function normalizeWebTool(raw: unknown): WebToolProgress | null {
     detail: typeof r.detail === 'string' ? r.detail : '',
     args: typeof r.args === 'string' ? r.args : '',
     toolHints: typeof r.tool_hints === 'string' ? r.tool_hints : '',
+    diffAdds: typeof r.diff_adds === 'number' && r.diff_adds > 0 ? r.diff_adds : undefined,
+    diffDels: typeof r.diff_dels === 'number' && r.diff_dels > 0 ? r.diff_dels : undefined,
     iteration: typeof r.iteration === 'number' ? r.iteration : undefined,
     uiMode: typeof r.ui_mode === 'string' ? r.ui_mode : undefined,
     callID: typeof r.call_id === 'string' && r.call_id.length > 0 ? r.call_id : undefined,

@@ -34,9 +34,9 @@ import { Palette, paletteOf } from '../core/theme';
 import { R_MD, R_SM, SP_1 } from '../core/tokens';
 // 语义令牌（`7841978`：goal 组 + 图标尺寸档）—— 组件不再自写 PAD/ICON/ALPHA/TINT 魔数。
 import {
-  PRESS_OPACITY, ICON_MD, ICON_XL, INSET_CHIP_Y, INSET_GOAL_X, INSET_GOAL_Y, SPACE_XS, SPACE_XXS,
+  PRESS_OPACITY, ICON_MD, ICON_XL, INSET_CHIP_Y, INSET_GOAL_X, INSET_GOAL_Y, RADIUS_CARD, SPACE_SM, SPACE_XS, SPACE_XXS,
   TYPE_CHIP, TYPE_GOAL,
-  goalBadgeBgOf, goalBorderOf, typeOf, colorOf, PILL_MAX_W, HIT_TARGET_MIN, } from '../core/design';
+  goalBadgeBgOf, goalBorderOf, surfaceFillOf, typeOf, colorOf, PILL_MAX_W, HIT_TARGET_MIN, } from '../core/design';
 import { goalDisplay, GoalDisplay, goalEditCommit, goalEditable } from '../core/statusfmt';
 import { animBase } from './anim';
 import { t as i18nT } from '../core/i18n';
@@ -104,6 +104,7 @@ export struct GoalBanner {
   build() {
     // ⛔ 唯一显示判据：无目标 ⇒ 零节点（web 由父级 `{goal && <GoalBanner/>}` 条件挂载）
     if (this.display().visible) {
+      Column() {
       Row({ space: SPACE_XS }) {
         // 图标（web `:78-85`）：已完成 → ✓；进行中 → 目标图标 + 呼吸点（原生用静态小圆点，
         // 见文件头 Pitfalls：不引入定时器，避免在列表行里开常驻动画）
@@ -265,12 +266,14 @@ export struct GoalBanner {
       //    收到 0 —— 尾随**动作盒**自带 (44−16)/2 = **14vp 内部空气**，等效视觉内衬 ≈ 左缘文字
       //    内衬（光学对齐，Apple 工具栏惯例：图标按**图形边缘**对齐、不按盒边缘）。⛔ 文字侧内衬
       //    不变 ⇒ 目标正文左缘与原先逐字节一致。
-      .padding({ left: INSET_GOAL_X, right: 0, top: INSET_GOAL_Y, bottom: INSET_GOAL_Y })
-      .backgroundColor(this.pal().surface)
-      .borderRadius(R_MD)
-      .border({ width: 1, color: this.bannerBorderColor() })
-      .margin({ left: SP_1 + 2, right: SP_1 + 2, bottom: SP_1 })
+      .padding({ left: INSET_GOAL_X, right: 0, top: INSET_GOAL_Y - 4, bottom: INSET_GOAL_Y - 4 })
+      .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+      .borderRadius(RADIUS_CARD)
+      .border({ width: 0.5, color: this.bannerBorderColor() })
       .clip(true)
+      }
+      .width('100%')
+      .padding({ left: SPACE_SM, right: SPACE_SM, bottom: SPACE_XS })
     }
   }
 }

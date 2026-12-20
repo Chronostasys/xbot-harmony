@@ -38,6 +38,10 @@ export interface NavAnchor {
   userText: string;
   /** 同 turn **首个**非空 assistant 回复（web `line-clamp-1`）；空串 = 面板不显示第二行。 */
   assistantText: string;
+  /** 结构化回合 ID（>0 时用于与远端 `/api/history/outline` 精确对齐）。 */
+  turnID?: number;
+  /** 历史数据库行 ID（遗留行 `m-<id>` 可提取，用于与大纲 `db_id` 对齐）。 */
+  dbID?: number;
 }
 
 /**
@@ -140,9 +144,86 @@ export function buildAnchors(rows: ChatRow[], userRowIndexes: number[]): NavAnch
         break;
       }
     }
-    out.push({ seq: k + 1, rowIndex, userText, assistantText });
+    const turnIdVal: number = src !== undefined && src.turnID > 0 ? src.turnID : 0;
+    let dbIdVal: number = 0;
+    if (src !== undefined && src.id.startsWith('m-')) {
+      const parsed: number = Number.parseInt(src.id.slice(2), 10);
+      if (!Number.isNaN(parsed) && parsed > 0) {
+        dbIdVal = parsed;
+      }
+    }
+    const anchor: NavAnchor = { seq: k + 1, rowIndex, userText, assistantText };
+    if (turnIdVal > 0) {
+      anchor.turnID = turnIdVal;
+    }
+    if (dbIdVal > 0) {
+      anchor.dbID = dbIdVal;
+    }
+    out.push(anchor);
   }
   return out;
+}
+
+/**
+ * 在当前 `rows` 中精确定位跳转目标（`turnId` / `dbId`）所在的行下标。
+ * 优先级（对齐 web `MessageList.tsx` pendingJumpTarget）：
+ *   1. `role === 'user'` 且 `turnID === turnId`；
+ *   2. `dbId > 0` 且行 id 匹配 `m-<dbId>` 或 `<dbId>`；
+ *   3. 任意行 `turnID === turnId`；
+ *   4. 若 `turnId > 0` 仍未精确命中，取 `turnID` 距离目标最近的 user 行（或任意有 turnID 的行）。
+ */
+export function findRowIndexForJump(rows: ChatRow[], dbId: number, turnId: number): number {
+  if (rows.length === 0) {
+    return -1;
+  }
+  if (turnId > 0) {
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].role === 'user' && rows[i].turnID === turnId) {
+        return i;
+      }
+    }
+  }
+  if (dbId > 0) {
+    const mKey: string = `m-${dbId}`;
+    const rawKey: string = `${dbId}`;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].id === mKey || rows[i].id === rawKey) {
+        return i;
+      }
+    }
+  }
+  if (turnId > 0) {
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].turnID === turnId) {
+        return i;
+      }
+    }
+    let bestUserIdx: number = -1;
+    let bestUserDist: number = 0x7fffffff;
+    let bestAnyIdx: number = -1;
+    let bestAnyDist: number = 0x7fffffff;
+    for (let i = 0; i < rows.length; i++) {
+      const tid: number = rows[i].turnID;
+      if (tid > 0) {
+        const d: number = Math.abs(tid - turnId);
+        if (rows[i].role === 'user' && d < bestUserDist) {
+          bestUserDist = d;
+          bestUserIdx = i;
+        }
+        if (d < bestAnyDist) {
+          bestAnyDist = d;
+          bestAnyIdx = i;
+        }
+      }
+    }
+    if (bestUserIdx >= 0) {
+      return bestUserIdx;
+    }
+    if (bestAnyIdx >= 0) {
+      return bestAnyIdx;
+    }
+  }
+  return -1;
 }
 
 /**

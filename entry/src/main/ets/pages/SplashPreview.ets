@@ -109,6 +109,7 @@ struct SplashPreview {
       if (this.showCold) {
         SplashOverlay({
           phase: this.phase,
+          theme: this.theme,
           onDone: (): void => {
             this.showCold = false;
             this.phase = SPLASH_T1;

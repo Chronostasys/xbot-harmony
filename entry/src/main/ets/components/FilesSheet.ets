@@ -235,6 +235,7 @@ export struct FilesSheet {
   };
 
   private ds: FsDataSource = new FsDataSource();
+  private crumbScroller: Scroller = new Scroller();
   /** 代码预览是否软换行：默认 false = 横向自由滚动（绝不强行 hard wrap）。 */
   @State codeSoftWrap: boolean = false;
   /** Markdown 文件是否切到源码视图（默认 false = 渲染预览）。 */
@@ -550,7 +551,7 @@ export struct FilesSheet {
               this.onNavigate(parentPath(this.path));
             })
           }
-          Scroll() {
+          Scroll(this.crumbScroller) {
             Row({ space: SPACE_XS }) {
               ForEach(this.crumbs(), (c: FsCrumb, i: number) => {
                 if (i > 0) {
@@ -576,7 +577,11 @@ export struct FilesSheet {
                 })
               }, (c: FsCrumb, i: number) => `crumb-${i}-${c.path}`)
             }
+            .padding({ right: SPACE_SM })
             .alignItems(VerticalAlign.Center)
+            .onAreaChange(() => {
+              this.crumbScroller.scrollEdge(Edge.End);
+            })
           }
           .scrollable(ScrollDirection.Horizontal)
           .scrollBar(BarState.Off)

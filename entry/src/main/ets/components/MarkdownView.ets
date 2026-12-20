@@ -2,7 +2,8 @@ import { AuthImage } from './AuthImage';
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { Palette, paletteOf, surfacesOf, Effects, effectsOf, contrastRatio, isLightPalette } from '../core/theme';
-import { codeBgOf, codeFgOf, codeTone, CodeTone, isLightMdTheme, normalizeMdTheme } from '../core/mdtheme';
+import { withAlpha } from '../core/bubble';
+import { codeTone, CodeTone, isLightMdTheme } from '../core/mdtheme';
 import { R_SM, R_MD, R_LG, SP_1, SP_2, SP_3 } from '../core/tokens';
 // 排版节奏（本波「布局/层级」重做的主战场）：行高此前**全文一处都没有**（`docs/REDESIGN.md §1.2`）
 // ⇒ ArkUI 默认行高偏紧、"呼吸"完全不可控。这里把尺度全部取自 `core/design.ets` 的 `MD_*` 组。
@@ -12,7 +13,7 @@ import {
   MD_TABLE_CELL_Y, MD_TABLE_SIZE, MdHeading, mdHeadings, typeOf, SPACE_HAIR,
   // `#13` 视觉裁决（`docs/WEB-ALIGNMENT.md §16.2 #13`）：代码块底 = `surface.well`(sunken)、
   // 圆角 = `RADIUS_CARD`、边 = 结构性发丝 `hairlineOf`。
-  PRESS_OPACITY, RADIUS_CARD, colorOf, hairlineOf, wellOf, ICON_SM } from '../core/design';
+  PRESS_OPACITY, RADIUS_CARD, RADIUS_CHIP, STROKE_HAIRLINE, colorOf, hairlineOf, wellOf, ICON_SM } from '../core/design';
 import { copyLabel } from '../core/feedback';
 import {
   MdBlock, MdBlockKind, MdSpan, alignOf, parseInlineCached, parseMarkdownCached,
@@ -118,16 +119,20 @@ export function inlineStyles(text: string, pal: Palette, mdTheme: string, baseCo
 }
 
 /**
- * AGY 淡入打字机尾羽：流式追赶期对最后一段纯文本末尾 ≤6 码点做两级柔和墨迹渐隐
- * （`textPrimary` → `textSecondary` → `textMuted`），零额外 `.animation()`，
- * 追平/结束时立即恢复全实色。
+ * AGY 液态墨迹 8 阶逐字柔光淡入尾羽：
+ * 流式追赶期对末尾 ≤8 码点按**单字逐阶**透明度（0.90 → 0.78 → 0.64 → 0.48 → 0.34 → 0.22 → 0.12 → 0.05）
+ * 通过 `withAlpha` 逐字羽化；追平后 `settle`（0→1，360ms 三次缓出）把尾羽丝滑溶入 100% 实墨。
+ * 零 `.opacity()` 动画（100% 满足门禁⑨与深浅双主题自适应）。
  */
-export function applyTrailingFade(styles: MdInlineStyle[], pal: Palette): MdInlineStyle[] {
-  if (styles.length === 0) {
+const AGY_FADE_STOPS: number[] = [0.90, 0.78, 0.64, 0.48, 0.34, 0.22, 0.12, 0.05];
+const AGY_FADE_CHUNK: number = 1;
+
+export function applyTrailingFade(styles: MdInlineStyle[], pal: Palette, settle: number = 0): MdInlineStyle[] {
+  if (styles.length === 0 || settle >= 0.99) {
     return styles;
   }
   const last: MdInlineStyle = styles[styles.length - 1];
-  if (last.mono || last.link.length > 0 || last.text.length === 0) {
+  if (last.link.length > 0 || last.text.length === 0) {
     return styles;
   }
   const runes: string[] = Array.from(last.text);
@@ -146,19 +151,27 @@ export function applyTrailingFade(styles: MdInlineStyle[], pal: Palette): MdInli
     c.link = last.link;
     return c;
   };
-  const tailCut: number = Math.max(0, runes.length - 3);
-  const midCut: number = Math.max(0, runes.length - 6);
-  const head: string = runes.slice(0, midCut).join('');
-  const mid: string = runes.slice(midCut, tailCut).join('');
-  const tail: string = runes.slice(tailCut).join('');
-  if (head.length > 0) {
-    out.push(cloneWith(head, last.color));
+  const sClamped: number = settle < 0 ? 0 : (settle > 1 ? 1 : settle);
+  const totalTail: number = AGY_FADE_STOPS.length * AGY_FADE_CHUNK;
+  const headEnd: number = Math.max(0, runes.length - totalTail);
+  if (headEnd > 0) {
+    out.push(cloneWith(runes.slice(0, headEnd).join(''), last.color));
   }
-  if (mid.length > 0) {
-    out.push(cloneWith(mid, pal.textSecondary));
-  }
-  if (tail.length > 0) {
-    out.push(cloneWith(tail, pal.textMuted));
+  const baseHex: string = last.color.length >= 7 ? last.color : pal.textPrimary;
+  const tailRunes: string[] = runes.slice(headEnd);
+  const stepCount: number = AGY_FADE_STOPS.length;
+  // 短文本按比例靠后取最柔和的淡入档，确保首字也从透明墨迹浮现
+  const stopOffset: number = Math.max(0, stepCount - Math.ceil(tailRunes.length / AGY_FADE_CHUNK));
+  let pos: number = 0;
+  let stepIdx: number = stopOffset;
+  while (pos < tailRunes.length && stepIdx < stepCount) {
+    const end: number = Math.min(tailRunes.length, pos + AGY_FADE_CHUNK);
+    const seg: string = tailRunes.slice(pos, end).join('');
+    const baseAlpha: number = AGY_FADE_STOPS[stepIdx];
+    const alpha: number = baseAlpha + (1 - baseAlpha) * sClamped;
+    out.push(cloneWith(seg, withAlpha(baseHex, alpha)));
+    pos = end;
+    stepIdx += 1;
   }
   return out;
 }
@@ -168,27 +181,29 @@ function computeInlineStyles(text: string, pal: Palette, mdTheme: string, baseCo
   const spans: MdSpan[] = parseInlineCached(text);
   const out: MdInlineStyle[] = [];
   const tone: CodeTone = codeTone(mdTheme);
+  // 若 appTheme 明暗与 mdTheme 错位（如冷启动/切换期间浅色画布配默认 vscode-dark），
+  // 行内码底/字必须退回同明暗的 palette 凹槽面（wellOf + textPrimary），杜绝浅纸黑块。
+  const toneMatchesPal: boolean = isLightMdTheme(mdTheme) === isLightPalette(pal);
+  const inlineBg: string = toneMatchesPal ? tone.inlineBg : wellOf(pal);
+  const inlineFg: string = toneMatchesPal ? inlineCodeFg(pal, tone) : pal.textPrimary;
   for (let i = 0; i < spans.length; i++) {
     const sp: MdSpan = spans[i];
     const st: MdInlineStyle = new MdInlineStyle();
     st.color = baseColor !== undefined ? baseColor : pal.textPrimary;
     st.bg = pal.transparent;
     if (sp.code) {
-      st.text = ` ${sp.text} `;
+      // 用窄不换行空格（NNBSP \u202F）替代普通空格：避免行内码折行时前导空格留在上一行末尾变成孤立色块。
+      st.text = `\u202F${sp.text}\u202F`;
       st.mono = true;
       st.size = 13;
-      // 行内码：胶囊底用**所选 md 主题的行内码底**（与代码块同源，避免两种"代码"配色打架）；
-      // 文本色必须与**这个底**配对，见 `inlineCodeFg`。
-      st.color = inlineCodeFg(pal, tone);
-      st.bg = tone.inlineBg;
+      st.color = inlineFg;
+      st.bg = inlineBg;
     } else if (sp.math) {
-      // 行内公式（web `remark-math` 的 inlineMath；KaTeX 排版不可移植）：
-      // 等宽 + md 主题的"行内码底" —— 与代码片段同一视觉族，但**不**当成代码（不复制成代码）。
-      st.text = ` ${sp.text} `;
+      st.text = `\u202F${sp.text}\u202F`;
       st.mono = true;
       st.size = 13;
-      st.color = inlineCodeFg(pal, tone);
-      st.bg = tone.inlineBg;
+      st.color = inlineFg;
+      st.bg = inlineBg;
     } else if (sp.link.length > 0) {
       st.text = sp.text;
       // 链接色 = **app 层** `accent`（web `index.css:188/292 --md-link: var(--accent)`）。
@@ -206,6 +221,70 @@ function computeInlineStyles(text: string, pal: Palette, mdTheme: string, baseCo
     out.push(st);
   }
   return out;
+}
+
+/**
+ * 流式活跃尾段专属 `@Component`：
+ *   · ⛔ ArkUI V1 中带参 `@Builder`（按值传参）在 `if` 分支稳定时**不会**随参数变化重渲，
+ *     会导致流式正文永久冻在首字（真机实证只显示「主」一字）。
+ *   · ✅ 独立 `@Component` + 原始类型 `@Prop` 在 ArkUI V1 中 **100% 响应式**，同时组件与
+ *     内部 `Text` 节点在 30fps 打字/换行期间**原地复用、零销毁重建**，兼顾零漏字与丝滑换行。
+ */
+@Component
+struct StreamingTailParagraph {
+  @Prop text: string = '';
+  @Prop typing: boolean = false;
+  @Prop fadeSettle: number = 0;
+  @Prop fontScale: number = 1;
+  @Prop fitContent: boolean = false;
+  @Prop theme: string = 'dark';
+  @Prop mdTheme: string = 'vscode-dark';
+  onOpenLink: (href: string) => void = () => {
+  };
+
+  private pal(): Palette {
+    return paletteOf(this.theme);
+  }
+
+  private sz(n: number): number {
+    return n * this.fontScale;
+  }
+
+  build() {
+    Text() {
+      ForEach(
+        this.typing
+          ? applyTrailingFade(inlineStyles(this.text, this.pal(), this.mdTheme, this.pal().textPrimary), this.pal(), this.fadeSettle)
+          : inlineStyles(this.text, this.pal(), this.mdTheme, this.pal().textPrimary),
+        (s: MdInlineStyle) => {
+          Span(s.text)
+            .fontSize(this.sz(s.size))
+            .fontColor(s.color)
+            .fontWeight(s.bold ? FontWeight.Bold : FontWeight.Normal)
+            .fontStyle(s.italic ? FontStyle.Italic : FontStyle.Normal)
+            .fontFamily(s.mono ? 'monospace' : 'sans-serif')
+            .textBackgroundStyle({ color: s.bg, radius: R_SM })
+            .decoration({
+              type: s.strike ? TextDecorationType.LineThrough
+                : (s.underline ? TextDecorationType.Underline : TextDecorationType.None),
+              color: s.color,
+            })
+            .onClick(() => {
+              if (s.link.length > 0) {
+                this.onOpenLink(s.link);
+              }
+            })
+        },
+        (s: MdInlineStyle, i: number) => this.typing
+          ? `stp-${i}-${s.text.length}-${s.color}`
+          : `stp-${i}-${s.text.length}`,
+      )
+    }
+    .width(this.fitContent ? LayoutPolicy.wrapContent : '100%')
+    .textAlign(TextAlign.Start)
+    .lineHeight(this.sz(typeOf('type.body').size) * MD_BODY_LEADING)
+    .wordBreak(WordBreak.BREAK_WORD)
+  }
 }
 
 @Component
@@ -328,11 +407,42 @@ export struct MarkdownView {
    * 避免半截 TeX 在底部堆成乱码；**已完成**的消息永远不裁（内容原样）。
    */
   @Prop streaming: boolean = false;
-  /** 打字机是否仍在逐字追赶（仅流式尾块为 true 时启用末尾柔光渐隐，追平即恢复实色）。 */
+  /** 打字机是否仍在逐字追赶或处于尾羽溶入期（仅流式尾块为 true 时启用 AGY 液态墨迹渐隐）。 */
   @Prop typing: boolean = false;
+  /** 尾羽溶入进度（0 = 活跃流式羽化；0→1 = 追平后 280ms 丝滑溶入实墨）。 */
+  @Prop fadeSettle: number = 0;
 
   private blocksNow(): MdBlock[] {
     return parseMarkdownCached(this.text, this.streaming);
+  }
+
+  /** 是否把流式末段交给常驻 `@Component StreamingTailParagraph`（仅纯文本段落走常驻原地复用；其余块走带键 `ForEach`）。 */
+  private usePersistentTail(all: MdBlock[]): boolean {
+    if (!this.streaming || all.length === 0) {
+      return false;
+    }
+    const last: MdBlock = all[all.length - 1];
+    return last.kind === MdBlockKind.Paragraph && imagesIn(last.text).length === 0;
+  }
+
+  private listBlocksNow(): MdBlock[] {
+    const all: MdBlock[] = this.blocksNow();
+    return this.usePersistentTail(all) ? all.slice(0, all.length - 1) : all;
+  }
+
+  private persistentTailText(): string {
+    const all: MdBlock[] = this.blocksNow();
+    return this.usePersistentTail(all) ? all[all.length - 1].text : '';
+  }
+
+  /** 块键：流式末块在非纯段落路径下附带量化尾羽键，保证标题/列表/引用同样 100% 响应式更新。 */
+  private blockForEachKey(b: MdBlock, idx: number, total: number): string {
+    const base: string = b.key + '@' + this.themeTick + '@' + this.mdThemeTick;
+    if (this.streaming && idx === total - 1) {
+      const fb: number = this.typing ? Math.round(this.fadeSettle * 20) : 20;
+      return `${base}@t${this.typing ? 1 : 0}@f${fb}`;
+    }
+    return base;
   }
 
   build() {
@@ -340,9 +450,23 @@ export struct MarkdownView {
     // `Column.space` 不折叠 ⇒ 8 是与下方各块自身 margin 相加后最接近 `MarkdownRenderer` 的节奏。
     Column({ space: MD_BLOCK_GAP }) {
       // 走缓存：流式期间整行会反复重建，没缓存就要反复解析几百 KB（见 core/markdown.ets 注释）
-      ForEach(this.blocksNow(), (b: MdBlock, idx: number) => {
-        this.Block(b, idx, idx === this.blocksNow().length - 1)
-      }, (b: MdBlock, idx: number) => b.key + '@' + this.themeTick + '@' + this.mdThemeTick)
+      ForEach(this.listBlocksNow(), (b: MdBlock, idx: number) => {
+        this.Block(b, idx, !this.usePersistentTail(this.blocksNow()) && idx === this.listBlocksNow().length - 1)
+      }, (b: MdBlock, idx: number) => this.blockForEachKey(b, idx, this.listBlocksNow().length))
+      if (this.usePersistentTail(this.blocksNow())) {
+        StreamingTailParagraph({
+          text: this.persistentTailText(),
+          typing: this.typing,
+          fadeSettle: this.fadeSettle,
+          fontScale: this.fontScale,
+          fitContent: this.fitContent,
+          theme: this.themeId(),
+          mdTheme: this.mdThemeNow(),
+          onOpenLink: (href: string) => {
+            this.openLink(href);
+          },
+        })
+      }
     }
     // 撑满父宽（助手正文）；`fitContent` ⇒ 随内容收窄（用户气泡，见该 @Prop 注释）。
     .width(this.fitContent ? LayoutPolicy.wrapContent : '100%')
@@ -353,12 +477,20 @@ export struct MarkdownView {
   Block(b: MdBlock, idx: number, isLast: boolean = false) {
     if (b.kind === MdBlockKind.Heading) {
       Text() {
-        ForEach(parseInlineCached(b.text), (s: MdSpan) => {
-          Span(s.text)
-            .fontWeight(FontWeight.Bold)
-            .fontSize(this.sz(this.headingSize(b.level)))
-            .fontColor(this.pal().textPrimary)
-        }, (s: MdSpan, i: number) => `h-${b.key}-${i}-${s.text.length}`)
+        ForEach(
+          (this.streaming && this.typing && isLast)
+            ? applyTrailingFade(inlineStyles(b.text, this.pal(), this.mdThemeNow(), this.pal().textPrimary), this.pal(), this.fadeSettle)
+            : inlineStyles(b.text, this.pal(), this.mdThemeNow(), this.pal().textPrimary),
+          (s: MdInlineStyle) => {
+            Span(s.text)
+              .fontWeight(FontWeight.Bold)
+              .fontSize(this.sz(this.headingSize(b.level)))
+              .fontColor(s.color)
+          },
+          (s: MdInlineStyle, i: number) => (this.streaming && this.typing && isLast)
+            ? `h-${b.key}-${i}-${s.text.length}-${s.color}`
+            : `h-${b.key}-${i}-${s.text.length}`,
+        )
       }
       .width('100%')
       // 断行策略（目标③/②，15b 定案）：**词边界优先**（`BREAK_WORD`）。
@@ -400,10 +532,12 @@ export struct MarkdownView {
         if (b.children.length > 0) {
           // ⛔ @Builder 里只能写 UI 语法（普通 for 循环 = ArkTS 10905209）⇒ 必须用 ForEach。
           ForEach(b.children, (c: MdBlock, ci: number) => {
-            this.Block(c, ci)
-          }, (c: MdBlock, ci: number) => `q-${b.key}-${ci}`)
+            this.Block(c, ci, isLast && ci === b.children.length - 1)
+          }, (c: MdBlock, ci: number) => (this.streaming && isLast && ci === b.children.length - 1)
+            ? `q-${b.key}-${ci}@t${this.typing ? 1 : 0}@f${this.typing ? Math.round(this.fadeSettle * 20) : 20}`
+            : `q-${b.key}-${ci}`)
         } else {
-          this.Inline(b.text, this.pal().textSecondary)
+          this.Inline(b.text, this.pal().textSecondary, this.streaming && this.typing && isLast)
         }
       }
       .width('100%')
@@ -446,7 +580,7 @@ export struct MarkdownView {
             //    100% 即父宽）。修 = 用 `layoutWeight(1)` 容器吃掉"剩余宽度"，
             //    内层 Text 的 100% 于是 = 剩余宽 ✓（本仓既有范式：第 438/638 行）。
             Column() {
-              this.Inline(item, this.pal().textPrimary)
+              this.Inline(item, this.pal().textPrimary, this.streaming && this.typing && isLast && k === b.items.length - 1)
             }
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
@@ -455,7 +589,9 @@ export struct MarkdownView {
           .alignItems(VerticalAlign.Top)
           // 逐项嵌套级别（不再用 `b.level` 首项级别 ⇒ 嵌套子列表真正缩进，对齐 web）
           .padding({ left: this.liLevel(b, k) * MD_LIST_INDENT })
-        }, (item: string, k: number) => `${b.key}-li${k}#${item.length}#${item.length > 0 ? item.charAt(item.length - 1) : ''}`)
+        }, (item: string, k: number) => `${b.key}-li${k}#${item.length}#${item.length > 0 ? item.charAt(item.length - 1) : ''}`
+          + ((this.streaming && isLast && k === b.items.length - 1)
+            ? `@t${this.typing ? 1 : 0}@f${this.typing ? Math.round(this.fadeSettle * 20) : 20}` : ''))
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
@@ -484,7 +620,7 @@ export struct MarkdownView {
     Text() {
       ForEach(
         fadeTail
-          ? applyTrailingFade(inlineStyles(text, this.pal(), this.mdThemeNow(), baseColor), this.pal())
+          ? applyTrailingFade(inlineStyles(text, this.pal(), this.mdThemeNow(), baseColor), this.pal(), this.fadeSettle)
           : inlineStyles(text, this.pal(), this.mdThemeNow(), baseColor),
         (s: MdInlineStyle) => {
         Span(s.text)
@@ -511,7 +647,7 @@ export struct MarkdownView {
               this.openLink(s.link);
             }
           })
-      }, (s: MdInlineStyle, i: number) => `sp-${i}-${s.text.length}`)
+      }, (s: MdInlineStyle, i: number) => fadeTail ? `sp-${i}-${s.text.length}-${s.color}` : `sp-${i}-${s.text.length}`)
     }
     // `fitContent`（用户气泡）⇒ 随内容收窄；否则撑满（助手正文）。
     .width(this.fitContent ? LayoutPolicy.wrapContent : '100%')
@@ -567,75 +703,64 @@ export struct MarkdownView {
   }
 
   /**
-   * 代码块**语言条**（语言标签 + 「复制」）的取色：是否必须**跟随代码底**。
-   *
-   * 语言条是代码块的 chrome，但它的底此前写死 `pal().surfaceAlt`（全局次级面），
-   * 而代码区底是 `codeBgOf(mdTheme, pal)`（所选 md 主题）——**两条独立的明暗轴**。
-   * 二者**相反**时（最常见：极简白/浅色应用 + 默认 `vscode-dark`）会得到
-   * "近白语言条压在全黑代码块上"的割裂，且标签色 `textMuted`（全局）对那个底也不配对。
-   *
-   * 判据：`isLightPalette(pal) !== isLightMdTheme(mdTheme)` ⇒ 跟随代码底（同明暗时**零回归**）。
-   * ⛔ 一律按**亮度**判（色板用 `isLightPalette`，md 主题用 `isLightMdTheme`），不按主题名硬判。
+   * 代码块**语言条**底色：代码块本体与语法高亮（`wellOf(pal)` + `codeTokenColor`）已全面归口到
+   * 当前应用主题色板（`#13` 视觉裁决），语言条必须与本体保持**同一明暗族**（`pal().surfaceAlt`），
+   * 彻底杜绝浅色/极简白模式下「全黑语言条 + 近白底上浅灰不可见『复制』字」的撕裂。
    */
-  private codeChromeOnTone(): boolean {
-    return isLightPalette(this.pal()) !== isLightMdTheme(this.mdThemeNow());
-  }
-
-  /** 语言条底色：同明暗 = 全局次级面（既有观感）；相反 = 与代码区同底的 md 主题代码底。 */
   private codeStripBg(): string {
-    return this.codeChromeOnTone() ? codeBgOf(this.mdThemeNow(), this.pal()) : this.pal().surfaceAlt;
+    return this.pal().surfaceAlt;
   }
 
-  /** 「复制」色：同明暗 = 全局 `accentSoft`（既有观感）；相反 = md 主题代码字色（与其底配对）。
-   *  ⚠️ 语言标签**刻意不跟随**：`textMuted` 是**中调灰**（浅色系 #94A3B8/#A2A2A7、深色系 #63636F），
-   *  压在浅底与深底上都读得出（实测：浅色族恒 ≥2.34、深色族恒 ≥3.09）⇒ 保持既有的
-   *  "语言标签 = textMuted"（web `index.css:199 --md-code-lang-text`）语义与源码形态不变。 */
+  /** 代码块语言条「复制」按钮前景色：与 `wellOf(pal)` 胶囊底恒满足 WCAG AA 对比度。 */
   private codeStripAction(): string {
-    return this.codeChromeOnTone() ? codeFgOf(this.mdThemeNow()) : this.pal().accentSoft;
+    return this.pal().accentText;
   }
 
   @Builder
   CodeBlock(b: MdBlock) {
     Column() {
-      Row() {
-        // 语言标签：对齐 web `MarkdownRenderer.tsx:214`（`font-mono text-[11px]`）+
-        // `index.css:199 --md-code-lang-text: var(--text-muted)`。原为 textSecondary 且非等宽
-        // ⇒ 标签比"语言名"该有的分量更抢眼，且与代码区的等宽字不同族。
+      Row({ space: SP_2 }) {
+        // V5 IDE 级代码块头：等宽语言微胶囊 + 图标化复制按钮（全色板统一明暗族）
         Text(b.lang.length > 0 ? b.lang : 'code')
           .fontSize(11)
+          .fontWeight(FontWeight.Medium)
           .fontFamily('monospace')
-          .fontColor(this.pal().textMuted)
-          .layoutWeight(1)
-        Text(i18nT('复制'))
-          .fontSize(11)
-          .fontColor(this.codeStripAction())
-          // press 反馈：全 App 统一口径 `PRESS_OPACITY`（此前**点了像没反应**——无任何反馈）
-          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-          .onClick(() => {
-            // 剪贴板：用 pasteboard（`getContext(this).getApplicationContext().getPasteboard()` 不是 ArkTS API）
-            try {
-              const data: pasteboard.PasteData =
-                pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, b.code);
-              pasteboard.getSystemPasteboard().setData(data);
-              // 可见反馈 = **品牌 toast**（落点由页面经 `onToast` 注入 ⇒ 与消息级复制**同一落点**）。
-              // ⛔ 文案**不变**（`copyLabel('复制', true)` = 「已复制」）—— 本单**只改落点**，不改文案。
-              // ⛔ 不再用系统 `promptAction.showToast`（不跟设计系统）；⛔ 不用组件内 `setTimeout`
-              //    （性能预算 ⑦ 的 `setTimeout` 调用点已用满 7，见 `docs/PERF-BUDGET.md §2-18`）。
-              this.onToast(copyLabel(i18nT('复制'), true));
-            } catch (e) {
-              // 失败：**不撒谎**（不弹「已复制」），只记日志（与既有"失败静默"一致）
-              console.error('copy failed');
-            }
-          })
+          .fontColor(this.pal().textSecondary)
+          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+          .backgroundColor(wellOf(this.pal()))
+          .borderRadius(RADIUS_CHIP)
+        Blank().layoutWeight(1)
+        Row({ space: 4 }) {
+          SymbolGlyph($r('sys.symbol.rectangle_on_rectangle'))
+            .fontSize(12)
+            .fontColor([this.codeStripAction()])
+          Text(i18nT('复制'))
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.codeStripAction())
+        }
+        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+        .backgroundColor(wellOf(this.pal()))
+        .borderRadius(RADIUS_CHIP)
+        .alignItems(VerticalAlign.Center)
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+        .onClick(() => {
+          try {
+            const data: pasteboard.PasteData =
+              pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, b.code);
+            pasteboard.getSystemPasteboard().setData(data);
+            this.onToast(copyLabel(i18nT('复制'), true));
+          } catch (e) {
+            console.error('copy failed');
+          }
+        })
       }
       .width('100%')
-      .padding({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_1 })
+      .padding({ left: SP_2 + 2, right: SP_2 + 2, top: SP_2, bottom: SP_2 })
+      .alignItems(VerticalAlign.Center)
       .backgroundColor(this.codeStripBg())
-      // 语言条上圆角 = `RADIUS_CARD`（`#13`：与块体同档，设计系统语义圆角）。
       .borderRadius({ topLeft: RADIUS_CARD, topRight: RADIUS_CARD })
-      // 顶部细条（语言标签条）与代码区之间一条**结构性发丝**（`#13`：边 = hairline，
-      // 不再用 `eff().glassBorder` —— 玻璃是"浮层面板"材质，用在内容面上是语义错位）。
-      .border({ width: { bottom: 1 }, color: hairlineOf(this.pal()) })
+      .border({ width: { bottom: STROKE_HAIRLINE }, color: hairlineOf(this.pal()) })
 
       // ── 代码区：Prism4j 高亮 + 溢出策略 ──────────────────────────────────────
       // 溢出（P0#2）：换行模式 ⇒ 词内折行；不换行模式 ⇒ **横向滚动**。

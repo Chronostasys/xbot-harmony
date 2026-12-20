@@ -22,6 +22,7 @@
  *   ⛔ 无参 `@Builder`（带参 @Builder 的子树不随参数重建）；`ForEach` key 含状态（否则复用旧子树）。
  */
 import { Palette, paletteOf } from '../core/theme';
+import { withAlpha } from '../core/bubble';
 import { XbotHttp } from '../core/http';
 import { FS_BODY, FS_CAPTION, R_LG, R_MD, R_XL, SP_1, SP_2, SP_3, SP_4, SP_5 } from '../core/tokens';
 import {
@@ -56,7 +57,10 @@ import {
   SettingsChipRow, SettingsErrorBar, SettingsPanelHeader, SettingsSubCard, SettingsTextFieldRow,
   SettingsToolRow, SettingsButton, fs,
 } from './SettingsRows';
-import { PRESS_OPACITY, surfaceFillOf, HIT_TARGET_MIN } from '../core/design';
+import {
+  PRESS_OPACITY, surfaceFillOf, HIT_TARGET_MIN, RADIUS_CARD, RADIUS_CHIP, RADIUS_FULL, RADIUS_PILL,
+  STROKE_HAIRLINE, hairlineOf, structuralRuleOf,
+} from '../core/design';
 import { animBase } from './anim';
 import { t as i18nT } from '../core/i18n';
 
@@ -109,6 +113,8 @@ export struct SettingsLlm {
   @State private error: string = '';
   /** 导出/导入进行中。 */
   @State private ioBusy: boolean = false;
+  /** 刷新模型列表进行中（顶栏/详情页一键刷新专用加载态）。 */
+  @State private refreshingModels: boolean = false;
   /** 一次性成功提示。 */
   @State private notice: string = '';
   /** 正在操作的订阅 id（启停 / 设默认）。 */
@@ -591,15 +597,30 @@ export struct SettingsLlm {
   // ── 刷新 / 导入 / 导出 ──────────────────────────────────────────────────────
 
   private async refreshModels(): Promise<void> {
+    if (this.refreshingModels) {
+      return;
+    }
+    this.refreshingModels = true;
     this.loading = true;
+    this.notice = '';
     try {
       const entries: ModelEntryRow[] = await rpc<ModelEntryRow[]>(this.http, RpcMethod.refreshModelEntries);
       this.entries = entries !== undefined && entries !== null ? entries : [];
+      try {
+        const subs: SubscriptionRow[] = await rpc<SubscriptionRow[]>(this.http, RpcMethod.listSubscriptions);
+        if (subs !== undefined && subs !== null) {
+          this.subs = subs;
+        }
+      } catch (_subErr) {
+        // 订阅列表辅刷新失败不阻断模型刷新主结果
+      }
       this.error = '';
+      this.notice = `已刷新 ${this.entries.length} 个模型`;
     } catch (e) {
       this.error = readableRpcError((e as Error).message);
     } finally {
       this.loading = false;
+      this.refreshingModels = false;
     }
   }
 
@@ -852,24 +873,64 @@ export struct SettingsLlm {
     return provider;
   }
 
+  /** 子代理档位图标（与视觉语义对齐：先锋星标 / 均衡思考 / 疾速闪电）。 */
+  private tierIcon(tier: string): Resource {
+    if (tier === 'vanguard') {
+      return $r('sys.symbol.star_fill');
+    }
+    if (tier === 'swift') {
+      return $r('sys.symbol.bolt_fill');
+    }
+    return $r('sys.symbol.lightbulb');
+  }
+
+  private tierIconBg(tier: string): string {
+    if (tier === 'vanguard') {
+      return withAlpha(this.pal().accent, 0.15);
+    }
+    if (tier === 'swift') {
+      return withAlpha(this.pal().success, 0.15);
+    }
+    return withAlpha(this.pal().statusRunning, 0.15);
+  }
+
+  private tierIconFg(tier: string): string {
+    if (tier === 'vanguard') {
+      return this.pal().accentSoft;
+    }
+    if (tier === 'swift') {
+      return this.pal().success;
+    }
+    return this.pal().statusRunning;
+  }
+
   // ── 子页通用：顶部返回栏 ─────────────────────────────────────────────────────
 
   @Builder
   NavBar() {
     Row({ space: SP_2 }) {
-      Text('‹')
-        .fontSize(fs('type.title'))
-        .fontColor(this.ink('accentSoft'))
-        .width(HIT_TARGET_MIN)
-        .height(HIT_TARGET_MIN)
-        .textAlign(TextAlign.Center)
-        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-        .accessibilityText(i18nT('返回'))
-        .onClick(() => {
-          this.back();
-        })
+      Stack({ alignContent: Alignment.Center }) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph($r('sys.symbol.chevron_left'))
+            .fontSize(16)
+            .fontColor([this.ink('primary')])
+        }
+        .width(34)
+        .height(34)
+        .borderRadius(RADIUS_FULL)
+        .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+        .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
+      }
+      .width(HIT_TARGET_MIN)
+      .height(HIT_TARGET_MIN)
+      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+      .accessibilityText(i18nT('返回'))
+      .onClick(() => {
+        this.back();
+      })
       Text(this.pageTitle())
         .fontSize(FS_BODY)
+        .fontWeight(FontWeight.Medium)
         .fontColor(this.ink('primary'))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -883,180 +944,216 @@ export struct SettingsLlm {
 
   @Builder
   InferenceCard() {
-    Column({ space: SP_3 }) {
+    Column({ space: SP_2 }) {
       Text(i18nT('模型推理'))
         .fontSize(FS_CAPTION)
+        .fontWeight(FontWeight.Medium)
         .fontColor(this.ink('muted'))
         .width('100%')
+        .padding({ left: SP_1 })
 
-      // 思考模式：**分段控件**（4 等分，选中段填 accent）——比一排 chips 更像"开关组"，
-      // 一眼能看出"这是四选一"，不是四个独立按钮。
-      Column({ space: SP_2 }) {
-        Row({ space: 2 }) {
-          ForEach(THINK_OPTIONS, (mode: string) => {
-            Text(thinkLabel(mode))
-              .layoutWeight(1)
-              .height(HIT_TARGET_MIN)
-              .textAlign(TextAlign.Center)
-              .fontSize(FS_CAPTION)
-              .fontColor(mode === this.thinking ? this.pal().onAccent : this.ink('secondary'))
-              .backgroundColor(mode === this.thinking ? this.pal().accent : Color.Transparent)
-              .borderRadius(R_MD)
-              .animation(animBase())
-              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-              .onClick(() => {
-                if (!this.inferenceBusy && mode !== this.thinking) {
-                  void this.commitThinking(mode);
-                }
-              })
-          }, (mode: string) => `th|${mode}|${mode === this.thinking ? 1 : 0}`)
-        }
-        .width('100%')
-        .padding(2)
-        .backgroundColor(this.pal().surfaceAlt)
-        .borderRadius(R_LG)
-
-        Text(thinkHint(this.thinking))
-          .fontSize(FS_CAPTION)
-          .fontColor(this.ink('muted'))
+      Column({ space: SP_3 }) {
+        // 思考模式：分段胶囊轨道（4 等分，选中段高亮）
+        Column({ space: SP_2 }) {
+          Row({ space: 3 }) {
+            ForEach(THINK_OPTIONS, (mode: string) => {
+              Text(thinkLabel(mode))
+                .layoutWeight(1)
+                .height(38)
+                .textAlign(TextAlign.Center)
+                .fontSize(FS_CAPTION)
+                .fontWeight(mode === this.thinking ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(mode === this.thinking ? this.pal().onAccent : this.ink('secondary'))
+                .backgroundColor(mode === this.thinking ? this.pal().accent : Color.Transparent)
+                .borderRadius(R_MD)
+                .animation(animBase())
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                .onClick(() => {
+                  if (!this.inferenceBusy && mode !== this.thinking) {
+                    void this.commitThinking(mode);
+                  }
+                })
+            }, (mode: string) => `th|${mode}|${mode === this.thinking ? 1 : 0}`)
+          }
           .width('100%')
-      }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
+          .padding(3)
+          .backgroundColor(this.pal().surfaceAlt)
+          .borderRadius(R_LG)
+          .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
 
-      Divider().strokeWidth(1).color(this.pal().border).margin({ top: SP_1 })
-
-      // 最大并发：−/＋ 步进器（值等宽显示，命中区 ≥44）
-      Row({ space: SP_2 }) {
-        Column({ space: 2 }) {
-          Text(i18nT('最大并发'))
-            .fontSize(FS_CAPTION)
-            .fontColor(this.ink('primary'))
-            .width('100%')
-          Text(`${LLM_CONCURRENCY_MIN}-${LLM_CONCURRENCY_MAX}`)
+          Text(thinkHint(this.thinking))
             .fontSize(FS_CAPTION)
             .fontColor(this.ink('muted'))
             .width('100%')
         }
+        .width('100%')
         .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
 
-        Row({ space: SP_1 }) {
-          Text('−')
-            .fontSize(FS_BODY)
-            .fontColor(this.ink('primary'))
-            .width(HIT_TARGET_MIN)
-            .height(HIT_TARGET_MIN)
-            .textAlign(TextAlign.Center)
-            .backgroundColor(this.pal().surfaceAlt)
-            .borderRadius(R_LG)
-            .opacity(this.inferenceBusy || this.concurrency <= LLM_CONCURRENCY_MIN ? 0.4 : 1)
-            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-            .accessibilityText(i18nT('减少并发数'))
-            .onClick(() => {
-              if (!this.inferenceBusy && this.concurrency > LLM_CONCURRENCY_MIN) {
-                void this.commitConcurrency(concurrencyStep(this.concurrency, -1));
-              }
-            })
-          Text(`${this.concurrency}`)
-            .fontSize(FS_BODY)
-            .fontFamily('monospace')
-            .fontColor(this.ink('primary'))
-            .width(36)
-            .textAlign(TextAlign.Center)
-          Text('＋')
-            .fontSize(FS_BODY)
-            .fontColor(this.ink('primary'))
-            .width(HIT_TARGET_MIN)
-            .height(HIT_TARGET_MIN)
-            .textAlign(TextAlign.Center)
-            .backgroundColor(this.pal().surfaceAlt)
-            .borderRadius(R_LG)
-            .opacity(this.inferenceBusy || this.concurrency >= LLM_CONCURRENCY_MAX ? 0.4 : 1)
-            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-            .accessibilityText(i18nT('增加并发数'))
-            .onClick(() => {
-              if (!this.inferenceBusy && this.concurrency < LLM_CONCURRENCY_MAX) {
-                void this.commitConcurrency(concurrencyStep(this.concurrency, 1));
-              }
-            })
+        Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal()))
+
+        // 最大并发：一体化胶囊步进器（− | 值 | ＋）
+        Row({ space: SP_2 }) {
+          Column({ space: 2 }) {
+            Text(i18nT('最大并发'))
+              .fontSize(FS_BODY)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.ink('primary'))
+              .width('100%')
+            Text(`${i18nT('可选范围')} ${LLM_CONCURRENCY_MIN}–${LLM_CONCURRENCY_MAX}`)
+              .fontSize(FS_CAPTION)
+              .fontColor(this.ink('muted'))
+              .width('100%')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Row({ space: 0 }) {
+            Text('−')
+              .fontSize(FS_BODY)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.ink('primary'))
+              .width(HIT_TARGET_MIN)
+              .height(38)
+              .textAlign(TextAlign.Center)
+              .opacity(this.inferenceBusy || this.concurrency <= LLM_CONCURRENCY_MIN ? 0.35 : 1)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+              .accessibilityText(i18nT('减少并发数'))
+              .onClick(() => {
+                if (!this.inferenceBusy && this.concurrency > LLM_CONCURRENCY_MIN) {
+                  void this.commitConcurrency(concurrencyStep(this.concurrency, -1));
+                }
+              })
+            Row().width(STROKE_HAIRLINE).height(18).backgroundColor(hairlineOf(this.pal()))
+            Text(`${this.concurrency}`)
+              .fontSize(FS_BODY)
+              .fontWeight(FontWeight.Medium)
+              .fontFamily('monospace')
+              .fontColor(this.ink('primary'))
+              .width(40)
+              .textAlign(TextAlign.Center)
+            Row().width(STROKE_HAIRLINE).height(18).backgroundColor(hairlineOf(this.pal()))
+            Text('＋')
+              .fontSize(FS_BODY)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.ink('primary'))
+              .width(HIT_TARGET_MIN)
+              .height(38)
+              .textAlign(TextAlign.Center)
+              .opacity(this.inferenceBusy || this.concurrency >= LLM_CONCURRENCY_MAX ? 0.35 : 1)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+              .accessibilityText(i18nT('增加并发数'))
+              .onClick(() => {
+                if (!this.inferenceBusy && this.concurrency < LLM_CONCURRENCY_MAX) {
+                  void this.commitConcurrency(concurrencyStep(this.concurrency, 1));
+                }
+              })
+          }
+          .backgroundColor(this.pal().surfaceAlt)
+          .borderRadius(RADIUS_PILL)
+          .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
+          .alignItems(VerticalAlign.Center)
         }
+        .width('100%')
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .alignItems(VerticalAlign.Center)
+      .padding(SP_4)
+      .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+      .borderRadius(RADIUS_CARD)
+      .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
-    .padding(SP_4)
-    .backgroundColor(this.pal().surface)
-    .borderRadius(R_XL)
-    .border({ width: 1, color: this.pal().border })
     .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
   TierCard() {
-    Column({ space: SP_1 }) {
-      Row({ space: SP_2 }) {
-        Text(i18nT('子代理模型档位'))
-          .fontSize(FS_CAPTION)
-          .fontColor(this.ink('muted'))
-          .layoutWeight(1)
+    Column({ space: SP_2 }) {
+      Text(i18nT('子代理模型档位'))
+        .fontSize(FS_CAPTION)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.ink('muted'))
+        .width('100%')
+        .padding({ left: SP_1 })
+
+      Column({ space: 0 }) {
+        ForEach(TIERS, (tier: string) => {
+          Column({ space: 0 }) {
+            if (tier !== TIERS[0]) {
+              Divider()
+                .strokeWidth(STROKE_HAIRLINE)
+                .color(hairlineOf(this.pal()))
+                .padding({ left: 54 })
+            }
+            Row({ space: SP_3 }) {
+              Stack({ alignContent: Alignment.Center }) {
+                SymbolGlyph(this.tierIcon(tier))
+                  .fontSize(14)
+                  .fontColor([this.tierIconFg(tier)])
+              }
+              .width(28)
+              .height(28)
+              .borderRadius(8)
+              .backgroundColor(this.tierIconBg(tier))
+
+              Column({ space: 2 }) {
+                Text(tierLabel(tier))
+                  .fontSize(FS_BODY)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.ink('primary'))
+                  .width('100%')
+                Text(this.tierRaw(tier).length > 0
+                  ? tierDisplayText(this.tierRaw(tier), this.entries, this.subs)
+                  : TIER_UNSET_TEXT)
+                  .fontSize(FS_CAPTION)
+                  .fontFamily(this.tierRaw(tier).length > 0 ? 'monospace' : '')
+                  .fontColor(this.tierRaw(tier).length > 0 ? this.ink('accentSoft') : this.ink('muted'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+                  .animation(animBase())
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              SymbolGlyph($r('sys.symbol.chevron_right'))
+                .fontSize(13)
+                .fontColor([this.ink('muted')])
+            }
+            .width('100%')
+            .constraintSize({ minHeight: HIT_TARGET_MIN })
+            .padding({ left: SP_4, right: SP_4, top: SP_2, bottom: SP_2 })
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+            .onClick(() => {
+              this.openTier(tier);
+            })
+          }
+          .width('100%')
+        }, (tier: string) => `tier|${tier}|${this.tierRaw(tier)}`)
       }
       .width('100%')
-
-      ForEach(TIERS, (tier: string) => {
-        Row({ space: SP_2 }) {
-          Column({ space: 2 }) {
-            Text(tierLabel(tier))
-              .fontSize(FS_CAPTION)
-              .fontColor(this.ink('primary'))
-              .width('100%')
-            Text(this.tierRaw(tier).length > 0
-              ? tierDisplayText(this.tierRaw(tier), this.entries, this.subs)
-              : TIER_UNSET_TEXT)
-              .fontSize(FS_CAPTION)
-              .fontColor(this.tierRaw(tier).length > 0 ? this.ink('accentSoft') : this.ink('muted'))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .width('100%')
-              .animation(animBase())
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Text('›')
-            .fontSize(FS_BODY)
-            .fontColor(this.ink('muted'))
-        }
-        .width('100%')
-        .constraintSize({ minHeight: HIT_TARGET_MIN })
-        .alignItems(VerticalAlign.Center)
-        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-        .onClick(() => {
-          this.openTier(tier);
-        })
-      }, (tier: string) => `tier|${tier}|${this.tierRaw(tier)}`)
+      .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+      .borderRadius(RADIUS_CARD)
+      .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
-    .padding(SP_4)
-    .backgroundColor(this.pal().surface)
-    .borderRadius(R_XL)
-    .border({ width: 1, color: this.pal().border })
     .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
   ListPage() {
     Scroll() {
-      Column({ space: SP_3 }) {
+      Column({ space: SP_4 }) {
         SettingsPanelHeader({
           title: '模型与订阅',
-          subtitle: '点订阅卡进入详情：凭据、模型、默认与删除都在那里。',
+          subtitle: '管理推理策略、子代理档位与模型订阅；随时可一键刷新最新模型列表。',
           theme: this.theme,
         })
 
-        // 主操作 + 次级操作（收敛：默认只露出「新增订阅」与「更多」，避免一排四枚小按钮）
+        // 顶栏核心操作：新增订阅（主）+ 一键刷新模型（直达）+ 更多（导入导出）
         Row({ space: SP_2 }) {
           SettingsButton({
             label: '新增订阅',
@@ -1066,6 +1163,36 @@ export struct SettingsLlm {
               this.openAdd();
             },
           })
+
+          // 一键刷新模型列表（直接露出在主操作栏，不再埋进「更多」）
+          Row({ space: SP_1 }) {
+            if (this.refreshingModels) {
+              LoadingProgress().width(14).height(14).color(this.ink('accentSoft'))
+            } else {
+              SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+                .fontSize(14)
+                .fontColor([this.ink('accentSoft')])
+            }
+            Text(this.refreshingModels ? i18nT('刷新中…') : i18nT('刷新模型'))
+              .fontSize(FS_CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.ink('primary'))
+              .maxLines(1)
+          }
+          .constraintSize({ minHeight: HIT_TARGET_MIN })
+          .padding({ left: SP_3, right: SP_3 })
+          .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+          .borderRadius(RADIUS_PILL)
+          .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
+          .alignItems(VerticalAlign.Center)
+          .opacity(this.refreshingModels ? 0.65 : 1)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .onClick(() => {
+            void this.refreshModels();
+          })
+
+          Blank().layoutWeight(1)
+
           SettingsButton({
             label: this.moreOpen ? '收起' : '更多',
             kind: 'ghost',
@@ -1074,29 +1201,12 @@ export struct SettingsLlm {
               this.moreOpen = !this.moreOpen;
             },
           })
-          Blank().layoutWeight(1)
-          if (this.notice.length > 0) {
-            Text(this.notice)
-              .fontSize(FS_CAPTION)
-              .fontColor(this.ink('success'))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
         if (this.moreOpen) {
           Row({ space: SP_2 }) {
-            SettingsButton({
-              label: '刷新模型',
-              kind: 'secondary',
-              busy: this.loading,
-              theme: this.theme,
-              onTap: () => {
-                void this.refreshModels();
-              },
-            })
             SettingsButton({
               label: this.ioBusy ? '…' : '导出',
               kind: 'secondary',
@@ -1120,6 +1230,26 @@ export struct SettingsLlm {
           .alignItems(VerticalAlign.Center)
         }
 
+        if (this.notice.length > 0) {
+          Row({ space: SP_2 }) {
+            SymbolGlyph($r('sys.symbol.checkmark'))
+              .fontSize(13)
+              .fontColor([this.ink('success')])
+            Text(this.notice)
+              .fontSize(FS_CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.ink('success'))
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .width('100%')
+          .padding({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_2 })
+          .backgroundColor(withAlpha(this.pal().success, 0.14))
+          .borderRadius(R_LG)
+          .alignItems(VerticalAlign.Center)
+        }
+
         if (this.error.length > 0) {
           SettingsErrorBar({ message: this.error, theme: this.theme })
         }
@@ -1127,87 +1257,122 @@ export struct SettingsLlm {
         this.InferenceCard()
         this.TierCard()
 
-        // 订阅：搜索 + 卡片列表（整卡点击进详情）
-        TextInput({ text: this.subQuery, placeholder: i18nT('搜索订阅 / 模型') })
+        // 订阅区块：标题计数 + 圆角搜索框 + 一体化卡片
+        Column({ space: SP_2 }) {
+          Row({ space: SP_2 }) {
+            Text(`${i18nT('订阅')} · ${this.subs.length}`)
+              .fontSize(FS_CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.ink('muted'))
+              .layoutWeight(1)
+            Text(`${this.entries.length} ${i18nT('个模型')}`)
+              .fontSize(FS_CAPTION)
+              .fontColor(this.ink('muted'))
+          }
           .width('100%')
-          .height(36)
-          .fontSize(FS_CAPTION)
-          .fontColor(this.ink('primary'))
-          .placeholderColor(this.ink('muted'))
-          .backgroundColor(this.pal().surfaceAlt)
-          .borderRadius(R_LG)
-          .border({ width: 1, color: this.pal().border })
-          .onChange((v: string) => {
-            this.subQuery = v;
-          })
+          .padding({ left: SP_1, right: SP_1 })
 
-        if (this.loading && this.subs.length === 0) {
-          Text(i18nT('加载中…'))
-            .fontSize(FS_CAPTION)
-            // ⛔ 必须是**字面** `this.pal().textMuted`（web 口径 `text-text-muted`）：
-            //    `tools/tests/porcelain_surfacehi_contrast.test.ts §9` 按源码扫这条文案的取色表达式。
-            .fontColor(this.pal().textMuted)
+          TextInput({ text: this.subQuery, placeholder: i18nT('搜索订阅 / 模型') })
             .width('100%')
-        } else if (this.visibleSubs().length === 0) {
-          Text(this.subQuery.length > 0 ? i18nT('没有匹配的订阅') : i18nT('还没有任何订阅。'))
+            .height(40)
             .fontSize(FS_CAPTION)
-            .fontColor(this.ink('muted'))
-            .width('100%')
-            .padding(SP_4)
-            .textAlign(TextAlign.Center)
-        } else {
-          ForEach(this.visibleSubs(), (s: SubscriptionRow) => {
-            Column({ space: SP_1 }) {
-              SettingsSubCard({
-                subId: s.id,
-                name: s.name,
-                provider: s.provider,
-                baseUrl: s.base_url,
-                model: s.model,
-                apiKey: s.api_key,
-                isOn: isSubscriptionEnabled(s),
-                isDefault: s.active === true,
-                modelCount: countModelsForSub(this.entries, s.id),
-                busy: this.busy === s.id,
-                theme: this.theme,
-                onToggle: (subId: string, next: boolean) => {
-                  void this.toggleEnabled(subId, next);
-                },
-                onSetDefault: (subId: string) => {
-                  void this.makeDefault(subId);
-                },
-              })
-              // ⛔ 导航**不复用整卡点击**：卡内已有开关/「设为默认」两处手势，父级 onClick 会和它们
-              //    抢事件（点了开关顺手跳走）。改为卡下一条**显式**「打开详情」行（命中区 44）。
-              Row({ space: SP_1 }) {
-                Blank().layoutWeight(1)
-                Text(i18nT('管理'))
-                  .fontSize(FS_CAPTION)
-                  .fontColor(this.ink('accentSoft'))
-                Text('›')
-                  .fontSize(FS_BODY)
-                  .fontColor(this.ink('accentSoft'))
-              }
+            .fontColor(this.ink('primary'))
+            .placeholderColor(this.ink('muted'))
+            .backgroundColor(surfaceFillOf(this.pal(), 'surface.input'))
+            .borderRadius(RADIUS_PILL)
+            .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
+            .padding({ left: SP_4, right: SP_4 })
+            .onChange((v: string) => {
+              this.subQuery = v;
+            })
+
+          if (this.loading && this.subs.length === 0) {
+            Text(i18nT('加载中…'))
+              .fontSize(FS_CAPTION)
+              // ⛔ 必须是**字面** `this.pal().textMuted`（web 口径 `text-text-muted`）：
+              //    `tools/tests/porcelain_surfacehi_contrast.test.ts §9` 按源码扫这条文案的取色表达式。
+              .fontColor(this.pal().textMuted)
               .width('100%')
-              .constraintSize({ minHeight: HIT_TARGET_MIN })
-              .alignItems(VerticalAlign.Center)
-              .padding({ right: SP_2 })
-              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-              .onClick(() => {
-                this.openDetail(s.id);
-              })
+              .padding({ top: SP_3, bottom: SP_3 })
+              .textAlign(TextAlign.Center)
+          } else if (this.visibleSubs().length === 0) {
+            Text(this.subQuery.length > 0 ? i18nT('没有匹配的订阅') : i18nT('还没有任何订阅。'))
+              .fontSize(FS_CAPTION)
+              .fontColor(this.ink('muted'))
+              .width('100%')
+              .padding(SP_4)
+              .textAlign(TextAlign.Center)
+          } else {
+            Column({ space: SP_3 }) {
+              ForEach(this.visibleSubs(), (s: SubscriptionRow) => {
+                Column({ space: 0 }) {
+                  SettingsSubCard({
+                    subId: s.id,
+                    name: s.name,
+                    provider: s.provider,
+                    baseUrl: s.base_url,
+                    model: s.model,
+                    apiKey: s.api_key,
+                    isOn: isSubscriptionEnabled(s),
+                    isDefault: s.active === true,
+                    modelCount: countModelsForSub(this.entries, s.id),
+                    busy: this.busy === s.id,
+                    embedded: true,
+                    theme: this.theme,
+                    onToggle: (subId: string, next: boolean) => {
+                      void this.toggleEnabled(subId, next);
+                    },
+                    onSetDefault: (subId: string) => {
+                      void this.makeDefault(subId);
+                    },
+                  })
+                  Divider()
+                    .strokeWidth(STROKE_HAIRLINE)
+                    .color(hairlineOf(this.pal()))
+                    .padding({ left: SP_4, right: SP_4 })
+                  // ⛔ 导航**不复用整卡点击**：卡内已有开关/「设为默认」两处手势，父级 onClick 会和它们
+                  //    抢事件（点了开关顺手跳走）。改为卡内底部一条**显式**「管理」动作条（命中区 44）。
+                  Row({ space: SP_1 }) {
+                    Text(i18nT('凭据与模型列表'))
+                      .fontSize(FS_CAPTION)
+                      .fontColor(this.ink('muted'))
+                    Blank().layoutWeight(1)
+                    Text(i18nT('管理'))
+                      .fontSize(FS_CAPTION)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.ink('accentSoft'))
+                    SymbolGlyph($r('sys.symbol.chevron_right'))
+                      .fontSize(12)
+                      .fontColor([this.ink('accentSoft')])
+                  }
+                  .width('100%')
+                  .constraintSize({ minHeight: HIT_TARGET_MIN })
+                  .alignItems(VerticalAlign.Center)
+                  .padding({ left: SP_4, right: SP_4 })
+                  .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                  .onClick(() => {
+                    this.openDetail(s.id);
+                  })
+                }
+                .width('100%')
+                .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+                .borderRadius(RADIUS_CARD)
+                .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
+              }, (s: SubscriptionRow) => `sub|${s.id}|${s.active === true ? 'd' : '-'}|${s.enabled === true ? 'on' : 'off'}|${countModelsForSub(this.entries, s.id)}`)
             }
             .width('100%')
-          }, (s: SubscriptionRow) => `sub|${s.id}|${s.active === true ? 'd' : '-'}|${s.enabled === true ? 'on' : 'off'}|${countModelsForSub(this.entries, s.id)}`)
+          }
         }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
-      .padding({ bottom: SP_4 })
+      .padding({ bottom: SP_5 })
     }
     .width('100%')
     .layoutWeight(1)
     .edgeEffect(EdgeEffect.Spring)
-    .scrollBar(BarState.Auto)
+    .scrollBar(BarState.Off)
     .align(Alignment.Top)
   }
 
@@ -1217,83 +1382,146 @@ export struct SettingsLlm {
   DetailPage() {
     Scroll() {
       Column({ space: SP_3 }) {
+        if (this.notice.length > 0) {
+          Row({ space: SP_2 }) {
+            SymbolGlyph($r('sys.symbol.checkmark'))
+              .fontSize(13)
+              .fontColor([this.ink('success')])
+            Text(this.notice)
+              .fontSize(FS_CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.ink('success'))
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .width('100%')
+          .padding({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_2 })
+          .backgroundColor(withAlpha(this.pal().success, 0.14))
+          .borderRadius(R_LG)
+          .alignItems(VerticalAlign.Center)
+        }
+
         if (this.detailSub() !== undefined) {
-          Column({ space: SP_2 }) {
-            // 凭据卡
-            Column({ space: SP_2 }) {
+          Column({ space: SP_3 }) {
+            // 凭据概览卡
+            Column({ space: SP_3 }) {
               Row({ space: SP_2 }) {
                 Text(this.providerLabel(this.detailRow().provider))
                   .fontSize(FS_CAPTION)
+                  .fontWeight(FontWeight.Medium)
                   .fontColor(this.pal().onAccent)
-                  .padding({ left: SP_2, right: SP_2, top: 1, bottom: 1 })
+                  .padding({ left: SP_2, right: SP_2, top: 3, bottom: 3 })
                   .backgroundColor(this.pal().accent)
-                  .borderRadius(R_MD)
+                  .borderRadius(RADIUS_CHIP)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .constraintSize({ maxWidth: '100%' })
-                Text(isSubscriptionEnabled(this.detailRow()) ? i18nT('已启用') : i18nT('禁用'))
-                  .fontSize(FS_CAPTION)
-                  .fontColor(isSubscriptionEnabled(this.detailRow())
-                    ? this.ink('success') : this.ink('muted'))
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .constraintSize({ maxWidth: '100%' })
+                Row({ space: 5 }) {
+                  Row()
+                    .width(6).height(6).borderRadius(3)
+                    .backgroundColor(isSubscriptionEnabled(this.detailRow())
+                      ? this.ink('success') : this.ink('muted'))
+                  Text(isSubscriptionEnabled(this.detailRow()) ? i18nT('已启用') : i18nT('禁用'))
+                    .fontSize(FS_CAPTION)
+                    .fontColor(isSubscriptionEnabled(this.detailRow())
+                      ? this.ink('success') : this.ink('muted'))
+                    .maxLines(1)
+                }
+                .padding({ left: SP_2, right: SP_2, top: 3, bottom: 3 })
+                .backgroundColor(isSubscriptionEnabled(this.detailRow())
+                  ? withAlpha(this.pal().success, 0.14) : this.pal().surfaceAlt)
+                .borderRadius(RADIUS_CHIP)
                 Blank().layoutWeight(1)
                 if (this.detailRow().active === true) {
                   Text(i18nT('当前'))
                     .fontSize(FS_CAPTION)
-                    .fontColor(this.ink('accentSoft'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.pal().accentText)
+                    .padding({ left: SP_2, right: SP_2, top: 3, bottom: 3 })
+                    .backgroundColor(this.pal().accentDeep)
+                    .borderRadius(RADIUS_CHIP)
                 }
               }
               .width('100%')
+              .alignItems(VerticalAlign.Center)
 
-              Text(this.detailRow().base_url)
-                .fontSize(FS_CAPTION)
-                .fontFamily('monospace')
-                .fontColor(this.ink('secondary'))
-                .maxLines(2)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%')
-              Text(`API Key ${this.detailRow().api_key !== undefined
-                && this.detailRow().api_key !== null
-                && this.detailRow().api_key.length > 0
-                ? this.detailRow().api_key : '—'}`)
-                .fontSize(FS_CAPTION)
-                .fontFamily('monospace')
-                .fontColor(this.ink('muted'))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%')
-                .constraintSize({ maxWidth: '100%' })
-              Text(`${i18nT('默认模型')} ${this.detailRow().model !== undefined
-                && this.detailRow().model !== null
-                && this.detailRow().model.length > 0
-                ? this.detailRow().model : '—'}`)
-                .fontSize(FS_CAPTION)
-                .fontFamily('monospace')
-                .fontColor(this.ink('muted'))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%')
-                .constraintSize({ maxWidth: '100%' })
+              Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal()))
+
+              Column({ space: SP_2 }) {
+                Text(this.detailRow().base_url)
+                  .fontSize(FS_CAPTION)
+                  .fontFamily('monospace')
+                  .fontColor(this.ink('primary'))
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+                Text(`API Key ${this.detailRow().api_key !== undefined
+                  && this.detailRow().api_key !== null
+                  && this.detailRow().api_key.length > 0
+                  ? this.detailRow().api_key : '—'}`)
+                  .fontSize(FS_CAPTION)
+                  .fontFamily('monospace')
+                  .fontColor(this.ink('muted'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+                  .constraintSize({ maxWidth: '100%' })
+                Text(`${i18nT('默认模型')} ${this.detailRow().model !== undefined
+                  && this.detailRow().model !== null
+                  && this.detailRow().model.length > 0
+                  ? this.detailRow().model : '—'}`)
+                  .fontSize(FS_CAPTION)
+                  .fontFamily('monospace')
+                  .fontColor(this.ink('secondary'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+                  .constraintSize({ maxWidth: '100%' })
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
             }
             .width('100%')
             .padding(SP_4)
-            .backgroundColor(this.pal().surface)
-            .borderRadius(R_XL)
-            .border({ width: 1, color: this.pal().border })
+            .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+            .borderRadius(RADIUS_CARD)
+            .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
             .alignItems(HorizontalAlign.Start)
 
-            // 模型区
+            // 模型区：标题 + 刷新模型 + 添加模型
             Column({ space: SP_2 }) {
               Row({ space: SP_2 }) {
                 Text(`${i18nT('模型')} · ${this.detailModels().length}`)
                   .fontSize(FS_CAPTION)
+                  .fontWeight(FontWeight.Medium)
                   .fontColor(this.ink('muted'))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .constraintSize({ maxWidth: '100%' })
                   .layoutWeight(1)
+
+                // 详情页直达「刷新模型」
+                Row({ space: 4 }) {
+                  if (this.refreshingModels) {
+                    LoadingProgress().width(13).height(13).color(this.ink('accentSoft'))
+                  } else {
+                    SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+                      .fontSize(13)
+                      .fontColor([this.ink('accentSoft')])
+                  }
+                  Text(this.refreshingModels ? i18nT('刷新中…') : i18nT('刷新'))
+                    .fontSize(FS_CAPTION)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.ink('accentSoft'))
+                }
+                .constraintSize({ minHeight: HIT_TARGET_MIN })
+                .padding({ left: SP_2, right: SP_2 })
+                .alignItems(VerticalAlign.Center)
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                .onClick(() => {
+                  void this.refreshModels();
+                })
+
                 if (!isSystemSubscription(this.detailRow())) {
                   SettingsButton({
                     label: this.addModelOpen ? '收起' : '添加模型',
@@ -1313,13 +1541,14 @@ export struct SettingsLlm {
                 Row({ space: SP_2 }) {
                   TextInput({ text: this.modelDraft, placeholder: i18nT('模型名，如 gpt-5.2-turbo') })
                     .layoutWeight(1)
-                    .height(36)
+                    .height(40)
                     .fontSize(FS_CAPTION)
                     .fontColor(this.ink('primary'))
                     .placeholderColor(this.ink('muted'))
-                    .backgroundColor(this.pal().surfaceAlt)
-                    .borderRadius(R_LG)
-                    .border({ width: 1, color: this.pal().border })
+                    .backgroundColor(surfaceFillOf(this.pal(), 'surface.input'))
+                    .borderRadius(RADIUS_PILL)
+                    .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
+                    .padding({ left: SP_3, right: SP_3 })
                     .onChange((v: string) => {
                       this.modelDraft = v;
                     })
@@ -1342,56 +1571,72 @@ export struct SettingsLlm {
                   .fontSize(FS_CAPTION)
                   .fontColor(this.ink('muted'))
                   .width('100%')
+                  .padding({ top: SP_2, bottom: SP_2 })
               } else {
-                ForEach(this.detailModels(), (e: ModelEntryRow) => {
+                ForEach(this.detailModels(), (e: ModelEntryRow, mIdx: number) => {
                   Column({ space: SP_1 }) {
+                    if (mIdx > 0) {
+                      Divider()
+                        .strokeWidth(STROKE_HAIRLINE)
+                        .color(hairlineOf(this.pal()))
+                    }
                     Row({ space: SP_2 }) {
-                      // 状态点
                       Row()
                         .width(7).height(7).borderRadius(3.5)
                         .backgroundColor(isModelDisabled(e.status) ? this.ink('muted') : this.ink('success'))
                       Text(e.model)
-                        .fontSize(FS_CAPTION)
+                        .fontSize(FS_BODY)
+                        .fontWeight(FontWeight.Medium)
                         .fontFamily('monospace')
                         .fontColor(isModelDisabled(e.status) ? this.ink('muted') : this.ink('primary'))
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                         .layoutWeight(1)
-                      Text('⋯')
-                        .fontSize(FS_BODY)
-                        .fontColor(this.ink('secondary'))
-                        .width(HIT_TARGET_MIN)
-                        .height(HIT_TARGET_MIN)
-                        .textAlign(TextAlign.Center)
-                        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-                        .accessibilityText(i18nT('模型操作'))
-                        .onClick(() => {
-                          const k: string = this.modelKey(this.detailId, e.model);
-                          this.modelMenuKey = this.modelMenuKey === k ? '' : k;
-                        })
+                      Stack({ alignContent: Alignment.Center }) {
+                        SymbolGlyph($r('sys.symbol.ellipsis_circle'))
+                          .fontSize(18)
+                          .fontColor([this.modelMenuKey === this.modelKey(this.detailId, e.model)
+                            ? this.ink('accentSoft') : this.ink('secondary')])
+                      }
+                      .width(HIT_TARGET_MIN)
+                      .height(HIT_TARGET_MIN)
+                      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                      .accessibilityText(i18nT('模型操作'))
+                      .onClick(() => {
+                        const k: string = this.modelKey(this.detailId, e.model);
+                        this.modelMenuKey = this.modelMenuKey === k ? '' : k;
+                      })
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)
 
-                    // 徽章行（vision / ctx / out）—— web 详情页同款信息密度
+                    // 徽章行（vision / ctx / out / status）
                     Row({ space: SP_1 }) {
                       if (this.modelHasVision(e.model)) {
-                        // ⛔ 只用字形（`视觉` 一词在 i18n 表里没有独立词条；详情页信息密度已够）
                         Text('👁')
                           .fontSize(FS_CAPTION)
                           .fontColor(this.ink('accentSoft'))
+                          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                          .backgroundColor(withAlpha(this.pal().accent, 0.14))
+                          .borderRadius(RADIUS_CHIP)
                       }
                       if (this.modelCtxText(e.model).length > 0) {
                         Text(this.modelCtxText(e.model))
                           .fontSize(FS_CAPTION)
                           .fontFamily('monospace')
-                          .fontColor(this.ink('muted'))
+                          .fontColor(this.ink('secondary'))
+                          .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                          .backgroundColor(this.pal().surfaceAlt)
+                          .borderRadius(RADIUS_CHIP)
                       }
                       if (this.modelOutText(e.model).length > 0) {
                         Text(this.modelOutText(e.model))
                           .fontSize(FS_CAPTION)
                           .fontFamily('monospace')
-                          .fontColor(this.ink('muted'))
+                          .fontColor(this.ink('secondary'))
+                          .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                          .backgroundColor(this.pal().surfaceAlt)
+                          .borderRadius(RADIUS_CHIP)
                       }
                       Text(modelStatusLabel(e.status))
                         .fontSize(FS_CAPTION)
@@ -1399,8 +1644,9 @@ export struct SettingsLlm {
                         .animation(animBase())
                     }
                     .width('100%')
+                    .padding({ left: 15, bottom: SP_1 })
 
-                    // 「⋯」行内菜单：配置 / 启停 / 删除（一屏只露这一组的当前项，点开才出现）
+                    // 「⋯」行内菜单：配置 / 启停 / 删除
                     if (this.modelMenuKey === this.modelKey(this.detailId, e.model)) {
                       Row({ space: SP_2 }) {
                         SettingsButton({
@@ -1434,20 +1680,21 @@ export struct SettingsLlm {
                         })
                       }
                       .width('100%')
+                      .padding({ left: 15, bottom: SP_2 })
                       .alignItems(VerticalAlign.Center)
                     }
                   }
                   .width('100%')
-                  .padding({ top: SP_2, bottom: SP_2 })
+                  .padding({ top: SP_1, bottom: SP_1 })
                   .alignItems(HorizontalAlign.Start)
                 }, (e: ModelEntryRow) => `dm|${this.detailId}|${e.model}|${e.status !== undefined ? e.status : ''}|${this.modelMenuKey === this.modelKey(this.detailId, e.model) ? 'M' : '-'}`)
               }
             }
             .width('100%')
             .padding(SP_4)
-            .backgroundColor(this.pal().surface)
-            .borderRadius(R_XL)
-            .border({ width: 1, color: this.pal().border })
+            .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+            .borderRadius(RADIUS_CARD)
+            .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
             .alignItems(HorizontalAlign.Start)
 
             // 底部：设为默认 / 编辑 / 删除（非系统订阅）
@@ -1473,6 +1720,7 @@ export struct SettingsLlm {
                     }
                   },
                 })
+                Blank().layoutWeight(1)
                 SettingsButton({
                   label: this.deleteId === this.detailId ? '确认删除' : '删除订阅',
                   kind: 'danger',
@@ -1501,12 +1749,12 @@ export struct SettingsLlm {
         }
       }
       .width('100%')
-      .padding({ bottom: SP_4 })
+      .padding({ bottom: SP_5 })
     }
     .width('100%')
     .layoutWeight(1)
     .edgeEffect(EdgeEffect.Spring)
-    .scrollBar(BarState.Auto)
+    .scrollBar(BarState.Off)
     .align(Alignment.Top)
   }
 
@@ -1523,100 +1771,119 @@ export struct SettingsLlm {
 
         TextInput({ text: this.tierQuery, placeholder: i18nT('搜索模型 / 订阅') })
           .width('100%')
-          .height(36)
+          .height(40)
           .fontSize(FS_CAPTION)
           .fontColor(this.ink('primary'))
           .placeholderColor(this.ink('muted'))
-          .backgroundColor(this.pal().surfaceAlt)
-          .borderRadius(R_LG)
-          .border({ width: 1, color: this.pal().border })
+          .backgroundColor(surfaceFillOf(this.pal(), 'surface.input'))
+          .borderRadius(RADIUS_PILL)
+          .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
+          .padding({ left: SP_4, right: SP_4 })
           .onChange((v: string) => {
             this.tierQuery = v;
           })
 
-        // 清除项（web 的空值语义）
-        Row({ space: SP_2 }) {
-          Text(i18nT('默认'))
-            .fontSize(FS_CAPTION)
-            .fontColor(this.ink('secondary'))
-            .layoutWeight(1)
-          if (this.tierRaw(this.pickTier).length === 0) {
-            Text(i18nT('当前'))
+        // 选项统一收入圆角分组卡
+        Column({ space: 0 }) {
+          // 清除项（web 的空值语义）
+          Row({ space: SP_2 }) {
+            Text(i18nT('默认'))
+              .fontSize(FS_BODY)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.ink('secondary'))
+              .layoutWeight(1)
+            if (this.tierRaw(this.pickTier).length === 0) {
+              Text(i18nT('当前'))
+                .fontSize(FS_CAPTION)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.pal().accentText)
+                .padding({ left: SP_2, right: SP_2, top: 2, bottom: 2 })
+                .backgroundColor(this.pal().accentDeep)
+                .borderRadius(RADIUS_CHIP)
+            }
+          }
+          .width('100%')
+          .constraintSize({ minHeight: HIT_TARGET_MIN })
+          .padding({ left: SP_4, right: SP_4 })
+          .alignItems(VerticalAlign.Center)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .onClick(() => {
+            // ⛔ 不做 `if (!this.tierBusy)` 纯守卫（`interactive_feedback` 判据：纯守卫 = 死区）——
+            //    `clearTier → setTierValue` 内部已有 tierBusy 闸门，重复守卫只会让点击"静默无效"。
+            void this.clearTier(this.pickTier);
+          })
+
+          if (this.pickerEntries().length === 0) {
+            Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal()))
+            Text(i18nT('没有匹配的模型'))
               .fontSize(FS_CAPTION)
-              .fontColor(this.ink('accentSoft'))
+              .fontColor(this.ink('muted'))
+              .width('100%')
+              .padding(SP_4)
+              .textAlign(TextAlign.Center)
+          } else {
+            ForEach(this.pickerEntries(), (e: ModelEntryRow) => {
+              Column({ space: 0 }) {
+                Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal())).padding({ left: SP_4 })
+                Row({ space: SP_2 }) {
+                  Column({ space: 2 }) {
+                    Text(e.model)
+                      .fontSize(FS_BODY)
+                      .fontFamily('monospace')
+                      .fontColor(this.ink('primary'))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                    Text(e.sub_name !== undefined && e.sub_name !== null ? e.sub_name : '')
+                      .fontSize(FS_CAPTION)
+                      .fontColor(this.ink('muted'))
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  if (isTierEntryCurrent(this.tierRaw(this.pickTier), e)) {
+                    Text(i18nT('当前'))
+                      .fontSize(FS_CAPTION)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.pal().onAccent)
+                      .padding({ left: SP_2, right: SP_2, top: 2, bottom: 2 })
+                      .backgroundColor(this.pal().accent)
+                      .borderRadius(RADIUS_CHIP)
+                  }
+                }
+                .width('100%')
+                .constraintSize({ minHeight: HIT_TARGET_MIN })
+                .padding({ left: SP_4, right: SP_4, top: SP_2, bottom: SP_2 })
+                .alignItems(VerticalAlign.Center)
+                .opacity(this.tierBusy ? 0.5 : 1)
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                .onClick(() => {
+                  void this.setTierValue(this.pickTier, e.sub_id !== undefined ? e.sub_id : '', e.model);
+                })
+              }
+              .width('100%')
+            }, (e: ModelEntryRow) => `tp|${this.pickTier}|${e.sub_id !== undefined ? e.sub_id : ''}|${e.model}`)
           }
         }
         .width('100%')
-        .constraintSize({ minHeight: HIT_TARGET_MIN })
-        .alignItems(VerticalAlign.Center)
-        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-        .onClick(() => {
-          // ⛔ 不做 `if (!this.tierBusy)` 纯守卫（`interactive_feedback` 判据：纯守卫 = 死区）——
-          //    `clearTier → setTierValue` 内部已有 tierBusy 闸门，重复守卫只会让点击"静默无效"。
-          void this.clearTier(this.pickTier);
-        })
-
-        Divider().strokeWidth(1).color(this.pal().border)
-
-        if (this.pickerEntries().length === 0) {
-          Text(i18nT('没有匹配的模型'))
-            .fontSize(FS_CAPTION)
-            .fontColor(this.ink('muted'))
-            .width('100%')
-            .padding(SP_4)
-            .textAlign(TextAlign.Center)
-        } else {
-          ForEach(this.pickerEntries(), (e: ModelEntryRow) => {
-            Row({ space: SP_2 }) {
-              Column({ space: 2 }) {
-                Text(e.model)
-                  .fontSize(FS_CAPTION)
-                  .fontFamily('monospace')
-                  .fontColor(this.ink('primary'))
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .width('100%')
-                Text(e.sub_name !== undefined && e.sub_name !== null ? e.sub_name : '')
-                  .fontSize(FS_CAPTION)
-                  .fontColor(this.ink('muted'))
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .width('100%')
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-
-              if (isTierEntryCurrent(this.tierRaw(this.pickTier), e)) {
-                Text(i18nT('当前'))
-                  .fontSize(FS_CAPTION)
-                  .fontColor(this.pal().onAccent)
-                  .padding({ left: SP_2, right: SP_2, top: 1, bottom: 1 })
-                  .backgroundColor(this.pal().accent)
-                  .borderRadius(R_LG)
-              }
-            }
-            .width('100%')
-            .constraintSize({ minHeight: HIT_TARGET_MIN })
-            .alignItems(VerticalAlign.Center)
-            .opacity(this.tierBusy ? 0.5 : 1)
-            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-            .onClick(() => {
-              void this.setTierValue(this.pickTier, e.sub_id !== undefined ? e.sub_id : '', e.model);
-            })
-          }, (e: ModelEntryRow) => `tp|${this.pickTier}|${e.sub_id !== undefined ? e.sub_id : ''}|${e.model}`)
-        }
+        .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+        .borderRadius(RADIUS_CARD)
+        .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
 
         if (this.error.length > 0) {
           SettingsErrorBar({ message: this.error, theme: this.theme })
         }
       }
       .width('100%')
-      .padding({ bottom: SP_4 })
+      .padding({ bottom: SP_5 })
     }
     .width('100%')
     .layoutWeight(1)
     .edgeEffect(EdgeEffect.Spring)
-    .scrollBar(BarState.Auto)
+    .scrollBar(BarState.Off)
     .align(Alignment.Top)
   }
 
@@ -1876,7 +2143,7 @@ export struct SettingsLlm {
         .width('100%')
         .layoutWeight(1)
         .edgeEffect(EdgeEffect.Spring)
-        .scrollBar(BarState.Auto)
+        .scrollBar(BarState.Off)
         .align(Alignment.Top)
       } else if (this.page === PAGE_MODEL) {
         Scroll() {
@@ -1889,13 +2156,13 @@ export struct SettingsLlm {
         .width('100%')
         .layoutWeight(1)
         .edgeEffect(EdgeEffect.Spring)
-        .scrollBar(BarState.Auto)
+        .scrollBar(BarState.Off)
         .align(Alignment.Top)
       }
     }
     .width('100%')
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Start)
-    .padding({ left: SP_5, right: SP_5, top: SP_4, bottom: SP_4 })
+    .padding({ left: SP_4, right: SP_4, top: SP_2, bottom: SP_4 })
   }
 }

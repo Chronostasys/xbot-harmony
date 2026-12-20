@@ -102,89 +102,104 @@ export struct SettingsAccount {
           .borderRadius(R_MD)
       }
 
-      Column({ space: SP_3 }) {
-        Row({ space: SP_2 }) {
-          Text(i18nT('账号'))
-            .fontSize(FS_CAPTION)
-            .fontColor(this.secondaryText())
+      // Apple 风格账号资料卡（柔彩圆形头像 + 用户名 + 在线状态）
+      Row({ space: SP_3 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph($r('sys.symbol.person_2'))
+            .fontSize(20)
+            .fontColor([this.pal().accentText])
+        }
+        .width(44).height(44)
+        .borderRadius(22)
+        .backgroundColor(this.pal().accentDeep)
+
+        Column({ space: 2 }) {
           Text(accountDisplayName(this.username))
             .fontSize(FS_BODY)
+            .fontWeight(FontWeight.Medium)
             .fontColor(this.pal().textPrimary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        if (this.confirming) {
-          Column({ space: SP_2 }) {
-            Text(i18nT('确认退出登录？退出后需要重新输入账号密码。'))
-              .fontSize(FS_CAPTION)
-              .fontColor(this.secondaryText())
-              .width('100%')
-            Row({ space: SP_2 }) {
-              Blank()
-              SettingsButton({
-                label: '取消',
-                kind: 'secondary',
-                theme: this.theme,
-                onTap: () => {
-                  this.confirming = false;
-                },
-              })
-              SettingsButton({
-                label: this.busy ? '退出中…' : '确认退出',
-                kind: 'danger',
-                busy: this.busy,
-                theme: this.theme,
-                onTap: () => {
-                  void this.doLogout();
-                },
-              })
-            }
             .width('100%')
-          }
-          .width('100%')
-          .padding(SP_3)
-          .backgroundColor(this.pal().surfaceAlt)
-          .borderRadius(R_LG)
-          .border({ width: 1, color: this.pal().border })
-        } else {
-          Row() {
-            Blank()
-            Text(i18nT('退出登录'))
-              .constraintSize({ minHeight: HIT_TARGET_MIN })
-              .fontSize(FS_CAPTION)
-              .fontColor(this.pal().dangerText)
-              .padding({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_2 })
-              .backgroundColor(this.pal().surfaceAlt)
-              .borderRadius(R_LG)
-              .border({ width: 1, color: this.pal().borderStrong })
-              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-              .onClick(() => {
-                this.confirming = true;
-              })
-          }
-          .width('100%')
+          Text(i18nT('当前已登录服务端'))
+            .fontSize(FS_CAPTION)
+            .fontColor(this.secondaryText())
+            .width('100%')
         }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
       .padding(SP_4)
       .backgroundColor(this.pal().surface)
       .borderRadius(R_XL)
       .border({ width: 1, color: this.pal().border })
+      .alignItems(VerticalAlign.Center)
+
+      // 独立破坏性操作卡（居中「退出登录」+ 两步确认）
+      if (this.confirming) {
+        Column({ space: SP_3 }) {
+          Text(i18nT('确认退出登录？退出后需要重新输入账号密码。'))
+            .fontSize(FS_CAPTION)
+            .fontColor(this.secondaryText())
+            .width('100%')
+          Row({ space: SP_2 }) {
+            Blank()
+            SettingsButton({
+              label: '取消',
+              kind: 'secondary',
+              theme: this.theme,
+              onTap: () => {
+                this.confirming = false;
+              },
+            })
+            SettingsButton({
+              label: this.busy ? '退出中…' : '确认退出',
+              kind: 'danger',
+              busy: this.busy,
+              theme: this.theme,
+              onTap: () => {
+                void this.doLogout();
+              },
+            })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding(SP_4)
+        .backgroundColor(this.pal().surface)
+        .borderRadius(R_XL)
+        .border({ width: 1, color: this.pal().border })
+      } else {
+        Row() {
+          Text(i18nT('退出登录'))
+            .fontSize(FS_BODY)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.pal().dangerText)
+        }
+        .width('100%')
+        .constraintSize({ minHeight: HIT_TARGET_MIN + 4 })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .backgroundColor(this.pal().surface)
+        .borderRadius(R_XL)
+        .border({ width: 1, color: this.pal().border })
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+        .onClick(() => {
+          this.confirming = true;
+        })
+      }
 
       Blank()
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
-      .padding({ left: SP_5, right: SP_5, top: SP_4, bottom: SP_4 })
+      .padding({ left: SP_4, right: SP_4, top: SP_2, bottom: SP_4 })
     }
     .width('100%')
     .layoutWeight(1)
     .edgeEffect(EdgeEffect.Spring)
-    .scrollBar(BarState.Auto)
+    .scrollBar(BarState.Off)
     .align(Alignment.Top)
   }
 }

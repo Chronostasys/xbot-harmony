@@ -143,3 +143,82 @@ export function catchUpTicks(gap: number): number {
   }
   return t;
 }
+
+// ── V6 Web 对齐：30fps 丝滑连续指数滑行打字机 + AGY 逐字墨迹溶入 ──
+/** 30fps 渲染拍长（ms；HarmonyOS ArkUI 稳定零掉帧，杜绝 60Hz Markdown 全重建卡顿）。 */
+export const GLIDE_TICK_MS: number = 33;
+/** 连续指数衰减速率（1/s；与 fast SSE 维持 ~10-20 字柔和缓冲，逐字平滑浮现而非整块跳出）。 */
+export const GLIDE_DECAY_PER_SEC: number = 6.0;
+/** 平滑保底滑行速度（码点/秒；短尾像液态墨迹逐字流淌，肉眼清晰可见每一字淡入）。 */
+export const GLIDE_MIN_CHARS_PER_SEC: number = 24;
+/** CJK 温和速度系数（不跳帧，中文节奏优雅自然）。 */
+export const GLIDE_CJK_PACE: number = 0.78;
+/** 单帧最大时间步长（秒），防后台切回突变。 */
+export const GLIDE_MAX_DT_SEC: number = 0.06;
+/** AGY 液态墨迹尾羽收尾溶入时长（ms；对齐 web v4-tw-ink-in 360ms）。 */
+export const FADE_SETTLE_MS: number = 360;
+
+/**
+ * 工具 `generating` 字符数的连续数字滚动步进（30fps，纯逻辑可单测）：
+ * 即使 SSE/投递以 50~100ms 分批跳变（如 0 → 120 → 340），屏幕数字也丝滑滚动追赶，
+ * 避免“数字冻结/工具突然出现”。
+ */
+export function advanceGenChars(visible: number, target: number, dtSec: number): number {
+  if (target <= 0) {
+    return 0;
+  }
+  if (visible >= target) {
+    return target;
+  }
+  const dt: number = Math.min(Math.max(dtSec, 0.008), GLIDE_MAX_DT_SEC);
+  const gap: number = target - visible;
+  // 指数追赶 + 最小步进：0.25s 内自然追平，期间每帧数字清晰递增
+  const expStep: number = gap * (1 - Math.exp(-10.0 * dt));
+  const minStep: number = Math.max(1, Math.round(140 * dt));
+  const step: number = Math.max(1, Math.round(Math.max(expStep, Math.min(gap, minStep))));
+  const next: number = visible + step;
+  return next >= target ? target : next;
+}
+
+/** 单拍连续滑行结果（纯值对象，供离线单测）。 */
+export class GlideStep {
+  visible: number = 0;
+  carry: number = 0;
+  constructor(visible: number, carry: number) {
+    this.visible = visible;
+    this.carry = carry;
+  }
+}
+
+/**
+ * 连续指数滑行一步（逐公式对齐 `web/src/hooks/useTypewriter.ts`）：
+ *   `expStep = gap * (1 - exp(-DECAY_PER_SEC * dt))`
+ *   `minStep = MIN_GLIDE_CHARS_PER_SEC * dt * (nextIsCJK ? CJK_PACE : 1)`
+ *   带小数累积器 `carry`，保证任意帧率与 CJK 下都顺滑不跳帧。
+ */
+export function advanceGlide(
+  visible: number,
+  target: number,
+  carry: number,
+  dtSec: number,
+  nextIsCJK: boolean,
+): GlideStep {
+  if (visible >= target) {
+    return new GlideStep(target, 0);
+  }
+  const dt: number = Math.min(Math.max(dtSec, 0.004), GLIDE_MAX_DT_SEC);
+  const gap: number = target - visible;
+  const pace: number = nextIsCJK ? GLIDE_CJK_PACE : 1.0;
+  const expStep: number = gap * (1 - Math.exp(-GLIDE_DECAY_PER_SEC * dt)) * pace;
+  const minStep: number = GLIDE_MIN_CHARS_PER_SEC * dt * pace;
+  const total: number = carry + Math.max(expStep, minStep);
+  const whole: number = Math.floor(total);
+  if (whole <= 0) {
+    return new GlideStep(visible, total);
+  }
+  const nextVis: number = visible + whole;
+  if (nextVis >= target) {
+    return new GlideStep(target, 0);
+  }
+  return new GlideStep(nextVis, total - whole);
+}

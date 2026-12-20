@@ -59,6 +59,39 @@ export function usageText(u: TokenUsage | undefined): string {
 }
 
 /**
+ * 紧凑状态条专用用量文案（最多 1 位小数，如 `295.2K/1000K · 29.5%`），
+ * 避免 `29.524%` 三位小数在窄屏状态条挤掉工作目录名。
+ */
+export function compactUsageText(u: TokenUsage | undefined): string {
+  if (u === undefined || u.available !== true) {
+    return '';
+  }
+  const max: number = u.max_context_tokens !== undefined ? u.max_context_tokens : 0;
+  const used: number = u.prompt_tokens !== undefined ? u.prompt_tokens : 0;
+  if (max <= 0) {
+    return '';
+  }
+  const pct: number = u.usage_percent !== undefined ? u.usage_percent : used * 100 / max;
+  const rounded: number = Math.round(pct * 10) / 10;
+  return `${humanTokens(used)}/${humanTokens(max)} (${rounded}%)`;
+}
+
+/** 路径紧凑展示：只保留末尾项目目录名（或两级路径），避免 `/Users/bobli/...` 被截断成 `/...`。 */
+export function shortCwdText(cwd: string): string {
+  const raw: string = cwd.trim();
+  if (raw.length === 0) {
+    return '';
+  }
+  const clean: string = raw.length > 1 && raw.endsWith('/') ? raw.slice(0, raw.length - 1) : raw;
+  const parts: string[] = clean.split('/');
+  if (parts.length <= 2) {
+    return clean;
+  }
+  const last: string = parts[parts.length - 1];
+  return last.length > 0 ? last : clean;
+}
+
+/**
  * todos 进度：`3/7`（无 todo 返回空串）。
  * ⛔ 判据**只认 `done`**（服务端词汇，`tools/todo.go:15`）—— 走 `todoStatusKind` 单一口径。
  *    绝不用 truthy 判 status（web `useTodos.ts:37-39` 的 in-flight P0：`'pending'` 也是 truthy）。

@@ -1149,6 +1149,7 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
               iter: evIter,
               content: t0.phase.payload.content,
               iterations: t0.phase.payload.iterations,
+              compactions: t0.phase.payload.compactions,
             }
             const turns = new Map(s.turns)
             turns.set(target, { ...t0, phase: { kind: "live", data: live } })
@@ -1177,6 +1178,7 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
               reasoning: ev.reasoning ?? t0.phase.data.reasoning,
               streaming: true,
               iterations: t0.phase.data.iterations,
+              compactions: t0.phase.data.compactions,
             }
             const turns = new Map(s.turns)
             turns.set(target, { ...t0, phase: { kind: 'live', data: live } })
@@ -1275,6 +1277,7 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
             : committedNow ? '' : (ev.reasoning ?? prev.reasoning),
         // I4：append-only 合并（dedup by iteration#，同号权威覆盖）
         iterations: merged,
+        compactions: mergeCompactions(prev.compactions, ev.compactions),
         // ⛔ 已渲染的工具绝不消失（线性一致性，用户 2026-09-18 P0）：
         // 边界事件（迭代推进/commit）常常不带上一迭代的 iteration_history 与
         // active_tools ⇒ 整表替换会让刚跑完的工具「消失到下一个带 iterationsDelta
@@ -1410,6 +1413,7 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
               content: committedPayload !== null ? committedPayload.content : (frozenData?.content ?? ''),
               reasoning: committedPayload !== null ? '' : (frozenData?.reasoning ?? ''),
               iterations: its,
+              compactions: committedPayload !== null ? committedPayload.compactions : frozenData?.compactions,
             }
             const turns = new Map(s.turns)
             turns.set(target, { ...t0, phase: { kind: 'live', data: live } })
@@ -1748,7 +1752,7 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
 
       let payload
       if (finalText !== null && finalText !== '') {
-        payload = commitViaText(finalText, iterationsWithLive)
+        payload = commitViaText(finalText, iterationsWithLive, live.compactions, live.regionsBefore)
       } else {
         // 空 finalText（WaitingUser 的空 text 信封）与 cancel（null）同语义：走
         // fold 提交 —— via:'text' 的不变式要求顶层 content 非空，空串提交会被
@@ -1772,7 +1776,7 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
           //    重载，而不是把短窗口当最终形态。
           return withLiveAhead({ ...s, turns: frozenTurns, activeTurn }, target, live)
         }
-        payload = commitViaFold(nonEmptyIts, live.content, 0, undefined, live.regionsBefore)
+        payload = commitViaFold(nonEmptyIts, live.content, 0, live.compactions, live.regionsBefore)
       }
 
       const turns = new Map(s.turns)
@@ -2614,6 +2618,33 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
       return { ...s, pendingUsers }
     }
 
+    // ── turn_compacted：turn 内实时压缩边界事件（live/frozen/committed） ──
+    case 'turn_compacted': {
+      const target = ev.turnID !== null ? ev.turnID : s.activeTurn
+      if (target === null) return s
+      if (!s.turns.has(target)) {
+        if (s.activeTurn !== null) return s
+        s = lazyAdoptLive(s, target)
+      }
+      const t = s.turns.get(target)
+      if (!t) return s
+      if (t.phase.kind === 'committed') {
+        const merged = mergeCompactions(t.phase.payload.compactions, [ev.compaction])
+        if (merged === t.phase.payload.compactions) return s
+        const payload = { ...t.phase.payload, compactions: merged } as typeof t.phase.payload
+        const turns = new Map(s.turns)
+        turns.set(target, { ...t, phase: { kind: 'committed', payload } })
+        return { ...s, turns }
+      }
+      const merged = mergeCompactions(t.phase.data.compactions, [ev.compaction])
+      if (merged === t.phase.data.compactions) return s
+      return withTurn(s, target, (tt) =>
+        tt.phase.kind === 'committed'
+          ? tt
+          : { ...tt, phase: { kind: tt.phase.kind, data: { ...tt.phase.data, compactions: merged } } },
+      )
+    }
+
     // ── queue_state：全量替换排队消息快照（Staging Tray 数据源） ──
     case 'queue_state': {
       return { ...s, queue: ev.queue }
@@ -2780,8 +2811,8 @@ function mergeTurnData(cur: Turn, h: Turn): Turn {
   // reload 正是这条路径：本地 committed（无 compactions）× incoming committed（有））。
   // 内容相同则复用当前引用 —— 否则每帧 history_replaced 都会因新数组引用而重建整个 Turn，
   // 击穿 derive/MessageBody 的行 memo（幂等重放必须零重建）。
-  const curComps = cur.phase.kind === 'committed' ? cur.phase.payload.compactions : undefined
-  const incComps = h.phase.kind === 'committed' ? h.phase.payload.compactions : undefined
+  const curComps = cur.phase.kind === 'committed' ? cur.phase.payload.compactions : cur.phase.data.compactions
+  const incComps = h.phase.kind === 'committed' ? h.phase.payload.compactions : h.phase.data.compactions
   let compactions = curComps
   if (incComps && incComps.length > 0 && !sameCompactions(incComps, curComps)) {
     compactions = incComps
@@ -2817,6 +2848,49 @@ function mergeTurnData(cur: Turn, h: Turn): Turn {
   return { id: h.id, user: cur.user ?? h.user, phase, requestID: cur.requestID ?? h.requestID }
 }
 
+function compactionTimestampSec(ts: string | undefined): number | null {
+  if (!ts) return null
+  const ms = Date.parse(ts)
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null
+}
+
+function sameCompaction(a: WebCompaction, b: WebCompaction): boolean {
+  if (a.afterIteration !== b.afterIteration) return false
+  if ((a.content ?? '') !== (b.content ?? '')) return false
+  if ((a.timestamp ?? '') === (b.timestamp ?? '')) return true
+  const secA = compactionTimestampSec(a.timestamp)
+  const secB = compactionTimestampSec(b.timestamp)
+  if (secA !== null && secB !== null) return Math.abs(secA - secB) <= 2
+  return !a.timestamp || !b.timestamp
+}
+
+function mergeCompactions(
+  base: readonly WebCompaction[] | undefined,
+  incoming: readonly WebCompaction[] | undefined,
+): readonly WebCompaction[] | undefined {
+  if (!incoming || incoming.length === 0) return base
+  if (!base || base.length === 0) {
+    if (incoming.length <= 1) return incoming
+    const deduped: WebCompaction[] = []
+    for (const inc of incoming) {
+      if (!deduped.some((c) => sameCompaction(c, inc))) deduped.push(inc)
+    }
+    return deduped.length === incoming.length ? incoming : deduped
+  }
+  let changed = false
+  const out = [...base]
+  for (const inc of incoming) {
+    const exists = out.some((c) => sameCompaction(c, inc))
+    if (!exists) {
+      out.push(inc)
+      changed = true
+    }
+  }
+  if (!changed) return base
+  out.sort((a, b) => a.afterIteration - b.afterIteration)
+  return out
+}
+
 /** 压缩点内容相等（幂等重放用 —— ⛔ 不做全文字符串比较）。
  *
  * 判据只用**离散元数据**：数组长度 + 每个压缩点的 `afterIteration` + 正文长度。
@@ -2845,9 +2919,9 @@ function foldPhase(data: LiveSnapshot): Turn['phase'] {
   // hasIterations 时不渲染顶层 content —— 流式文本必须存在于迭代内）。
   const iterations = foldInFlightToIterations(data.activeTools, data.streamingTools, data.completedTools ?? [], data.iterations, data.iter, data.content, data.reasoning)
   const its = nonEmptyArr(iterations)
-  if (its !== null) return { kind: 'committed', payload: commitViaFold(its, data.content, 0, undefined, data.regionsBefore) }
+  if (its !== null) return { kind: 'committed', payload: commitViaFold(its, data.content, 0, data.compactions, data.regionsBefore) }
   const text = nonEmptyStr(data.content)
-  if (text !== null) return { kind: 'committed', payload: commitViaText(text, [], undefined, data.regionsBefore) }
+  if (text !== null) return { kind: 'committed', payload: commitViaText(text, [], data.compactions, data.regionsBefore) }
   // 无任何产出：frozen 定格（derive 跳过空 assistant 行；user 行保留）。
   return { kind: 'frozen', data }
 }

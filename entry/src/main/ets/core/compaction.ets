@@ -25,6 +25,58 @@ export const COMPACTED_LABEL: string = '上下文已压缩';
 /** 摘要标题兜底（web `CompactionDivider.tsx:26`）。 */
 export const DEFAULT_MARKER_TITLE: string = '[Compacted context]';
 
+/**
+ * 因果坐标短标（对齐 web `CompactionDivider.tsx:50-51`）：
+ *   `afterIteration > 0` ⇒ `ITER #22`；否则 ⇒ `TURN HEAD`。
+ */
+export function compactionCoordBadge(afterIteration: number): string {
+  return afterIteration > 0 ? `ITER #${afterIteration}` : 'TURN HEAD';
+}
+
+/**
+ * 展开后的 Memory Crystal 标题（对齐 web `CompactionDivider.tsx:116-119`）：
+ *   `CAUSAL ANCHOR · AFTER ITER #22` / `CAUSAL ANCHOR · TURN HEAD`。
+ */
+export function compactionAnchorTitle(afterIteration: number): string {
+  return afterIteration > 0
+    ? `CAUSAL ANCHOR · AFTER ITER #${afterIteration}`
+    : 'CAUSAL ANCHOR · TURN HEAD';
+}
+
+/**
+ * 压缩摘要规模遥测（对齐 web `CompactionDivider.tsx:37-41`）：
+ *   ≤0 ⇒ 空串；≥1000 ⇒ `Σ 6.2k`；其余 ⇒ `Σ 420c`。
+ */
+export function formatCompactionDensity(chars: number): string {
+  if (chars <= 0) {
+    return '';
+  }
+  if (chars >= 1000) {
+    return `Σ ${(chars / 1000).toFixed(1)}k`;
+  }
+  return `Σ ${chars}c`;
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`;
+}
+
+/**
+ * 压缩点 24h 时间戳（对齐 web `CompactionDivider.tsx:25-35`：`HH:mm:ss`）。
+ * 无效/空字符串返回空串（不渲染）。
+ */
+export function formatCompactionTime(ts?: string): string {
+  if (ts === undefined || ts === null || ts.length === 0) {
+    return '';
+  }
+  const d: Date = new Date(ts);
+  const ms: number = d.getTime();
+  if (Number.isNaN(ms)) {
+    return '';
+  }
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
 /** 压缩标记的拆分结果（title + body）。ArkTS 禁无类型对象字面量 ⇒ class。 */
 export class CompactMarker {
   /** 首行标题（空 ⇒ 兜底 `DEFAULT_MARKER_TITLE`）。 */

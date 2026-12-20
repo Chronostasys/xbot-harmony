@@ -583,7 +583,7 @@ export const PILL_MAX_W: number = 168;
  * 第一行只有一个 tool」）。固定半宽 ⇒ 每行**恰两枚**、列对齐；按内容宽 + maxWidth 会参差换行。
  * ⛔ 走令牌而不是就地写 `'47%'`：`panel_surface_consistency` D3 明令"零裸百分比宽"。
  */
-export const PILL_HALF_W: string = '47%';
+export const PILL_HALF_W: string = '48.6%';
 
 // ── 4.6 "在飞"的**静态**表达（⛔ 不含任何动画）──────────────────────────────
 //

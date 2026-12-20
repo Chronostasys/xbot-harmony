@@ -1,7 +1,7 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import router from '@ohos.router';
 import { fileIo, picker } from '@kit.CoreFileKit';
-import { componentSnapshot, componentUtils, display, window } from '@kit.ArkUI';
+import { componentSnapshot, componentUtils, display, LengthMetrics, window } from '@kit.ArkUI';
 import { image } from '@kit.ImageKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { vibrator } from '@kit.SensorServiceKit';
@@ -108,7 +108,7 @@ import {
   normalizeSessionCategory, parseAgentChatID, ParsedAgentChatID, pathGroupTooltip, relativeTimeLabel, SESSION_CATEGORIES, SessionGroup, sessionCategoryLabel,
   sessionStatusRole,
 } from '../core/sessiongroup';
-import { AnchorsMemo, buildAnchors, NavAnchor, nearestSeq, userAnchorRows } from '../core/msgindex';
+import { AnchorsMemo, buildAnchors, findRowIndexForJump, NavAnchor, nearestSeq, userAnchorRows } from '../core/msgindex';
 import { PluginCatalog, PluginCatalogGroup, PluginCatalogItem, PluginOpenTarget, PluginViewItem, WebPluginListWire, buildPluginCatalog, embedPluginViewLink, nativeViewKind, pluginOpenTarget, pluginViewDeepLink, pluginViewTarget, primaryViewId, PLUGIN_MANAGER_VIEW_ID, webPanelDeepLink, webPanelTitle } from '../core/pluginhost';
 import { hasIterStatsBadge, iterStatsText } from '../core/pluginviews';
 import { SkillItem } from '../core/skills';
@@ -133,7 +133,7 @@ import { BridgeMessage, HostNavEvent, HOST_NAV_TITLE, HOST_NAV_READY, HOST_NAV_O
 import { listItemCount, nextFollowBottom, shouldAutoScroll, followSuppressUntil, FOLLOW_SUPPRESS_MS, markUserScrollFrame, followAfterScrollStop, anchoredIndexAfterPrepend, setUiScrolling, setAppPaused, setTailPaused } from '../core/listfollow';
 import { hasOverlay, OverlayCode, OverlayState, topOverlay } from '../core/overlays';
 import {
-  currentTodo, modelText, todoProgress, usageText,
+  compactUsageText, currentTodo, modelText, shortCwdText, todoProgress, usageText,
 } from '../core/statusfmt';
 import { ctxHasUsage, ctxLabel, ctxPercent } from '../core/ctxring';
 import {
@@ -198,6 +198,7 @@ import { GoalBanner } from '../components/GoalBanner';
 import { WidgetDock } from '../components/WidgetDock';
 import { TodoPanel } from '../components/TodoPanel';
 import { StagingTray } from '../components/StagingTray';
+import { WelcomePromptDeck } from '../components/WelcomePromptDeck';
 import { StatusSheet } from '../components/StatusSheet';
 import { QueueSheet } from '../components/QueueSheet';
 import { PluginsSheet } from '../components/PluginsSheet';
@@ -402,14 +403,33 @@ const RPC_SET_CWD: string = 'set_cwd';
  * 这里改为**对象所有权**：迭代 key 变化 = 旧 lane 销毁（timer 一并 dispose），
  * 新 lane 是新对象，旧时间戳在物理上不存在，无法跨迭代存活。
  */
+/**
+ * 底部 42vh 留白跑道已吸收高度的 AppStorage 键：
+ * 独立于页面 `@State`，让流式打字每次换行时只更新 5 行叶子组件 `RunwaySpacerView`，
+ * 彻底消除换行瞬间触发整页 `Index.build()` 导致的掉帧。
+ */
+const RUNWAY_CONSUMED_KEY: string = 'xbotRunwayConsumedVp';
+
+@Component
+struct RunwaySpacerView {
+  @Prop targetH: number = 280;
+  @StorageProp(RUNWAY_CONSUMED_KEY) consumedVp: number = 0;
+
+  build() {
+    Row().width('100%').height(Math.max(24, this.targetH - this.consumedVp))
+  }
+}
+
 class LiveDeliveryLane {
   key: string = '';
   /** 已投递的内容代际（-1 = 尚未投递）。 */
   contentRev: number = -1;
   /** 可见态 400ms 限频的上次投递时刻。 */
   lastDeliverAtMs: number = 0;
-  /** 100ms 高频限频的上次投递时刻。 */
+  /** 高频限频的上次投递时刻。 */
   lastNonFollowAtMs: number = 0;
+  /** 上次投递的在飞工具结构签名（工具出现/状态切换立刻直通，绝不被 100ms 文本限频吞掉 generating）。 */
+  lastToolSig: string = '';
   /** 尾随补偿 timer；-1 = 无。 */
   timer: number = -1;
 
@@ -842,6 +862,16 @@ struct Index {
    *   照闪、回正才消失）⇒ 只有在**滚动停止**时采样才稳定。见 `core/indicators.ets:showsJumpToLatest`。
    */
   @State atEndUi: boolean = true;
+  /** 发送后的底部留白跑道（对齐 Web `MessageList.tsx` 42vh runway cushion）。 */
+  @State runwayChatId: string = '';
+  /** 消息列表可视高度（vp），用于计算 42vh 留白跑道。 */
+  @State listViewportH: number = 0;
+  /** 非响应式实时行高缓存（供 onAreaChange 精确计算换行增量，零整页重建开销）。 */
+  private liveRowHeightRaw: number = 0;
+  /** 高速流式换行期间合并待滚动的像素增量（防高频打断 EaseOut 曲线造成卡顿）。 */
+  private streamScrollPendingDy: number = 0;
+  /** 合并像素增量的尾随刷新定时器句柄（-1 = 无）。 */
+  private streamScrollTimer: number = -1;
 
   /**
    * 「程序滚到底」的**就地操作抑制窗**结束时刻（毫秒；0 = 无抑制）。
@@ -892,6 +922,10 @@ struct Index {
    *    **不参与渲染** ⇒ 普通字段即可。渲染真正需要的只有 `navSeq`（见下）。
    */
   private listStart: number = 0;
+  /** 列表最后一个可见列表项下标（普通字段，供平滑落底判断是否距底部过远）。 */
+  private listEnd: number = 0;
+  /** 流式平滑跟随节流戳（ms），防止 60fps 帧高频打断原生缓动曲线。 */
+  private lastGentleScrollMs: number = 0;
 
   /**
    * 「用户消息导航」当前锚点序号（1-based；0 = 无）—— **渲染用**的唯一滚动状态。
@@ -1080,6 +1114,17 @@ struct Index {
   @State searchFocused: boolean = false;
   @State drawerSearchOpen: boolean = false;
   @State hasNewer: boolean = false;
+  @State loadingNewer: boolean = false;
+  private loadingNewerRows: boolean = false;
+  private loadNewerCooldownUntilMs: number = 0;
+  private jumpingOutline: boolean = false;
+  /** 碎片跳转网络请求进行中：阻止中间帧 `syncFrom` 以旧 `rowLimit` 抢先刷新列表并触发 `onScrollIndex(0)` 二次加载。 */
+  private jumpFetchInFlight: boolean = false;
+  /** 程序跳转/切会话/分页保位后短期压制自动分页，杜绝 `onDataReloaded` 首帧误触 `loadMore`/`loadNewer`。 */
+  private suppressAutoPageUntilMs: number = 0;
+  /** 单调递增的跳转/锚点保位序号（新跳转或用户触摸立即作废旧定时器的补偿）。 */
+  private activeJumpSeq: number = 0;
+  private pendingJumpTimers: number[] = [];
   @State outlineTurns: HistoryTurnOutline[] = [];
   @State outlineHasMore: boolean = false;
   @State sessionsHasMore: boolean = false;
@@ -1554,6 +1599,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.clearAllSplashTimers();
+    this.clearStreamScrollTimer();
     const s: ChatStore | null = this.store;
     if (s !== null) {
       s.sse.close();
@@ -1971,6 +2017,9 @@ struct Index {
       }
     }
     this.booted = true;
+    if (this.loggedIn) {
+      this.snapToBottomOnMount();
+    }
   }
 
   /**
@@ -2104,9 +2153,13 @@ struct Index {
     this.userTouchActive = false;
     this.bumpTailEpoch();
     setUiScrolling(false);
-    // 回前台默认看最新 turn：恢复跟随意图；若休眠期间追加了新 turn，syncFrom 的
-    // contentGrew + followBottom 会滚到末尾（否则新行在视口下方，看起来仍停在旧 turn）。
-    this.followBottom = true;
+    // ⛔ 严禁在回前台时重置 `followBottom = true`：
+    //   若用户离开前本就在底部，`followBottom` 原本就是 `true`（后台新消息照常自动跟底）；
+    //   若用户离开前已上翻阅读历史（`followBottom === false`）或身处历史碎片窗口（`hasNewer === true`），
+    //   强行置 `true` 会导致切回应用瞬间被 `syncFrom` 直接拉回底部。
+    if (this.hasNewer) {
+      this.followBottom = false;
+    }
     this.restartPulse();
     this.syncPanelPoll();
     // ⛔ **第一件事**：轻量 liveness 探针（`get_active_progress`，不读 DB）——
@@ -2141,8 +2194,10 @@ struct Index {
     // 后台可能把滚动挂起标志留在 true（触摸/滚动的恢复定时器也被系统冻结）⇒
     // 回前台必须先解除，否则同步逻辑会永远早退、行内容停留在旧 turn。
     setUiScrolling(false);
-    // 回前台默认看最新 turn（休眠期间可能已追加新 turn；不恢复跟随就会停在旧内容）。
-    this.followBottom = true;
+    // ⛔ 保留用户离开前的阅读视角（与 onAppResumed 同口径）：不强行覆盖 `followBottom = true`。
+    if (this.hasNewer) {
+      this.followBottom = false;
+    }
     this.restartPulse();
     this.syncPanelPoll();
     // 回前台强制探活（旁路，仅此处一处调用）：`readTimeout:0` ⇒ 连接被中间设备静默掐死时
@@ -2695,6 +2750,9 @@ struct Index {
     if (store !== this.store) {
       return;
     }
+    if (this.jumpFetchInFlight) {
+      return;
+    }
     // 看门狗：`onScrollStop` 若被丢（App 切后台/列表替换），`userScrolling` 会永久 true
     // ⇒ 行重建永久挂起（界面看起来卡死）。超过 2s 没有新的用户滚动帧就强制恢复一次。
     // ⛔ 审计确证（fe-render-1 #5）：判据"2s 内没有滚动帧"与"手指是否还在屏上"正交 ——
@@ -2750,6 +2808,7 @@ struct Index {
       this.hasMore = store.hasMore;
       this.hasNewer = store.hasNewer;
       this.loadingMore = store.loadingMore;
+      this.loadingNewer = store.loadingNewer;
       this.sessionsHasMore = store.sessionsHasMore;
       this.sessionsArchivedCount = store.sessionsArchivedCount;
       this.sessionsArchivedFilter = store.sessionsArchivedFilter;
@@ -2769,6 +2828,12 @@ struct Index {
       console.debug(`[SWITCH] page identity ${this.currentChat} -> ${store.currentChatId} sid=${store.sid} storeRows=${store.rows.length} dsBefore=${this.rowDs.count()} limit=${this.rowLimit}`);
       this.currentChat = store.currentChatId;   // ← 身份先定
       this.followBottom = true;   // 切会话：用户预期"看到最新" ⇒ 意图重置为跟随
+      this.jumpingOutline = false;
+      this.jumpFetchInFlight = false;
+      this.loadingNewerRows = false;
+      this.loadNewerCooldownUntilMs = 0;
+      this.suppressAutoPageUntilMs = Date.now() + 800;
+      this.clearPendingJumpTimers();
       this.rowLimit = MAX_ROWS_VISIBLE;   // 切会话重置行窗口（否则行数会无限累积增长）
       this.rowsFp = '';
       this.rowsGenMirror = -1;   // 换 store ⇒ 代数不可比，下一次必重投
@@ -2817,34 +2882,42 @@ struct Index {
     //   streaming 时结构不变（只有 live 行走非懒路径）⇒ structFp 不变 ⇒ 跳过省 O(n)。
     const structFp: string = store.busy ? '' : structRowsFpOf(store.rows, store.currentChatId);
     this.structFp = structFp;   // 供 `navAnchors()` 结构记忆化（见字段注释）
+    let reloadedNow: boolean = false;
     if (contentGrew) {
       // ⛔ 审计确证（fe-render-1 #2）：本函数其余 3 处都用 `store.busy`，这里却用页面缓存
       //   `this.busy`（要到函数末尾才刷新 ⇒ 回合起止帧用的是**上一帧的值**）⇒ 统一真源。
       if (!store.busy) {
         this.rowsFp = rowsFp;
       }
+      // 用户在阅读历史时保持视口不变——内容增长/回前台重同步不应把用户拽回底部。
+      // 必须在改写 `this.rows` 之前捕获当前锚点（行 ID + 视口内精确 y 坐标）。
+      const needPinViewport: boolean = !this.followBottom && !this.loadingMoreRows
+        && !this.loadingNewerRows && !this.jumpingOutline;
+      const savedAnchor: [string, number, boolean] | null = needPinViewport
+        ? this.captureViewportAnchor() : null;
+      const savedOffset: number = needPinViewport
+        ? this.listScroller.currentOffset().yOffset : 0;
       // ⛔ 2026-10-15 streaming 掉帧修复：busy 时跳过 O(n) slice——
       //   syncRowDs 在 busy 时跳过 applyRows ⇒ 不需要 @State 变化触发 LazyForEach 重建。
       //   直接用 store.rows 引用（syncRowDs 只读 liveRowRef，不依赖 @State 变化）。
       this.rows = store.busy ? store.rows : store.rows.slice();
-      // 用户在阅读历史时保持视口不变——内容增长不应把用户拽回底部。
-      // syncRowDs → applyRows → LazyForEach onDataReloaded 可能导致 List 自动跟随，
-      // 需要主动 scrollTo 保持用户视口（web DOM scroll 不会因底部增长而自动滚动）。
-      const savedOffset: number = (!this.followBottom && !this.loadingMoreRows) ? this.listScroller.currentOffset().yOffset : 0;
       // live 行整条（已完成迭代 + 末尾在飞块）在 syncRowDs 里抽出为非懒尾项
       const dsReloaded: boolean = this.syncRowDs();
+      reloadedNow = dsReloaded;
       // ⛔ 2026-10-20 滚动人机对抗终极修复：
       //   只有 syncRowDs 真正调了 applyRows（可能触发 onDataReloaded → List 跳顶）
-      //   才需要 scrollTo 恢复用户视口。流式期行数不变时 syncRowDs 返回 false
-      //   （未触发 onDataReloaded）⇒ List 滚动位置自然保持 ⇒
-      //   ⛔ **绝不** scrollTo（旧像素偏移在新内容高度下指向错误位置 → 视角跳跃）。
-      //   loadingMoreRows 期间也跳过——loadMore() 的 scrollToIndex 负责保位。
-      if (dsReloaded && !this.followBottom && !this.loadingMoreRows) {
-        delay(() => {
-          try { this.listScroller.scrollTo({ xOffset: 0, yOffset: savedOffset }); } catch (e) {
-            // 保位滚动是**尽力而为**：视口未挂载/越界时静默失败，下一帧会重新对齐
-          }
-        }, 0);
+      //   才需要恢复用户视口。优先用行锚点闭环恢复（`restoreViewportAnchor`），
+      //   即使行窗口/前后行数变化也能像素级钉死在用户正在读的那一行；锚点缺失时再回退 yOffset。
+      if (dsReloaded && needPinViewport) {
+        if (savedAnchor !== null) {
+          this.restoreViewportAnchor(savedAnchor);
+        } else {
+          delay(() => {
+            try { this.listScroller.scrollTo({ xOffset: 0, yOffset: savedOffset }); } catch (e) {
+              // 保位滚动是**尽力而为**：视口未挂载/越界时静默失败，下一帧会重新对齐
+            }
+          }, 0);
+        }
       }
     } else {
       // ── 内容变化但结构未变（流式期的主路径）──
@@ -2855,17 +2928,24 @@ struct Index {
       //   该段在 busy 且行数未变时是 O(1) 早退（见 `syncRowDs` 顶部）。
       this.syncRowDs();
     }
-    // ⛔ 底部跟随（真机："看不到任何进度/思考打字机看不到"，2026-10-10）：
-    //   live 尾块在**生长**（思考/正文打字机、工具 pill 增加）⇒ 若用户仍在底部，
-    //   必须跟着滚到底，否则流式内容掉到视口下方 —— 看上去就是"没有进度、只有收尾才出现"。
-    //   ⛔ 但**只有"尾部内容真的变了"且"不是用户就地操作的后果"**才滚（真机 P0，2026-10-11：
-    //      用户"点击最后一个迭代里的工具就自动滚到最下方" —— 点 pill ⇒ toggleTool ⇒
-    //      fetchIterationDetail ⇒ store 变更 ⇒ 旧代码无条件 scrollEdge 把刚点的 pill 顶出视口）。
-    //      判据本体是纯函数 `core/listfollow.shouldAutoScroll`（脱机单测 + mutation 自证）。
-    if (shouldAutoScroll(this.followBottom, grew, Date.now(), this.followSuppressUntilMs) && !this.userTouchActive) {
-      this.listScroller.scrollEdge(Edge.Bottom);
+    // ⛔ 底部跟随：
+    //   · 处于历史碎片跳转窗口（`store.hasNewer` / `jumpingOutline`）时绝不自动拉回底部（对齐 web `MessageList.tsx`）；
+    //   · 凡触发 `onDataReloaded`（如发新消息/回合提交），List 会瞬间重置到顶部 index 0，
+    //     必须立即 `scrollEdge(Edge.Bottom)` 无动画归位，绝不能用匀速动画（否则会看到视角弹飞到历史顶部再慢慢爬回来）；
+    //   · 仅在结构未变（流式原地增行）且本就在底部附近时，用原生缓动 `scrollBottomGentle()` 平滑下移。
+    if (!store.hasNewer && !this.jumpingOutline
+      && shouldAutoScroll(this.followBottom, grew, Date.now(), this.followSuppressUntilMs) && !this.userTouchActive) {
+      if (reloadedNow) {
+        this.clearStreamScrollTimer();
+        this.listScroller.scrollEdge(Edge.Bottom);
+      } else if (!this.hasLiveRow || !store.busy || this.liveRowHeightRaw === 0) {
+        this.scrollBottomGentle();
+      }
     }
     this.busy = store.busy;
+    if ((store.busy || this.hasLiveRow) && this.currentChat.length > 0 && this.runwayChatId !== this.currentChat) {
+      this.runwayChatId = this.currentChat;
+    }
     // 同 `computeIterStatsBadge` 的理由：`busy` 也必须投影到 AppStorage，`EntryAbility.onBackground`
     // 才能在"进后台那一刻"判断要不要补短时任务（否则进程被 Freeze ⇒ 实况窗停更）。
     if (AppStorage.get<boolean>('turnBusy') !== store.busy) {
@@ -2911,6 +2991,7 @@ struct Index {
     this.hasMore = store.hasMore;
     this.hasNewer = store.hasNewer;
     this.loadingMore = store.loadingMore;
+    this.loadingNewer = store.loadingNewer;
     this.outlineTurns = store.outlineTurns;
     this.outlineHasMore = store.outlineHasMore;
     this.sessionsHasMore = store.sessionsHasMore;
@@ -3114,8 +3195,9 @@ struct Index {
       this.askSelections = selectionsFor(ask);
     }
     // 只有用户意图为"跟随"**且尾部内容真的变了**才跟随；用户往上滚后意图被翻掉就不再抢滚动位置
-    // （否则"阅读中被打断"）；用户就地展开/折叠（抑制窗内）也不抢（真机 P0，2026-10-11）。
-    if (shouldAutoScroll(this.followBottom, grew, Date.now(), this.followSuppressUntilMs)) {
+    // （否则"阅读中被打断"）；用户就地展开/折叠（抑制窗内）或身处历史碎片窗口也不抢。
+    if (!store.hasNewer && !this.jumpingOutline && !this.userTouchActive
+      && shouldAutoScroll(this.followBottom, grew, Date.now(), this.followSuppressUntilMs)) {
       delay(() => {
         // ⛔ **派发后复查意图**：这 30ms 内用户可能已经动手（`onWillScroll` 立即置
         //    `followBottom=false`）⇒ 若此处不复查，一个"用户动手前刚排上队"的程序滚动
@@ -3123,8 +3205,15 @@ struct Index {
         if (!this.followBottom) {
           return;
         }
+        if (this.hasNewer || this.jumpingOutline || this.userTouchActive) {
+          return;
+        }
         try {
-          this.listScroller.scrollEdge(Edge.Bottom);
+          if (reloadedNow) {
+            this.listScroller.scrollEdge(Edge.Bottom);
+          } else if (!this.hasLiveRow || !this.busy || this.liveRowHeightRaw === 0) {
+            this.scrollBottomGentle();
+          }
         } catch (e) {
           // 首帧尚未布局
         }
@@ -3441,7 +3530,14 @@ struct Index {
     try {
       await store.http.login(this.username, this.password);
     } catch (e) {
-      this.errMsg = `[登录请求] ${errText(e)}`;
+      const rawErr: string = errText(e);
+      if (rawErr.indexOf('invalid credentials') >= 0 || rawErr.indexOf('HTTP 401') >= 0) {
+        this.errMsg = i18nT('用户名或密码错误，请检查后重试');
+      } else if (rawErr.indexOf('too many login attempts') >= 0 || rawErr.indexOf('HTTP 429') >= 0) {
+        this.errMsg = i18nT('登录尝试过多，请稍后再试');
+      } else {
+        this.errMsg = `[登录请求] ${rawErr}`;
+      }
       return;
     }
     try {
@@ -3656,6 +3752,9 @@ struct Index {
     // 「添加目标」输入行也随会话清空（否则在 A 会话敲了一半的目标会带到 B 会话）
     this.addingGoal = false;
     this.goalDraft = '';
+    // 切换会话清空发送后留白跑道，避免把上个会话的留白带入新会话
+    this.runwayChatId = '';
+    this.resetRunwayConsumed();
     // AppGallery demo：所有 demo 会话共用同一个本地 store，绝不 new 一个会走
     // HTTP/SSE 的真实 store（否则切会话会拉 /api/history → “连接断开”）。
     const demo: boolean = this.store !== null && this.store.demoMode;
@@ -4275,7 +4374,7 @@ struct Index {
     if (m.length > 0) {
       parts.push(m);
     }
-    const u: string = usageText(this.usage);
+    const u: string = compactUsageText(this.usage);
     if (u.length > 0) {
       parts.push(u);
     }
@@ -4283,10 +4382,36 @@ struct Index {
     if (tp.length > 0) {
       parts.push(`todos ${tp}`);
     }
-    if (this.cwd.length > 0) {
-      parts.push(this.cwd);
+    const shortCwd: string = shortCwdText(this.cwd);
+    if (shortCwd.length > 0) {
+      parts.push(shortCwd);
     }
     return parts.join('  ·  ');
+  }
+
+  /** V5 顶栏紧凑副标题：状态 + 当前工作区末段（如「空闲 · xbot-harmony」）。 */
+  private headerStatusText(): string {
+    const state: string = this.busy ? i18nT('运行中…') : i18nT('空闲');
+    const dir: string = shortCwdText(this.cwd);
+    return dir.length > 0 ? `${state} · ${dir}` : state;
+  }
+
+  /** V6 悬浮指令坞内嵌遥测文案：精炼「模型 · 30%」（绝不出现长串截断 `295.2K/1000K ...`）。 */
+  private dockMetaText(): string {
+    const parts: string[] = [];
+    const m: string = modelText(this.usage);
+    if (m.length > 0) {
+      parts.push(m);
+    }
+    if (ctxHasUsage(this.usage)) {
+      parts.push(`${Math.round(ctxPercent(this.usage))}%`);
+    } else {
+      const tp: string = todoProgress(this.todos);
+      if (tp.length > 0) {
+        parts.push(`todo ${tp}`);
+      }
+    }
+    return parts.join(' · ');
   }
 
   private todoCount(): number {
@@ -4379,6 +4504,153 @@ struct Index {
   }
 
   /**
+   * 计算发送后底部的 42vh 留白跑道目标高度（vp）：
+   * 仅由 `runwayChatId` / `listViewportH` 决定；实际已吸收高度走叶子组件 `RunwaySpacerView`
+   * 订阅 `RUNWAY_CONSUMED_KEY`，流式换行期间零页面 `@State` 写入、零整页 `build()`。
+   */
+  private runwayTargetH(): number {
+    if (this.runwayChatId.length === 0 || this.runwayChatId !== this.currentChat
+      || this.rows.length === 0 || this.splashUp()) {
+      return 0;
+    }
+    const baseH: number = this.listViewportH > 0 ? this.listViewportH : 660;
+    return Math.round(baseH * 0.42);
+  }
+
+  private resetRunwayConsumed(): void {
+    this.liveRowHeightRaw = 0;
+    this.clearStreamScrollTimer();
+    AppStorage.setOrCreate<number>(RUNWAY_CONSUMED_KEY, 0);
+  }
+
+  private clearStreamScrollTimer(): void {
+    this.streamScrollPendingDy = 0;
+    if (this.streamScrollTimer !== -1) {
+      clearTimeout(this.streamScrollTimer);
+      this.streamScrollTimer = -1;
+    }
+  }
+
+  /**
+   * 高速流式换行时的像素级阻尼平滑下移：
+   *   · 直接对 `yOffset` 做 115ms `Curve.EaseOut` 合成层滚动，不触发 `scrollToIndex` 的
+   *     LazyForEach 索引重解；
+   *   · 若 110ms 内连续换行，把增量合并到下一次尾随刷新，绝不中途打断正在进行的缓动曲线。
+   */
+  private flushStreamScroll(dy: number): void {
+    if (dy <= 0 || !this.followBottom || this.userTouchActive || this.userScrolling
+      || Date.now() < this.followSuppressUntilMs || this.hasNewer || this.jumpingOutline) {
+      return;
+    }
+    try {
+      const curY: number = this.listScroller.currentOffset().yOffset;
+      this.lastGentleScrollMs = Date.now();
+      this.listScroller.scrollTo({
+        xOffset: 0,
+        yOffset: curY + dy,
+        animation: { duration: 115, curve: Curve.EaseOut },
+      });
+    } catch (_e) {
+      try {
+        this.listScroller.scrollEdge(Edge.Bottom);
+      } catch (_e2) {
+        // 忽略
+      }
+    }
+  }
+
+  private scrollStreamDelta(delta: number): void {
+    if (delta <= 0) {
+      return;
+    }
+    this.streamScrollPendingDy += delta;
+    const now: number = Date.now();
+    const elapsed: number = now - this.lastGentleScrollMs;
+    if (elapsed >= 110) {
+      if (this.streamScrollTimer !== -1) {
+        clearTimeout(this.streamScrollTimer);
+        this.streamScrollTimer = -1;
+      }
+      const dy: number = this.streamScrollPendingDy;
+      this.streamScrollPendingDy = 0;
+      this.flushStreamScroll(dy);
+      return;
+    }
+    if (this.streamScrollTimer === -1) {
+      const waitMs: number = Math.max(16, 115 - elapsed);
+      this.streamScrollTimer = setTimeout(() => {
+        this.streamScrollTimer = -1;
+        const dy: number = this.streamScrollPendingDy;
+        this.streamScrollPendingDy = 0;
+        this.flushStreamScroll(dy);
+      }, waitMs);
+    }
+  }
+
+  /** 当前消息列表的最后一项下标（含可选头项 / live 行 / busy 占位 / 底部更新哨兵 / 留白跑道）。 */
+  private lastListItemIndex(): number {
+    const busyPlaceholder: boolean = showsBusyPlaceholder(this.busySignals());
+    const liveRows: number = this.hasLiveRow ? 1 : 0;
+    const newerRows: number = this.hasNewer ? 1 : 0;
+    const runwayRows: number = this.runwayTargetH() > 0 ? 1 : 0;
+    const total: number = listItemCount(this.hasHeadItem(), busyPlaceholder,
+      this.rowDs.count(), liveRows) + newerRows + runwayRows;
+    return total - 1;
+  }
+
+  /**
+   * 点击「回到最新」：两段式极速缓动落底（ArkUI 官方建议 `scroll.d.ts:484`）。
+   * 距底部超过 2 项时先无动画瞬移至末项附近，再以原生 ease-out 阻尼滑入最底，
+   * 无论历史有多长都在 ~200ms 内利落落位，绝不从顶部龟速匀速爬下来。
+   */
+  private scrollToLatestSmooth(): void {
+    try {
+      const lastIdx: number = this.lastListItemIndex();
+      if (lastIdx <= 0) {
+        this.listScroller.scrollEdge(Edge.Bottom);
+        return;
+      }
+      if (this.listEnd < lastIdx - 2) {
+        this.listScroller.scrollToIndex(Math.max(0, lastIdx - 1), false, ScrollAlign.START);
+      }
+      this.listScroller.scrollToIndex(lastIdx, true, ScrollAlign.END);
+    } catch (_e) {
+      try {
+        this.listScroller.scrollEdge(Edge.Bottom);
+      } catch (_e2) {
+        // 首帧尚未布局：忽略
+      }
+    }
+  }
+
+  /**
+   * 流式原地生长时的轻量阻尼跟随：
+   * 仅当视口本就在底部附近（距离 ≤ 2 项）时做原生平滑缓动（带 90ms 节流不打断曲线）；
+   * 若距离较远则直接无动画贴底，避免匀速爬行或触发 LazyForEach 全量重排跳飞。
+   */
+  private scrollBottomGentle(): void {
+    try {
+      const lastIdx: number = this.lastListItemIndex();
+      if (lastIdx <= 0 || this.listEnd < lastIdx - 2) {
+        this.listScroller.scrollEdge(Edge.Bottom);
+        return;
+      }
+      const now: number = Date.now();
+      if (now - this.lastGentleScrollMs < 90) {
+        return;
+      }
+      this.lastGentleScrollMs = now;
+      this.listScroller.scrollToIndex(lastIdx, true, ScrollAlign.END);
+    } catch (_e) {
+      try {
+        this.listScroller.scrollEdge(Edge.Bottom);
+      } catch (_e2) {
+        // 忽略
+      }
+    }
+  }
+
+  /**
    * 提交「添加目标」内联输入（web `MessageInput.tsx:695-726` 的 Enter / onBlur 分支：
    * **trim 非空才提交**；随后清空草稿并关闭输入行）。
    */
@@ -4467,10 +4739,15 @@ struct Index {
     //    而**主动发送**是更新的意图（用户 2026-10-13 亲报「有时候发消息了不会自动 follow bottom」）
     //    —— 抑制窗还没过期时发送就会命中"不跟随"。发送 ⇒ 意图重置 ⇒ 抑制作废。
     this.followSuppressUntilMs = 0;
+    // 开启发送后 42vh 留白跑道：让新发消息自然抬升至视口中上部，下方留出舒展空区承接回复
+    if (this.currentChat.length > 0) {
+      this.runwayChatId = this.currentChat;
+      this.resetRunwayConsumed();
+    }
     this.dismissKeyboard();
     try {
       this.listScroller.scrollEdge(Edge.Bottom);
-    } catch (e) {
+    } catch (_e) {
       // 首帧尚未布局：忽略（下一步 store 变更后的 syncFrom 仍会跟随到底）
     }
     // ⛔ 2026-10-21（state-gate-12-7 P3）：发送是跨 await 的操作，失败回填必须带身份 ——
@@ -4869,6 +5146,146 @@ struct Index {
    */
   private loadMoreCooldownUntilMs: number = 0;
 
+  /**
+   * 取消全部在飞的跳转/锚点保位补偿定时器（新跳转或用户手指触碰时立即调用，绝不与用户抢滚动）。
+   */
+  private clearPendingJumpTimers(): void {
+    this.activeJumpSeq++;
+    for (let i = 0; i < this.pendingJumpTimers.length; i++) {
+      clearTimeout(this.pendingJumpTimers[i]);
+    }
+    this.pendingJumpTimers = [];
+  }
+
+  /** 是否允许由滚动事件自动触发分页（阻断 `onDataReloaded`/跳转首帧导致的无意图二次加载）。 */
+  private canAutoPaginate(): boolean {
+    const now: number = Date.now();
+    if (now < this.suppressAutoPageUntilMs || this.jumpingOutline || this.jumpFetchInFlight) {
+      return false;
+    }
+    return this.userScrolling || (now - this.lastUserScrollAtMs < 2500);
+  }
+
+  /**
+   * 拍摄当前视口首个可见**内容行**的精确锚点（对齐 web `MessageList.tsx:beginPrependAnchor`）：
+   *   - 绝不锚头项哨兵（index 0），也不锚屏外的 `rows[0]`；
+   *   - 同时记录行 ID 与 `getItemRect(listIdx).y`（vp 级精确视口顶偏移），供加载后闭环归位。
+   */
+  private captureViewportAnchor(): [string, number, boolean] | null {
+    const len: number = this.rows.length;
+    if (len === 0) {
+      return null;
+    }
+    const head: number = this.hasHeadItem() ? 1 : 0;
+    const liveRows: number = this.hasLiveRow ? 1 : 0;
+    const restLen: number = Math.max(0, len - liveRows);
+    const windowStart: number = Math.max(0, restLen - this.rowLimit);
+    const dsCount: number = this.rowDs.count();
+    const maxContentListIdx: number = head + dsCount + liveRows - 1;
+    if (maxContentListIdx < head) {
+      return null;
+    }
+    let anchorListIdx: number = Math.min(maxContentListIdx, Math.max(head, this.listStart));
+    let beforeY: number = 0;
+    let hasRect: boolean = false;
+    try {
+      let rect: RectResult = this.listScroller.getItemRect(anchorListIdx);
+      // 若顶部第一项仅露出 ≤1vp 边角（已几乎滚出视口上方），取下一项作为真正可见锚点（对齐 web）
+      if (rect.height > 0 && rect.y + rect.height <= 1 && anchorListIdx < maxContentListIdx) {
+        const nextRect: RectResult = this.listScroller.getItemRect(anchorListIdx + 1);
+        if (nextRect.height > 0) {
+          anchorListIdx = anchorListIdx + 1;
+          rect = nextRect;
+        }
+      }
+      if (rect.height > 0) {
+        beforeY = rect.y;
+        hasRect = true;
+      }
+    } catch (_e) {
+      hasRect = false;
+    }
+    const isLiveAnchor: boolean = liveRows === 1 && anchorListIdx === head + dsCount;
+    const rowIdx: number = isLiveAnchor
+      ? len - 1
+      : windowStart + (anchorListIdx - head);
+    if (rowIdx < 0 || rowIdx >= len) {
+      return null;
+    }
+    return [this.rows[rowIdx].id, beforeY, hasRect];
+  }
+
+  /**
+   * 将列表项 `targetListIdx` 精准钉回加载前的视口纵坐标 `desiredY`（vp）：
+   *   1. 首次使用 `scrollToIndex(..., ScrollAlign.START, { extraOffset })` 一次到位；
+   *   2. 跨 vsync（0/24/64/140ms）用 `getItemRect(targetListIdx).y - desiredY` 做闭环 `scrollBy` 校准
+   *      （对齐 web `settlePrependAnchor`：自动吸收新前插行实测高度变化，误差收敛到 <1vp）。
+   */
+  private restoreViewportAnchor(snap: [string, number, boolean] | null): void {
+    if (snap === null) {
+      return;
+    }
+    const anchorRowId: string = snap[0];
+    const desiredY: number = snap[1];
+    const hasRect: boolean = snap[2];
+    const newRowIdx: number = this.rows.findIndex((r: ChatRow) => r.id === anchorRowId);
+    if (newRowIdx < 0) {
+      return;
+    }
+    const len: number = this.rows.length;
+    const liveRows: number = this.hasLiveRow ? 1 : 0;
+    const restLen: number = Math.max(0, len - liveRows);
+    const head: number = this.hasHeadItem() ? 1 : 0;
+    const windowStart: number = Math.max(0, restLen - this.rowLimit);
+    const isLive: boolean = liveRows === 1 && newRowIdx === len - 1;
+    const targetListIdx: number = isLive
+      ? head + this.rowDs.count()
+      : head + Math.max(0, newRowIdx - windowStart);
+
+    this.clearPendingJumpTimers();
+    const mySeq: number = this.activeJumpSeq;
+    const pinOnce = (): void => {
+      try {
+        if (hasRect && Math.abs(desiredY) > 0.5) {
+          this.listScroller.scrollToIndex(targetListIdx, false, ScrollAlign.START, {
+            extraOffset: LengthMetrics.vp(-desiredY),
+          });
+        } else {
+          this.listScroller.scrollToIndex(targetListIdx, false, ScrollAlign.START);
+        }
+      } catch (_e) {
+        // 首帧尚未布局：交给闭环重试
+      }
+    };
+    pinOnce();
+    const retries: number[] = [0, 24, 64, 140];
+    for (let i = 0; i < retries.length; i++) {
+      const wait: number = retries[i];
+      const tid: number = setTimeout(() => {
+        // 仅在用户手指真正按下屏幕或新跳转覆盖时中止；允许惯性滑行尾段完成闭环保位
+        if (mySeq !== this.activeJumpSeq || this.userTouchActive) {
+          return;
+        }
+        try {
+          const cur: RectResult = this.listScroller.getItemRect(targetListIdx);
+          if (cur.height <= 0) {
+            pinOnce();
+            return;
+          }
+          if (hasRect) {
+            const err: number = cur.y - desiredY;
+            if (Math.abs(err) > 1.0) {
+              this.listScroller.scrollBy(0, err);
+            }
+          }
+        } catch (_e2) {
+          pinOnce();
+        }
+      }, wait);
+      this.pendingJumpTimers.push(tid);
+    }
+  }
+
   private async loadMore(): Promise<void> {
     const store: ChatStore | null = this.store;
     if (store === null) {
@@ -4879,109 +5296,72 @@ struct Index {
       return;
     }
     this.loadMoreCooldownUntilMs = now + 450;
-    // ⛔ 2026-10-21（state-gate-11-7 确证）：`loadMore` 只快照了 store，await 之后却用
-    //   **新页面状态**：切会话瞬间触发上拉分页 ⇒ A 的分页结果去 `widenRowWindow()`
-    //   （读写的是 B 的 `rows/rowLimit`）⇒ B 的行窗口被莫名拉大（滚动手感/性能变化）；
-    //   NOCURSOR 自愈分支还会对**已 dispose 的旧 store** 调 `openSession` ⇒ 在旧 store 上
-    //   重建一份 B 的影子状态并实打网络请求。⇒ 与 `syncFrom` 同一条纪律：await 前后比身份。
     const gen: number = store.gen;
     const atChat: string = store.currentChatId;
-    // 加载前记录第一行的 id——保持视角不变（新行追加到前面）
-    const savedFirstId: string = this.rows.length > 0 ? this.rows[0].id : '';
+    const prevRowsLen: number = this.rows.length;
     this.loadingMoreRows = true;
+    this.loadingMore = true;
+    // 请求期间锁住中间 syncFrom，避免在 await 结束前提前重排 rowDs 导致保位锚点失效
+    this.jumpFetchInFlight = true;
+    this.suppressAutoPageUntilMs = Math.max(this.suppressAutoPageUntilMs, now + 900);
     try {
       await store.loadMore();
       if (this.store !== store || store.gen !== gen || store.currentChatId !== atChat) {
         return; // 身份已变：这一批属于上一个会话，丢弃（store 侧已按自身代数落地）
       }
-      // ⚡ C 线审计 2026-10-14：fetch 成功 ⇒ **同批立即揭示**一批（对齐 web「新行立刻进可渲染集」；
-      //   否则本批抓回的行仍被 rowLimit 窗口挡住 ⇒ 用户滚到顶「一切照旧」，得再滚一下触发
-      //   onScrollIndex 的本地揭示支——「抓了不给你看」的第二屏形态）。揭示量 12/批仍是
-      //   `widenRowWindow` 的窗口 diff 预算口径；头项常驻承担「继续滚=继续揭示」提示。
-      if (hiddenRowCount(this.rows.length, this.rowLimit) > 0) {
-        this.widenRowWindow();
+      // 在真正改写 rowDs 的前 0ms 拍摄视口锚点（包含用户在 await 期间继续滑动后的真实视口位置）
+      const snap: [string, number, boolean] | null = this.captureViewportAnchor();
+      this.jumpFetchInFlight = false;
+      this.jumpingOutline = true;
+      const added: number = Math.max(0, store.rows.length - prevRowsLen);
+      if (added > 0 || hiddenRowCount(store.rows.length, this.rowLimit) > 0) {
+        this.rowLimit += Math.max(MAX_ROWS_VISIBLE, added);
       }
-      // 保持视角不变：定位到加载前的第一行——新行在它上方
-      if (savedFirstId.length > 0) {
-        const newIdx: number = this.rows.findIndex((r: ChatRow) => r.id === savedFirstId);
-        if (newIdx > 0) {
-          delay(() => {
-            try { this.listScroller.scrollToIndex(newIdx); } catch (e) {
-              // 分页保位是尽力而为：列表尚未挂载/索引失效时静默失败，不阻断分页
-            }
-          }, 0);
-        }
-      }
+      this.syncFrom(store);
+      this.jumpingOutline = false;
+      this.suppressAutoPageUntilMs = Date.now() + 650;
+      this.restoreViewportAnchor(snap);
       const err: string = store.loadMoreErr;
       if (err.length === 0) {
         return;
       }
       store.loadMoreErr = '';
       if (err === LOADMORE_ERR_NOCURSOR) {
-        // 游标失效自愈：重拉首页（`openSession` 会重建 history/游标/hasMore）。
         this.toast(i18nT('分页游标失效，正在重新载入会话历史…'));
         await store.openSession(this.currentChat, store.channel);
         return;
       }
       this.toast(`加载更早失败：${err}`);
     } catch (e) {
-      // 兜底（`store.loadMore` 已把失败落成 `loadMoreErr`，这里只防它自身的守卫异常）
       this.toast(`加载更早失败：${errText(e as Object)}`);
     } finally {
-      // ⛔ 2026-10-21（state-gate-12-7 P1）：**必须**无条件复位 —— 旧实现只在两条正常出口复位，
-      //   而"身份已变"的早退是第三条出口（切会话瞬间触发上拉就会命中）⇒ 标志永久 true
-      //   ⇒ `syncFrom` 的视口保位分支永久跳过（之后每次内容增长都把视口拽走，直到重启页面）。
+      this.jumpFetchInFlight = false;
+      this.jumpingOutline = false;
       this.loadingMoreRows = false;
+      if (this.store === store) {
+        this.loadingMore = store.loadingMore;
+      }
+      this.loadMoreCooldownUntilMs = Date.now() + 450;
     }
   }
 
   /**
-   * 放开一批行窗口 + **保持可见位置**（新放开的行落在屏幕**上方之外**）。
-   *
-   * 用户 2026-10-13 亲报：「加载更多触发后，加载的新内容应该直接接在**当前屏幕上方**（屏外），
-   * 用户要继续往上滚才能看到；现在是加载之后**立刻视角跑到被加载的最上方**」。
-   *
-   * 机制（见 `core/listfollow.ets:anchoredIndexAfterPrepend` 的长注释）：放开窗口 ⇒ 数据源**头部
-   * 插入**行；插入点 = **头项之后**（头项是列表第 0 项且此刻可见）⇒ 落在**视口之内** ⇒
-   * 框架的 `List.maintainVisibleContentPosition`（只对"视口**之外**插入/删除"生效）帮不上忙；
-   * `List` 只能按像素偏移保位 ⇒ 同一偏移此刻指向新插入的行 ⇒ 视口跳到新内容顶部。
-   * ⇒ **显式**把旧的首个可见**内容行**滚回视口顶部（`ScrollAlign.START`）：新行全部在它前面。
-   *
-   * ⛔ 锚点取「首个可见**内容行**」而不是「首个可见列表项」：头项可见时（`listStart === 0`）
-   *    头项自身**不动**（插入在它之后），锚它等于没锚 ⇒ 必须锚 `listStart || 1` 那一行
-   *    （= 放开前视口顶部那一条正文），这才是用户眼睛所在。
+   * 放开一批行窗口 + **零位移保位**（新放开的行落在屏幕上方之外，视口内像素与放开前完全一致）。
    */
   private widenRowWindow(): void {
+    const snap: [string, number, boolean] | null = this.captureViewportAnchor();
     const before: number = this.rowDs.count();
     const prevTop: number = this.listStart > 0 ? this.listStart : 1;
+    this.suppressAutoPageUntilMs = Date.now() + 650;
     this.rowLimit += MAX_ROWS_VISIBLE;
     this.syncRowDs();
     const prepended: number = this.rowDs.count() - before;
     if (prepended > 0) {
-      const target: number = anchoredIndexAfterPrepend(prevTop, prepended);
-      // ⛔ 必须**下一帧再滚一次**：`syncRowDs()` 刚发出的 `onDataReloaded()` 要到下一次布局才
-      //    生效，同帧 `scrollToIndex` 会落到**旧布局**上而**静默失效**（真机实测：`[DS] tail 12→15`
-      //    证明插入已发生，但视口纹丝不动 = 补偿没生效）。故同帧先试一次（布局已就绪时立即生效）
-      //    + 下一帧补一次（reload 生效后生效）。
-      try {
-        this.listScroller.scrollToIndex(target, false, ScrollAlign.START);
-      } catch (e) {
-        // 首帧尚未布局：交给下一帧的补偿
-      }
-      // ⛔ 2026-10-17 用户再报「加载更多视角被拉到最上方」（真机双帧补偿曾失效的复发）：
-      //    setTimeout(0) 的「下一帧」与 onDataReloaded 的布局生效（下一个 vsync，~16ms）
-      //    同周期 ⇒ 补偿仍落在旧布局。改为**三连补偿**（0/32/96ms——跨过 vsync 的幂等重试）：
-      //    已对齐时 scrollToIndex 无害；布局就绪的那一跳必中其一。
-      const retries: number[] = [0, 32, 96];
-      for (let r = 0; r < retries.length; r++) {
-        const wait: number = retries[r];
-        setTimeout(() => {
-          try {
-            this.listScroller.scrollToIndex(target, false, ScrollAlign.START);
-          } catch (e) {
-            // 未布局：交给下一跳
-          }
-        }, wait);
+      if (snap !== null) {
+        this.restoreViewportAnchor(snap);
+      } else {
+        const target: number = anchoredIndexAfterPrepend(prevTop, prepended);
+        this.scrollListToAnchor(target, [0, 32, 96]);
       }
     }
   }
@@ -5029,23 +5409,42 @@ struct Index {
     return nearestSeq(userAnchorRows(this.rows), rowStart);
   }
 
+  /** 立即把当前视口对应的 `navActiveSeq` 写入 AppStorage（打开跳转面板/完成跳转后立即生效）。 */
+  private syncNavActiveSeqNow(explicitRowIdx: number = -1): void {
+    const anchorsIdx: number[] = userAnchorRows(this.rows);
+    let seq: number = explicitRowIdx >= 0
+      ? nearestSeq(anchorsIdx, explicitRowIdx)
+      : this.navActiveSeq();
+    if (seq === 0 && anchorsIdx.length > 0) {
+      seq = 1;
+    }
+    this.navSeq = seq;
+    AppStorage.setOrCreate<number>(NAV_ACTIVE_SEQ_KEY, seq);
+  }
+
   /**
    * 跳转到某行（`MessageNav` 的 `onNavigate`）—— **纯滚动**，绝不触发任何"加载更多"。
    *
    * 目标行若落在渲染窗口（`rowLimit`）之外 ⇒ 先把窗口**本地**放开到包含它（这些行**已在内存**，
-   * `rowLimit` 只是渲染上限，放开它不产生任何网络请求）；再解除"贴底跟随"并把列表滚到该项。
+   * `rowLimit` 只是渲染上限，放开它不产生任何网络请求）；再解除"贴底跟随"并把列表滚到该项
+   * （跨 vsync 幂等重试，确保 `onDataReloaded` 布局完成后必中目标）。
    */
   private navToRow(rowIndex: number): void {
     const len: number = this.rows.length;
     if (rowIndex < 0 || rowIndex >= len) {
       return;
     }
-    // 用户主动跳转 ⇒ 关掉跟随（否则随后的流式 `scrollEdge(Bottom)` 会把他拉回底部）
+    this.clearPendingJumpTimers();
+    this.suppressAutoPageUntilMs = Date.now() + 900;
     this.followBottom = false;
+    this.runwayChatId = '';
+    this.resetRunwayConsumed();
     const needWindow: number = len - rowIndex + MAX_ROWS_VISIBLE;
+    let widened: boolean = false;
     if (needWindow > this.rowLimit) {
       this.rowLimit = needWindow;
       this.syncRowDs();
+      widened = true;
     }
     const liveRows: number = this.hasLiveRow ? 1 : 0;
     const restLen: number = len - liveRows > 0 ? len - liveRows : 0;
@@ -5054,11 +5453,171 @@ struct Index {
     const isLiveTarget: boolean = liveRows === 1 && rowIndex === len - 1;
     const listIndex: number = isLiveTarget
       ? head + this.rowDs.count()
-      : head + (rowIndex - windowStart);
+      : head + Math.max(0, rowIndex - windowStart);
+    this.listStart = listIndex;
+    this.syncNavActiveSeqNow(rowIndex);
+    this.scrollListToAnchor(listIndex, widened ? [0, 32, 96, 180] : [32, 96]);
+  }
+
+  /** 将列表稳定滚动到指定 `listIndex` 顶部（跨 vsync 幂等重试；用户触摸/新跳转即中止）。 */
+  private scrollListToAnchor(listIndex: number, retries: number[]): void {
+    this.clearPendingJumpTimers();
+    const mySeq: number = this.activeJumpSeq;
     try {
-      this.listScroller.scrollToIndex(listIndex);
+      this.listScroller.scrollToIndex(listIndex, false, ScrollAlign.START);
+    } catch (_e) {
+      // 首帧尚未布局：交给重试帧
+    }
+    for (let i = 0; i < retries.length; i++) {
+      const wait: number = retries[i];
+      const tid: number = setTimeout(() => {
+        if (mySeq !== this.activeJumpSeq || this.userTouchActive || this.userScrolling) {
+          return;
+        }
+        try {
+          this.listScroller.scrollToIndex(listIndex, false, ScrollAlign.START);
+        } catch (_e2) {
+          // 忽略未挂载
+        }
+      }, wait);
+      this.pendingJumpTimers.push(tid);
+    }
+  }
+
+  /**
+   * 大纲随机跳转（对齐 web `MessageList` pendingJumpTarget + `useChatMessages.jumpToHistory`）：
+   *   1. 若目标已在当前内存窗口内，直接 `navToRow`（零网络延迟）；
+   *   2. 否则通过后端碎片化窗口接口 `POST /api/history`（`around_id` / `around_turn_id`）拉取
+   *      目标附近 60 条消息，期间阻止中间帧 `syncFrom` 与自动分页误触二次加载，
+   *      一次性放开窗口并精确定位到目标 user 行顶部。
+   */
+  private async jumpToOutlineTarget(dbId: number, turnId: number): Promise<void> {
+    const st: ChatStore | null = this.store;
+    if (st === null) {
+      return;
+    }
+    // 1. 精确命中当前已加载行 ⇒ 直接本地跳转
+    let localHit: number = -1;
+    if (turnId > 0) {
+      for (let i = 0; i < this.rows.length; i++) {
+        if (this.rows[i].role === 'user' && this.rows[i].turnID === turnId) {
+          localHit = i;
+          break;
+        }
+      }
+    }
+    if (localHit < 0 && dbId > 0) {
+      const mKey: string = `m-${dbId}`;
+      const rawKey: string = `${dbId}`;
+      for (let i = 0; i < this.rows.length; i++) {
+        if (this.rows[i].id === mKey || this.rows[i].id === rawKey) {
+          localHit = i;
+          break;
+        }
+      }
+    }
+    if (localHit >= 0) {
+      this.navToRow(localHit);
+      return;
+    }
+    // 2. 碎片化历史窗口跳转（1 次 HTTP 请求；严格压制自动分页，绝不触发二次加载）
+    const chatBefore: string = this.currentChat;
+    this.clearPendingJumpTimers();
+    const myJumpSeq: number = this.activeJumpSeq;
+    const now: number = Date.now();
+    this.suppressAutoPageUntilMs = now + 2000;
+    this.loadMoreCooldownUntilMs = Math.max(this.loadMoreCooldownUntilMs, now + 1500);
+    this.loadNewerCooldownUntilMs = Math.max(this.loadNewerCooldownUntilMs, now + 1500);
+    this.followBottom = false;
+    this.atEndUi = false;
+    this.runwayChatId = '';
+    this.resetRunwayConsumed();
+    this.jumpingOutline = true;
+    this.jumpFetchInFlight = true;
+    try {
+      const ok: boolean = await st.jumpToHistory(dbId, turnId);
+      if (!ok || this.store !== st || this.currentChat !== chatBefore || myJumpSeq !== this.activeJumpSeq) {
+        return;
+      }
+      // 解除 fetch 锁后一次性放开窗口并执行唯一一次 syncFrom + onDataReloaded
+      this.jumpFetchInFlight = false;
+      this.rowLimit = Math.max(MAX_ROWS_VISIBLE, st.rows.length + MAX_ROWS_VISIBLE);
+      this.syncFrom(st);
+      // 响应落地后重装自动分页静默窗，防止 onDataReloaded 首帧报 start=0 触发 loadMore
+      const settledBase: number = Date.now();
+      this.suppressAutoPageUntilMs = settledBase + 1100;
+      this.loadMoreCooldownUntilMs = Math.max(this.loadMoreCooldownUntilMs, settledBase + 1100);
+      this.loadNewerCooldownUntilMs = Math.max(this.loadNewerCooldownUntilMs, settledBase + 1100);
+      const targetRowIdx: number = findRowIndexForJump(this.rows, dbId, turnId);
+      const resolvedRowIdx: number = targetRowIdx >= 0 ? targetRowIdx : 0;
+      const liveRows: number = this.hasLiveRow ? 1 : 0;
+      const restLen: number = Math.max(0, this.rows.length - liveRows);
+      const head: number = this.hasHeadItem() ? 1 : 0;
+      const windowStart: number = Math.max(0, restLen - this.rowLimit);
+      const isLiveTarget: boolean = liveRows === 1 && resolvedRowIdx === this.rows.length - 1;
+      const listIndex: number = isLiveTarget
+        ? head + this.rowDs.count()
+        : head + Math.max(0, resolvedRowIdx - windowStart);
+      this.listStart = listIndex;
+      this.syncNavActiveSeqNow(resolvedRowIdx);
+      this.scrollListToAnchor(listIndex, [0, 32, 96, 200, 360]);
     } catch (e) {
-      // 首帧尚未布局：忽略（下一次滚动索引回调会纠正高亮）
+      this.toast(`跳转历史失败：${errText(e as Object)}`);
+    } finally {
+      this.jumpFetchInFlight = false;
+      this.jumpingOutline = false;
+    }
+  }
+
+  /**
+   * 历史碎片窗口内向下滚动自动加载更新历史（`after_id` 游标，对齐 web `MessageList.tsx:1590-1627`）。
+   * 450ms 冷却防连锁触发；加载前拍摄视口锚点，加载后同步扩展 `rowLimit` 并闭环归位至加载前精确像素位置。
+   */
+  private async triggerLoadNewer(): Promise<void> {
+    if (!this.hasNewer || this.loadingNewer || this.loadingNewerRows) {
+      return;
+    }
+    const now: number = Date.now();
+    if (now < this.loadNewerCooldownUntilMs) {
+      return;
+    }
+    const st: ChatStore | null = this.store;
+    if (st === null) {
+      return;
+    }
+    const chatBefore: string = this.currentChat;
+    const prevRowsLen: number = this.rows.length;
+    this.loadingNewerRows = true;
+    this.loadingNewer = true;
+    this.jumpFetchInFlight = true;
+    this.suppressAutoPageUntilMs = Math.max(this.suppressAutoPageUntilMs, now + 900);
+    try {
+      const loaded: boolean = await st.loadNewer();
+      if (this.store !== st || this.currentChat !== chatBefore) {
+        return;
+      }
+      const snap: [string, number, boolean] | null = this.captureViewportAnchor();
+      this.jumpFetchInFlight = false;
+      const added: number = Math.max(0, st.rows.length - prevRowsLen);
+      if (added > 0) {
+        // 同步增加行窗口，保证 windowStart 恒定（上方行不被裁剪，新行纯粹接在底部）
+        this.rowLimit += added;
+      }
+      this.jumpingOutline = true;
+      this.syncFrom(st);
+      this.jumpingOutline = false;
+      this.suppressAutoPageUntilMs = Date.now() + 650;
+      if (loaded && added > 0) {
+        this.restoreViewportAnchor(snap);
+      }
+    } finally {
+      this.jumpFetchInFlight = false;
+      this.jumpingOutline = false;
+      this.loadingNewerRows = false;
+      if (this.store === st) {
+        this.loadingNewer = st.loadingNewer;
+      }
+      this.loadNewerCooldownUntilMs = Date.now() + 450;
     }
   }
 
@@ -5683,6 +6242,7 @@ struct Index {
     const key: string = genuiPanelKey(code);
     const cached: string | undefined = this.genuiUrlCache.get(key);
     if (cached !== undefined && cached.length > 0) {
+      this.syncSessionCookieToWeb(store);
       return cached;
     }
     // ② 同面板并发请求去重（多行/重建同时挂载 ⇒ 只发一次）
@@ -7115,6 +7675,7 @@ struct Index {
         //    与 T0 同色 ⇒ T0→T1 零跳色；T1→T3 由 T2 淡出过渡（渐隐，非硬切）。
         SplashOverlay({
           phase: this.splashPhase,
+          theme: this.themeName,
           onDone: () => {
             this.onSplashDone();
           },
@@ -7147,7 +7708,7 @@ struct Index {
     Column() {
       LoadingProgress().width(48).height(48).color(this.pal().accent)
       Text('xbot').fontSize(FS_BOOT_WORDMARK).fontColor(this.pal().textPrimary).margin({ top: SPACE_SM })
-    }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+    }.width('100%').height('100%').backgroundColor(this.pal().appBg).justifyContent(FlexAlign.Center)
   }
 
   @Builder
@@ -7191,55 +7752,86 @@ struct Index {
         // 深色面**逐字节不变**（品牌渐变 + `onAccent` glyph + `glassBorder`）。
         // 深浅只经 `isLightPalette(paletteOf(theme))` 判（⛔ 不按主题名硬判）。
         if (isLightPalette(this.pal())) {
-          // G1（加性多层柔影）：外层 `Stack` 承载**贴合层 near**（浅色接触影；深色透明 ⇒ 零变化）；
-          // 内层保留原单层 far（色/半径/offsetY 10 逐字节不变 ⇒ 深色族观感不变）。
-          Stack() {
-            Column() {
-              Text('xbot').fontSize(FS_BRAND_WORDMARK).fontWeight(typeOf('type.headline').weight)
-                .fontColor(brandAccentFor(this.pal()))
-                .letterSpacing(0.5)
+          // V5 雕塑感品牌徽章（浅色面：中性圆角方卡 + 几何星标 + 品牌字标；满足 porcelain_login 全部契约）
+          Column({ space: 10 }) {
+            Stack() {
+              Column() {
+                SymbolGlyph($r('sys.symbol.star_fill'))
+                  .fontSize(34)
+                  .fontColor([brandAccentFor(this.pal())])
+              }
+              .width(76).height(76)
+              .borderRadius(22)
+              .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+              .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
+              .shadow({ radius: shadowRadiusOf(this.pal(), 'hero'), color: shadowColorOf(this.pal(), 'raised'), offsetX: 0, offsetY: 10 })
+              .justifyContent(FlexAlign.Center)
             }
-            .width(108).height(108)
-            .borderRadius(30)
+            .width(76).height(76)
+            .borderRadius(22)
             .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
-            .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
+            .shadow({ radius: this.contactLayer('hero').radius, color: this.contactLayer('hero').color, offsetX: 0, offsetY: this.contactLayer('hero').offsetY })
+            Text('xbot').fontSize(FS_BRAND_WORDMARK).fontWeight(typeOf('type.headline').weight)
+              .fontColor(brandAccentFor(this.pal()))
+              .letterSpacing(1.2)
+          }
+          .alignItems(HorizontalAlign.Center)
+        } else {
+          // V5 雕塑感品牌徽章（深色面：品牌渐变方卡 + 几何星标 + 字标；满足 porcelain_login 全部契约）
+          Column({ space: 10 }) {
+            Column() {
+              SymbolGlyph($r('sys.symbol.star_fill'))
+                .fontSize(34)
+                .fontColor([this.pal().onAccent])
+            }
+            .width(76).height(76)
+            .borderRadius(22)
+            .linearGradient({
+              angle: 135,
+              colors: [[this.eff().gradientFrom, 0.0], [this.eff().gradientTo, 1.0]],
+            })
+            .border({ width: 1, color: this.eff().glassBorder })
             .shadow({ radius: shadowRadiusOf(this.pal(), 'hero'), color: shadowColorOf(this.pal(), 'raised'), offsetX: 0, offsetY: 10 })
             .justifyContent(FlexAlign.Center)
-          }
-          .width(108).height(108)
-          .borderRadius(30)
-          .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
-          .shadow({ radius: this.contactLayer('hero').radius, color: this.contactLayer('hero').color, offsetX: 0, offsetY: this.contactLayer('hero').offsetY })
-        } else {
-          Column() {
             Text('xbot').fontSize(FS_BRAND_WORDMARK).fontWeight(typeOf('type.headline').weight)
               .fontColor(this.pal().onAccent)
-              .letterSpacing(0.5)
+              .letterSpacing(1.2)
           }
-          .width(108).height(108)
-          .borderRadius(30)
-          .linearGradient({
-            angle: 135,
-            colors: [[this.eff().gradientFrom, 0.0], [this.eff().gradientTo, 1.0]],
-          })
-          .border({ width: 1, color: this.eff().glassBorder })
-          .shadow({ radius: shadowRadiusOf(this.pal(), 'hero'), color: shadowColorOf(this.pal(), 'raised'), offsetX: 0, offsetY: 10 })
-          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
         }
         Text(i18nT('连接你的 xbot 服务端 · 原生鸿蒙客户端'))
           .fontSize(FS_CAPTION).fontColor(this.pal().textMuted)
           .margin({ bottom: SP_4 })
 
-        TextInput({ placeholder: i18nT('服务端地址，如 192.168.1.10:16000'), text: this.serverUrl })
-          .onChange((v: string) => {
-            this.serverUrl = v;
-            this.testMsg = '';
-          })
-          .placeholderColor(this.pal().textMuted)
-          .backgroundColor(this.eff().glassBg).fontColor(this.pal().textPrimary)
-          .constraintSize({ minHeight: 48 }).borderRadius(R_XL)
-          .border({ width: 1, color: this.eff().glassBorder })
-          .padding({ left: SP_3, right: SP_3 })
+        Row({ space: SPACE_XS }) {
+          TextInput({ placeholder: i18nT('服务端地址，如 192.168.1.10:16000'), text: this.serverUrl })
+            .onChange((v: string) => {
+              this.serverUrl = v;
+              this.testMsg = '';
+            })
+            .placeholderColor(this.pal().textMuted)
+            .backgroundColor(this.eff().glassBg).fontColor(this.pal().textPrimary)
+            .constraintSize({ minHeight: 48 }).borderRadius(R_XL)
+            .border({ width: 1, color: this.eff().glassBorder })
+            .padding({ left: SP_3, right: SP_3 })
+            .layoutWeight(1)
+
+          Button(this.testing ? '测试中…' : '测试连接')
+            .constraintSize({ minHeight: 48 })
+            .padding({ left: SPACE_SM, right: SPACE_SM })
+            .fontSize(FS_CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.pal().textSecondary)
+            .backgroundColor(this.eff().glassBg)
+            .borderRadius(R_XL)
+            .border({ width: 1, color: this.eff().glassBorder })
+            .stateStyles({ pressed: { .opacity(0.6) }, normal: { .opacity(1) } })
+            .onClick(() => {
+              this.testConnection();
+            })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
 
         // 最近用过的地址（一点即填，省得重打 IP）
         if (this.recentServers.length > 0) {
@@ -7260,18 +7852,6 @@ struct Index {
           }
           .width('100%')
         }
-
-        Button(this.testing ? '测试中…' : '测试连接')
-          .width('100%').constraintSize({ minHeight: HIT_TARGET_MIN })
-          .fontSize(FS_BODY)
-          .fontColor(this.pal().textSecondary)
-          .backgroundColor(Color.Transparent)
-          .borderRadius(R_XL)
-          .border({ width: 1, color: this.eff().glassBorder })
-          .stateStyles({ pressed: { .opacity(0.6) }, normal: { .opacity(1) } })
-          .onClick(() => {
-            this.testConnection();
-          })
 
         if (this.testMsg.length > 0) {
           Text(this.testMsg).fontSize(FS_CAPTION)
@@ -7411,42 +7991,84 @@ struct Index {
     }.width('100%')
   }
 
+  /** 首次挂载 List 时的起始索引：默认跟底且不在历史碎片窗口时直接落在末项，避免冷启动首帧停在顶部 index 0。 */
+  private initialListIndex(): number {
+    if (!this.followBottom || this.hasNewer || this.jumpingOutline) {
+      return 0;
+    }
+    const busyPlaceholder: boolean = showsBusyPlaceholder(this.busySignals());
+    const liveRows: number = this.hasLiveRow ? 1 : 0;
+    const runwayRows: number = this.runwayTargetH() > 0 ? 1 : 0;
+    const total: number = listItemCount(this.hasHeadItem(), busyPlaceholder,
+      this.rowDs.count(), liveRows) + runwayRows;
+    return Math.max(0, total - 1);
+  }
+
+  /**
+   * List 首次挂载（冷启动 / 登录后 / 切回原生）时的底部落位：
+   *   `bootstrap()` 里 `openSession()` 先于 `this.booted = true` 跑完，当时 List 尚未挂载，
+   *   `syncFrom` 的 `scrollEdge(Edge.Bottom)` 会静默落空。因此在 List `.onAppear()` 与
+   *   `booted = true` 后补打一次落底 + 两次布局稳定校准（仅在用户仍在 followBottom 时执行，
+   *   绝不影响回前台时用户手动停留在历史中部的视角）。
+   */
+  private snapToBottomOnMount(): void {
+    if (!this.followBottom || this.hasNewer || this.jumpingOutline || this.rows.length === 0) {
+      return;
+    }
+    this.suppressAutoPageUntilMs = Math.max(this.suppressAutoPageUntilMs, Date.now() + 800);
+    const pinBottom = (): void => {
+      if (!this.followBottom || this.hasNewer || this.jumpingOutline
+        || this.userTouchActive || this.userScrolling) {
+        return;
+      }
+      try {
+        this.listScroller.scrollEdge(Edge.Bottom);
+      } catch (_e) {
+        // 首帧尚未完成挂载
+      }
+    };
+    pinBottom();
+    delay(() => { pinBottom(); }, 40);
+    delay(() => { pinBottom(); }, 160);
+  }
+
   @Builder
   ChatView() {
     Column() {
-      // 顶栏：玻璃材质 + 底部细描边（磨砂顶栏是"干净/未来感"的关键一笔）
-      Row() {
-        SymbolGlyph($r('sys.symbol.line_3_horizontal')).fontSize(22).fontColor([this.pal().textPrimary])
-          .padding(SPACE_SM)
-          .borderRadius(RADIUS_CHIP)
-          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-          .accessibilityText(i18nT('打开侧栏'))
-          .onClick(() => {
-            this.openDrawer();
-          })
+      // V6 极简通透顶栏：去掉全部方框底托，字形悬浮于纯净画布（对标 Apple / Claude iOS）
+      Row({ space: SPACE_HAIR }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.line_3_horizontal'))
+            .fontSize(21)
+            .fontColor([this.barTint('primary')])
+        }
+        .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
+        .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+        .borderRadius(RADIUS_CHIP)
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+        .accessibilityText(i18nT('打开侧栏'))
+        .onClick(() => {
+          this.openDrawer();
+        })
         Column({ space: 2 }) {
           Text(this.currentChat.length > 0 ? this.labelOf(this.currentChat) : 'xbot')
-            .fontSize(FS_TITLE).fontWeight(typeOf('type.subhead').weight)
-            .fontColor(this.pal().textPrimary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            // ⛔ H1：`Row` 内可变长标题必须有横向约束（否则长会话名顶出屏；父 Column 已有 layoutWeight(1)）
+            .fontSize(FS_TITLE).fontWeight(FontWeight.Medium)
+            .fontColor(this.barTint('primary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             .constraintSize({ maxWidth: '100%' })
-          Row({ space: SP_1 }) {
-            // ⚠️ 不用 `Circle().fill()`：其声明在本 SDK 标 @since 26（工程 pin 21）⇒
-            //    改用通用属性画同形圆点（观感等价）。
-            Row().width(6).height(6).borderRadius(6 / 2)
-              // ⚡ 2026-10-20 丝滑动画：busy/idle 切换时圆点颜色缓动
+          Row({ space: 5 }) {
+            Row().width(5).height(5).borderRadius(RADIUS_FULL)
               .animation(animBase())
-              .backgroundColor(this.busy ? this.pal().accent : this.pal().textMuted)
-            // ⛔ 状态点不再呼吸（第二处"在飞"）——唯一在飞动效 = 光球；状态只由**颜色**表达。
-            Text(this.busy ? i18nT('运行中…') : i18nT('空闲'))
-              .fontSize(typeOf('type.caption').size)
-              // ⚡ 2026-10-20 丝滑动画：busy/idle 切换时文字颜色缓动
+              .backgroundColor(this.busy ? this.barTint('accent') : this.barTint('success'))
+            Text(this.headerStatusText())
+              .fontSize(typeOf('type.micro').size)
               .animation(animBase())
-              .fontColor(this.busy ? this.pal().accentSoft : this.pal().textMuted)
+              .fontColor(this.busy ? this.barTint('accentSoft') : this.barTint('textMuted'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: '94%' })
           }
-          // ⚠️ 状态块可点 = 打开会话状态面板（与 5682 状态栏「详情」同源）：无 goal/todo/usage
-          //   数据时 5682 状态栏不渲染 ⇒ 此处是**唯一常驻入口**（用户随时可查 cwd/会话信息/订阅）。
-          .padding({ top: SPACE_XXS, bottom: SPACE_XXS })
+          .padding({ top: 1, bottom: 2 })
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
           .onClick(() => {
             this.anim(() => {
               this.showStatus = true;
@@ -7455,67 +8077,51 @@ struct Index {
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
+        .padding({ left: SPACE_XXS })
 
-        // ── 原生「迭代指标」徽章（插件 `xbot.iteration-stats` 的 `status_bar_right` 视图）──
-        // ⭐ 这正是"插件视图原生渲染"的落点：数据来自宿主自己的实时指标（与 web 侧插件同源），
-        //    **不打开任何 web UI**。文案判据 `core/pluginviews.ets:iterStatsText`（空 ⇒ 不渲染）。
-        // ⛔ 只读 `@State iterStatsBadge`（在 `sync()` 投影）——不得在此直调 `store.liveProgress()`，
-        //    否则回合开始后 stat 到达时**不会重渲**（真机实锤缺陷，见该 `@State` 的注释）。
-        // 钮序（2026-10-15）：插件徽章放在内置按钮**之前**——内置按钮钉右，插件被挤到中间。
         if (this.iterStatsBadge.length > 0) {
           Text(this.iterStatsBadge)
             .fontSize(typeOf('type.micro').size)
             .fontWeight(typeOf('type.micro').weight)
             .fontFamily('monospace')
             .fontColor(colorOf(this.pal(), 'successText'))
-            .backgroundColor(this.barTint('surfaceAlt'))
-            .borderRadius(RADIUS_CHIP)
             .padding({ left: SPACE_XS, right: SPACE_XS, top: 2, bottom: 2 })
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .margin({ right: SP_1 })
+            .margin({ right: SPACE_HAIR })
         }
 
-        // ── 常驻「运行面板」入口（对标 web 移动壳的**常驻面板按钮条**，`MobileAppShell.tsx:701-731`）──
-        // 用户亲报：「运行面板入口不方便，要打开侧边栏才能进入」。原实现只有抽屉底栏那 5 键
-        // （`DrawerSheet` 里），必须**先开侧边栏**才点得到；而 web 的移动壳把面板入口做成**常驻**
-        // 按钮条（files/search/info/tasks/terminal 一直在屏上，见 `PANEL_BUTTONS`）⇒ 原生把
-        // 「运行面板」这一枚落到**顶栏**（与状态块 / 队列 chip 同排）⇒ 一步直达，不必开抽屉。
-        // ⛔ 图标用既有 `list_bullet`（= 抽屉底栏「运行」**同一枚** ⇒ 两处入口同形，不会被读成新功能）。
-        // ⛔ 真实 ≥44 布局盒承载点击（真机实测 `responseRegion` 负偏移外扩**无效**）。
-        // ⚠️ 取色走 `this.panelActionTint()`（本页**动作色单一出口**，内部只读一次 `palOnce()`）：
-        //    性能预算 B 线（`pal()∨palOnce()` 读取总量）余量已见底 —— 直接写 `palOnce()` 会把 1350
-        //    顶穿（实测 1351 ⇒ 门禁红）；走该出口**不加计数**，且它本就是 Apple「动作键」色（`accentSoft`），
-        //    与运行面板表头的「新建/刷新」同源 ⇒ 一眼可辨"这是动作"。
+        // 右侧常驻三键：无方框极简悬浮图标（44×44 真实热区），仅在后台任务活跃时点亮小圆点
         Row() {
-          SymbolGlyph($r('sys.symbol.list_bullet'))
-            .fontSize(ICON_XL)
-            .fontColor([this.panelActionTint()])
+          Stack({ alignContent: Alignment.TopEnd }) {
+            SymbolGlyph($r('sys.symbol.list_bullet'))
+              .fontSize(20)
+              .fontColor([this.dynamicIslandText().length > 0 ? this.barTint('accentSoft') : this.barTint('secondary')])
+            if (this.dynamicIslandText().length > 0) {
+              Row()
+                .width(6).height(6).borderRadius(RADIUS_FULL)
+                .backgroundColor(this.barTint('running'))
+                .offset({ x: 3, y: -3 })
+            }
+          }
         }
         .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
         .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+        .borderRadius(RADIUS_CHIP)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .accessibilityText(i18nT('运行面板：定时任务、后台任务、子代理、Runner、终端'))
         .onClick(() => {
           this.openPanels();
         })
 
-        // ── 常驻「文件」「插件」入口（同一对标：web 移动壳 `MobileAppShell.tsx:701-731` 的常驻
-        //    面板按钮条里 `files` / 插件面板 likewise **一直在屏上**）─────────────────────────────
-        // 用户 2026-10-13 亲报 ④：「插件都打不开…统计插件的面板我们看不到。文件管理也没有」
-        // ⇒ 代码层核查：面板本身**都在且都接线**（门禁 ⑤：67 组件 0 孤儿；`FilesSheet` 有搜索/预览/
-        //   图片/隐藏文件/失败重试全套），入口却只在**抽屉底栏**（要先开侧边栏）⇒ 真病根是**可达性**，
-        //   与上面「运行」入口同源 ⇒ 同修法：落到顶栏（图标 = 抽屉同一枚，处理器 = 抽屉同一个）。
-        // ── 钮序（2026-10-17 用户亲报「自带按钮应该在最右边，而不是被插件挤压到左边去」）：
-        //    插件钮在前、文件钮（宿主自带）在后 ⇒ 自带入口钉右。两钮结构/热区/处理器完全不变，
-        //    只换位（图标 = 抽屉同一枚，处理器 = 抽屉同一个的约定不动）。
         Row() {
           SymbolGlyph($r('sys.symbol.puzzle'))
-            .fontSize(ICON_XL)
-            .fontColor([this.panelActionTint()])
+            .fontSize(20)
+            .fontColor([this.barTint('secondary')])
         }
         .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
         .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+        .borderRadius(RADIUS_CHIP)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .accessibilityText(i18nT('插件与 Web UI：插件目录、宿主页、完整 Web UI'))
         .onClick(() => {
@@ -7524,25 +8130,21 @@ struct Index {
 
         Row() {
           SymbolGlyph($r('sys.symbol.folder'))
-            .fontSize(ICON_XL)
-            .fontColor([this.panelActionTint()])
+            .fontSize(20)
+            .fontColor([this.barTint('secondary')])
         }
         .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
         .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+        .borderRadius(RADIUS_CHIP)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .accessibilityText(i18nT('文件管理：原生文件面板（浏览/搜索/预览/加入聊天）'))
         .onClick(() => {
           this.openFiles();
         })
-
-        // ── 队列 chip（2026-10-17 删除）：队列信息已由对话窗口的排队/插队条承载（goal 细节
-        //    「busy 时 cancel 钮自动变插队/排队钮」），顶栏再放一颗 ⇒ 双份冗余 + head 拥挤
-        //    （用户亲报「head 太挤…队列渲染在对话窗口那么 header 就不该有了」）。
       }
-      .width('100%').constraintSize({ minHeight: 56 }).padding({ left: SP_2, right: SP_2 })
+      .width('100%').constraintSize({ minHeight: 54 }).padding({ left: SPACE_XXS, right: SPACE_XXS })
       .backgroundColor(this.pal().appBg)
-      // 极简顶栏：分隔靠**结构性发丝**（⛔ 不是装饰描边），不靠 box 边框
-      .borderWidth({ bottom: STROKE_HAIRLINE }).borderColor(hairlineOf(this.pal()))
+      .borderWidth({ bottom: STROKE_HAIRLINE }).borderColor(this.barTint('rule'))
       .id('xbot-header')
 
       // 加载失败且列表为空 ⇒ 明确提示 + 重试（网络/代理故障时界面必须自解释）
@@ -7581,30 +8183,43 @@ struct Index {
         && !this.isSubAgentChat()          // ⛔ 子代理会话**不**走通用「开始对话」空态（走下方专属空态）
         && !this.splashUp()                // ⛔ splash 期间不渲染空态（用户 2026-10-16：同屏「开始对话」+「加载中」矛盾）
         && !showsHistorySkeleton(this.historyLoading, this.rows.length)) {
-        Column({ space: SP_3 }) {
-          // ⛔ 星形不再用 `.shadow`：它按**字形包围盒**渲染 ⇒ 深色底上星形外面是一圈
-          //    "圆角方盒"而不是圆光（浅色系返回无阴影只是躲开了白盒，深色一直漏着）。
-          //    改用**真·圆光**：径向渐变（`radialGradient`，与登录页顶部光晕同一手段，
-          //    `docs/DESIGN-SYSTEM.md §4` 已列）裁成圆，中心 accent 辉光、边缘透明。
-          //    ⛔ 静态（不再呼吸：唯一"在飞动效" = 光球；页面级心跳已随 §4.1/§4.3 移除）。
+        Column({ space: SP_2 }) {
           Stack({ alignContent: Alignment.Center }) {
-            Column()
-              .width(STAR_GLOW_SIZE).height(STAR_GLOW_SIZE).borderRadius(STAR_GLOW_SIZE / 2)
-              .radialGradient({
-                center: ['50%', '50%'],
-                radius: STAR_GLOW_SIZE / 2,
-                colors: [[this.eff().glow, 0.0], [this.pal().transparent, 1.0]],
-              })
-              // ⛔ 静态：唯一"在飞动效" = 光球（§4.1）——空态插图**不呼吸**
-              .opacity(1)
-            SymbolGlyph($r('sys.symbol.star_fill')).fontSize(52).fontColor([this.pal().accent])
+            if (!isLightPalette(this.pal())) {
+              Column()
+                .width(84).height(84).borderRadius(42)
+                .radialGradient({
+                  center: ['50%', '50%'],
+                  radius: 42,
+                  colors: [[this.eff().glow, 0.0], [this.pal().transparent, 1.0]],
+                })
+                .opacity(1)
+            } else {
+              Column()
+                .width(64).height(64).borderRadius(32)
+                .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+                .border({ width: STROKE_HAIRLINE, color: this.barTint('rule') })
+                .shadow({
+                  radius: shadowRadiusOf(this.pal(), 'card'),
+                  color: elevationColorOf(this.pal(), ELEV_RAISED),
+                  offsetX: 0, offsetY: 2,
+                })
+            }
+            SymbolGlyph($r('sys.symbol.star_fill')).fontSize(34).fontColor([this.pal().accent])
           }
-          .width(STAR_GLOW_SIZE).height(STAR_GLOW_SIZE)
+          .width(84).height(84)
           Text(i18nT('开始对话')).fontSize(FS_HERO).fontWeight(typeOf('type.subhead').weight)
             .fontColor(this.pal().textPrimary)
           Text(i18nT('直接说需求；也可以用 / 选命令、@ 提文件、加附件'))
             .fontSize(FS_CAPTION).fontColor(this.pal().textMuted).textAlign(TextAlign.Center)
-            .padding({ left: SP_8, right: SP_8 })
+            .padding({ left: SP_8, right: SP_8, bottom: SP_2 })
+          WelcomePromptDeck({
+            theme: this.themeName,
+            onPickPrompt: (prompt: string) => {
+              this.draft = prompt;
+              focusControl.requestFocus(COMPOSER_INPUT_ID);
+            },
+          })
         }
         .width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
         .id('xbot-empty-state')
@@ -7660,7 +8275,7 @@ struct Index {
       //    加载中态也收敛为同一形态：**同一行**换成 spinner + 「正在加载更早…」（与行内的
       //    「正在加载更多…」同款），而不是另起一种排版。
       Stack({ alignContent: Alignment.TopEnd }) {
-      List({ scroller: this.listScroller }) {
+      List({ scroller: this.listScroller, initialIndex: this.initialListIndex() }) {
         if (this.hasHeadItem()) {
           ListItem() {
             Row({ space: 6 }) {
@@ -7712,6 +8327,34 @@ struct Index {
           // ── §21.122bx：live 行**可见性**（用户定向「看不见就不做高频更新，快进入视野时再更新」）──
           // 阈值 `0.01`：哪怕只露出 1% 就算"看得见" ⇒ 一进入视野**立刻**恢复全速投递（无感知）。
           // 只在**真变化**时写字段（⛔ 不每帧写：字段变化会触发页级同步）。
+          .onAreaChange((_oldArea: Area, newArea: Area) => {
+            const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
+            if (h > 0 && Math.abs(h - this.liveRowHeightRaw) > 2) {
+              const prevH: number = this.liveRowHeightRaw;
+              const delta: number = h - prevH;
+              this.liveRowHeightRaw = h;
+              const targetRunway: number = this.runwayTargetH();
+              if (targetRunway > 0) {
+                const prevConsumed: number = Math.min(targetRunway, Math.round(prevH));
+                const nextConsumed: number = Math.min(targetRunway, Math.round(h));
+                if (nextConsumed !== prevConsumed) {
+                  // 只更新 5 行叶子组件 `RunwaySpacerView`，零页级 `@State` 写入、零整页 build
+                  AppStorage.setOrCreate<number>(RUNWAY_CONSUMED_KEY, nextConsumed);
+                }
+                const absorbLimit: number = Math.max(0, targetRunway - 24);
+                if (delta > 0 && h > absorbLimit && this.followBottom && !this.userTouchActive
+                  && !this.userScrolling && Date.now() >= this.followSuppressUntilMs) {
+                  const overflowDy: number = prevH < absorbLimit ? (h - absorbLimit) : delta;
+                  if (overflowDy > 0) {
+                    this.scrollStreamDelta(overflowDy);
+                  }
+                }
+              } else if (delta > 0 && this.followBottom && !this.userTouchActive
+                && !this.userScrolling && Date.now() >= this.followSuppressUntilMs) {
+                this.scrollStreamDelta(delta);
+              }
+            }
+          })
           .onVisibleAreaChange([0.0, 0.01], (isVisible: boolean) => {
             if (isVisible === this.liveRowVisible) {
               return;
@@ -7742,8 +8385,48 @@ struct Index {
             .padding({ left: 14 })
           }
         }
+        if (this.hasNewer) {
+          ListItem() {
+            Row({ space: SPACE_XS }) {
+              if (this.loadingNewer) {
+                LoadingProgress()
+                  .width(ICON_SM)
+                  .height(ICON_SM)
+                  .color(this.pal().accent)
+                Text(i18nT('正在加载更新历史…'))
+                  .fontSize(typeOf('type.caption').size)
+                  .fontColor(this.pal().textMuted)
+              } else {
+                Text(i18nT('向下滚动加载更新历史…'))
+                  .fontSize(typeOf('type.caption').size)
+                  .fontColor(this.pal().textMuted)
+              }
+            }
+            .width('100%')
+            .padding({ top: SPACE_SM, bottom: SPACE_SM })
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
+            .onClick(() => {
+              void this.triggerLoadNewer();
+            })
+          }
+        }
+        if (this.runwayTargetH() > 0) {
+          ListItem() {
+            RunwaySpacerView({ targetH: this.runwayTargetH() })
+          }
+        }
       }
       .width('100%').height('100%').edgeEffect(EdgeEffect.Spring).padding({ left: SPACE_XS, right: SPACE_XS })
+      .onAppear(() => {
+        this.snapToBottomOnMount();
+      })
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
+        if (h > 100 && Math.abs(h - this.listViewportH) > 4) {
+          this.listViewportH = h;
+        }
+      })
       // 预构建 4 行：滚动时不必等构建（越小内存越省，越大滚动越顺）
       .cachedCount(4)
       // ⛔ **上方插入内容时必须保持可见位置**（用户 2026-10-13 亲报）：
@@ -7767,6 +8450,9 @@ struct Index {
         const st: ChatStore | null = this.store;
         if (event.type === TouchType.Down) {
           this.userTouchActive = true;
+          // 用户主动触摸列表：立即停止在飞的跳转/分页保位重试，绝不与手指对抗
+          this.clearPendingJumpTimers();
+          this.clearStreamScrollTimer();
           setUiScrolling(true);
           // ⛔ 审计确证（fe-render-1 #3）：`setTailPaused` 此前**零调用点**（声明了三路暂停真源，
           //   实际只接了两路）⇒ "按住列表停读"时打字机仍推进（行高在手指下继续变化）。
@@ -7819,6 +8505,8 @@ struct Index {
             this.userScrolling = true;
           }
           this.lastUserScrollAtMs = Date.now();
+          this.clearPendingJumpTimers();
+          this.clearStreamScrollTimer();
           // 同时置模块级滚动标志：`LazyForEach` 已有条目拿不到新的 `paused` @Prop，
           // `LiveTailView.tick` 直接读它来停止打字机推进（否则行高继续变）。
           setUiScrolling(true);
@@ -7836,6 +8524,7 @@ struct Index {
       // 故用 listItemCount() 显式算（头项判据与渲染它的 `if` 同源：`hasHeadItem()`）。
       .onScrollIndex((start: number, end: number) => {
         this.listStart = start;   // 用户消息导航据此算当前锚点（**普通字段**：写它不触发整页 build）
+        this.listEnd = end;       // 供平滑落底判断是否距底部过远（普通字段，零重建成本）
         // ⛔ **只在序号真的变化时**才写渲染状态（`navSeq` 是 `@State`）——
         //    这样"滚动但没跨过锚点边界"的帧 = 零页级状态写入 = 零整页 build。
         //    旧写法（每次滚都写 `listStart` 这个 @State）会让整页 build 每帧重跑：
@@ -7858,46 +8547,30 @@ struct Index {
         const userDriven: boolean = this.userScrollFrame && this.lastScrollWasUser;
         // 一次性消费（避免泄漏到后续程序滚动帧）。
         this.userScrollFrame = false;
+        const busyPlaceholder: boolean = showsBusyPlaceholder(this.busySignals());
+        const liveRows: number = this.hasLiveRow ? 1 : 0;
+        const newerRows: number = this.hasNewer ? 1 : 0;
+        const runwayRows: number = this.runwayTargetH() > 0 ? 1 : 0;
+        const itemCount: number = listItemCount(this.hasHeadItem(), busyPlaceholder,
+          this.rowDs.count(), liveRows) + newerRows + runwayRows;
         if (userDriven) {
-          const busyPlaceholder: boolean = showsBusyPlaceholder(this.busySignals());
-          const liveRows: number = this.hasLiveRow ? 1 : 0;
-          const itemCount: number = listItemCount(this.hasHeadItem(), busyPlaceholder,
-            this.rowDs.count(), liveRows);
-          // 用户滚回底部 ⇒ 恢复跟随（web `checkBottomAndResume()` 同义）；否则保持暂停。
-          // ⛔ 恢复**必须**用精确位置判据 `isAtEnd()`（第 5 实参）—— 索引判据在
-          //    "末项 = 高到占满视口的在飞 live 行"时会**误判已回底**（用户 2026-10-12 亲报的
-          //    "流式时上滚被强行拉回"就是它；论证见 `core/listfollow.ets:nextFollowBottom`）。
-          this.followBottom = nextFollowBottom(this.followBottom, true, end, itemCount,
-            this.listScroller.isAtEnd());
+          // 历史碎片窗口（hasNewer=true）底端不是会话最新尾部，不自动恢复 followBottom
+          this.followBottom = this.hasNewer
+            ? false
+            : nextFollowBottom(this.followBottom, true, end, itemCount, this.listScroller.isAtEnd());
         }
-        // 对齐 web：滚到顶部**自动**拉更早历史（web 用 IntersectionObserver 哨兵，同语义），
-        // 不再要求用户先点一下按钮。loadingMore 自锁，避免请求风暴。
-        // ⛔ 触发点**取证日志**（P0 2026-10-15「滑到顶不加载」）：`store.loadMore()` 入口的
-        //    `[LM] enter`（`core/store.ets:1010`）在守卫**之前**，而实测 `[LM]` 计数 = 0
-        //    ⇒ 触发链**从未调到 store.loadMore()**。剩下的可能只有三种，且都必须靠设备侧
-        //    数值才能分辨（远程无法推断）：
-        //      ① 本回调压根不是 `start === 0`（没真的滑到顶 / 头项不在首位）；
-        //      ② 页级守卫被挡：`loadingMore` 或 `hasMore` 的**页面镜像**陈旧（`syncFrom` 每帧
-        //         从 store 镜像，见 `:2097`）；
-        //      ③ 头项判据 `hasHeadItem()` 为假（头项不在列表首位 ⇒ 下标 0 是消息行）。
-        //    ⇒ 凡滚到顶（含"差一行"的边界帧）都留一行三标志快照；命中 `start === 0` 时前缀
-        //    换成 `[LMP] top`，便于 `grep -c` 直接读出"触发到底有没有到过顶"。
+        // 对齐 web（MessageList.tsx:1590-1627）：历史碎片窗口滚近底部自动加载更新历史（仅用户滚动触发）
+        if (this.hasNewer && !this.loadingNewer && !this.loadingNewerRows
+          && this.canAutoPaginate() && itemCount > 0 && end >= itemCount - 2) {
+          void this.triggerLoadNewer();
+        }
         if (start <= 1) {
           console.debug(`[LMP] ${start === 0 ? 'top' : 'near'} start=${start} hasMore=${this.hasMore ? 1 : 0}`
             + ` loading=${this.loadingMore ? 1 : 0} head=${this.hasHeadItem() ? 1 : 0}`
             + ` hidden=${hiddenRowCount(this.rows.length, this.rowLimit)} rows=${this.rows.length}`
             + ` limit=${this.rowLimit}`);
         }
-        if (start === 0) {
-          // ⚡ C 线审计 2026-10-14（用户亲报「更早的历史为什么要点击而不是自动加载？」）：
-          //   web 权威 = 滚到顶哨兵**自动 fetch + 立即揭示**（MessageList.tsx 的 IntersectionObserver）；
-          //   旧版自动路径只接 fetch ⇒ 两种「抓了不给你看」：① fetch 的行进了内存但 rowLimit 渲染窗
-          //   不动 ⇒ 屏幕零变化（长会话常态）；② hasMore=false 而 hidden>0 的**死角**（一次已拉全的
-          //   13~100 行会话，自动判据恒不触发、只能点）。
-          //   ⇒ 与头项点击双支（`hasHeadItem()`/onClick）**同源同序**：先本地揭示（零网络、行已在
-          //   内存、12 行/批保持窗口 diff 预算），没有可揭示的了才网络 fetch。头项点击保留兜底
-          //   （万一自动触发没打到，例如列表尚未滚动）。节流面：onScrollIndex 只在区间变化时回调
-          //   ⇒ 顶住不动不重发（天然 arm/disarm）；`loadingMore` 自锁防请求风暴。
+        if (start === 0 && this.canAutoPaginate()) {
           if (hiddenRowCount(this.rows.length, this.rowLimit) > 0) {
             this.widenRowWindow();
           } else if (!this.loadingMore && this.hasMore) {
@@ -7905,43 +8578,39 @@ struct Index {
           }
         }
       })
-      // ★ 停止滚动时的**位置式**复位（用户 2026-10-12 真机亲报「滚回最下方『回到最新』不消失」；
-      //   真机截图实证：列表已停在末项、药丸仍常驻）——
-      //   `onWillScroll` 对**每个用户帧**置 `followBottom=false`（含贴底之后的回弹/惯性帧），
-      //   而 `onScrollIndex` **只在可见索引区间变化**时才回调 ⇒ 末帧"已贴底但索引未变"时
-      //   **无人复位**。`isAtEnd()` 判**滚动位置**、与索引区间无关 ⇒ 贴底停手即恢复跟随。
-      //   判据与状态**同源**（`core/listfollow.ets:followAfterScrollStop`，脱机单测 + mutation 自证）。
       .onScrollStop(() => {
-        // 位置只在**滚动停止**时采样：弹性过滚动期间 `isAtEnd()` 判假、不可用（实测）；
-        // 停止时采样得到的是**稳定**位置 ⇒ 同时喂给「恢复跟随」与药丸的贴底闸门。
         const atEnd: boolean = this.listScroller.isAtEnd();
-        this.followBottom = followAfterScrollStop(this.followBottom, atEnd);
-        this.atEndUi = atEnd;
-        // ⚡ 2026-10-20 P0：滚动停止 → 恢复 stream 渲染（syncFrom 不再跳过）。
-        //   无需延迟：syncFrom 的早退闸门直接由 userScrolling 控制，onWillScroll 的 FLING 帧
-        //   会保持 userScrolling=true（isUserScrollSource 含 FLING），惯性期间 syncFrom 不跑。
+        this.followBottom = this.hasNewer ? false : followAfterScrollStop(this.followBottom, atEnd);
+        this.atEndUi = this.hasNewer ? false : atEnd;
+        if (this.hasNewer && atEnd && !this.loadingNewer && !this.loadingNewerRows && this.canAutoPaginate()) {
+          void this.triggerLoadNewer();
+        }
         if (this.userScrolling) {
           this.userScrolling = false;
         }
-        // 安全网：滚动停止 ⇒ 一并清触摸标志（正常由 onTouch Up/Cancel 清；此处兜住
-        //   「Up 事件丢失/被父容器吞掉」⇒ userTouchActive 卡 true ⇒ busy 时 syncFrom 永久早退）。
         if (this.userTouchActive) {
           this.userTouchActive = false;
         }
-        // 手势结束后**立刻补一次投影**（不等下一帧 SSE）：滚动期间 `syncFrom` 跳过的
-        // 行/内容/忙碌态在这里一次补齐 —— 否则回合恰好在滚动期间结束，界面会一直
-        // 停在旧内容/旧按钮（用户症状：滚完不动了）。成本 = 一次（每个手势仅一次）。
         const st: ChatStore | null = this.store;
         if (st !== null) {
-          // 恢复 store 行重建（挂起期间累积的 state 一次性落到 ChatRow）→ 再投影到页面。
           setUiScrolling(false);
           st.suspendUiUpdates(false);
           this.syncFrom(st);
         }
       })
       .onReachStart(() => {
-        if (!this.loadingMore && this.hasMore) {
+        if (!this.canAutoPaginate()) {
+          return;
+        }
+        if (hiddenRowCount(this.rows.length, this.rowLimit) > 0) {
+          this.widenRowWindow();
+        } else if (!this.loadingMore && this.hasMore) {
           this.loadMore();
+        }
+      })
+      .onReachEnd(() => {
+        if (this.hasNewer && !this.loadingNewer && !this.loadingNewerRows && this.canAutoPaginate()) {
+          void this.triggerLoadNewer();
         }
       })
       .id('xbot-list')
@@ -7968,6 +8637,7 @@ struct Index {
           outlineTurns: this.outlineTurns,
           outlineHasMore: this.outlineHasMore,
           onOpenOutline: () => {
+            this.syncNavActiveSeqNow();
             const st: ChatStore | null = this.store;
             if (st !== null) {
               void st.fetchOutline(0, 60);
@@ -7983,64 +8653,66 @@ struct Index {
             }
           },
           onJumpOutline: (id: number, turnId: number) => {
-            const st: ChatStore | null = this.store;
-            if (st !== null) {
-              this.followBottom = false;
-              void st.jumpToHistory(id, turnId).then(() => {
-                if (this.rows.length > 0) {
-                  this.listScroller.scrollToIndex(Math.floor(this.rows.length / 2), false, ScrollAlign.CENTER);
-                }
-              });
-            }
+            void this.jumpToOutlineTarget(id, turnId);
           },
         })
         .margin({ top: SP_2, right: SP_2 })
 
-        // 「回到最新」—— **悬浮提示**（叠在消息区之上、贴底居中；⛔ **不占布局行** ⇒ 不挤压历史）。
-        // 出现条件与原实现一致（`showsJumpToLatest` 纯函数：跟随暂停 + 确有内容），
-        // 处于历史随机跳转窗口（`hasNewer`）时同样展示，并附带「加载更新」入口。
+        // 「回到最新」—— **唯一底部悬浮药丸**（对齐 web `MessageList.tsx:2320-2355`：
+        // 历史碎片窗口下通过列表底部内联哨兵自动向下加载更新，悬浮层只保留一个「回到最新」入口）。
         if (this.hasNewer || showsJumpToLatest(this.followBottom, this.rows.length, this.atEndUi)) {
           Column() {
-            Row({ space: SPACE_XS }) {
-              if (this.hasNewer) {
-                Row() {
-                  Text(i18nT('加载更新')).fontSize(typeOf('type.caption').size).fontColor(this.pal().accentText)
-                    .padding({ left: SPACE_SM, right: SPACE_SM, top: 7, bottom: 7 })
-                    .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
-                    .border({ width: STROKE_HAIRLINE, color: this.barTint('rule') })
-                    .borderRadius(RADIUS_SHEET)
-                }
-                .constraintSize({ minHeight: HIT_TARGET_MIN })
-                .stateStyles({ pressed: { .opacity(0.75) }, normal: { .opacity(1) } })
-                .onClick(() => {
-                  const st: ChatStore | null = this.store;
-                  if (st !== null) {
-                    void st.loadNewer();
-                  }
-                })
+            Row() {
+              Row({ space: SPACE_XXS }) {
+                SymbolGlyph($r('sys.symbol.chevron_down'))
+                  .fontSize(ICON_SM)
+                  .fontColor([this.barTint('secondary')])
+                Text(i18nT('回到最新'))
+                  .fontSize(typeOf('type.caption').size)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.barTint('primary'))
               }
-              Row() {
-                Text(i18nT('回到最新')).fontSize(typeOf('type.caption').size).fontColor(this.pal().textPrimary)
-                  .padding({ left: SPACE_SM, right: SPACE_SM, top: 7, bottom: 7 })
-                  .backgroundColor(this.pal().accentDeep)
-                  .borderRadius(RADIUS_SHEET)
-              }
-              .constraintSize({ minHeight: HIT_TARGET_MIN })
-              .stateStyles({ pressed: { .opacity(0.75) }, normal: { .opacity(1) } })
-              .onClick(() => {
-                const st: ChatStore | null = this.store;
-                if (this.hasNewer && st !== null) {
-                  void st.jumpToLatest().then(() => {
-                    this.listScroller.scrollEdge(Edge.Bottom);
-                    this.followBottom = true;
-                  });
-                } else {
-                  this.listScroller.scrollEdge(Edge.Bottom);
-                  this.followBottom = true;
-                }
+              .padding({ left: SPACE_SM, right: SPACE_SM, top: 7, bottom: 7 })
+              .backgroundColor(this.barTint('card'))
+              .border({ width: STROKE_HAIRLINE, color: this.barTint('rule') })
+              .borderRadius(RADIUS_FULL)
+              .shadow({
+                radius: shadowRadiusOf(this.pal(), 'raised'),
+                color: elevationColorOf(this.pal(), ELEV_RAISED),
+                offsetX: 0,
+                offsetY: 2,
               })
+              .alignItems(VerticalAlign.Center)
             }
-            .padding({ left: SPACE_MD, right: SPACE_MD })
+            .constraintSize({ minHeight: HIT_TARGET_MIN })
+            .stateStyles({ pressed: { .opacity(0.75) }, normal: { .opacity(1) } })
+            .onClick(() => {
+              const st: ChatStore | null = this.store;
+              if (this.hasNewer && st !== null) {
+                void st.jumpToLatest().then(() => {
+                  this.jumpingOutline = false;
+                  this.followBottom = true;
+                  this.atEndUi = true;
+                  this.rowLimit = MAX_ROWS_VISIBLE;
+                  this.syncFrom(st);
+                  try {
+                    this.listScroller.scrollEdge(Edge.Bottom);
+                  } catch (_e) {
+                    // 首帧尚未布局
+                  }
+                  setTimeout(() => {
+                    try {
+                      this.listScroller.scrollEdge(Edge.Bottom);
+                    } catch (_e2) {
+                      // 幂等兜底
+                    }
+                  }, 48);
+                });
+              } else {
+                this.scrollToLatestSmooth();
+                this.followBottom = true;
+              }
+            })
           }
           .width('100%').height('100%')
           .justifyContent(FlexAlign.End)
@@ -8125,45 +8797,8 @@ struct Index {
       //   ⇒ 加载态独占整块区域，切换期间屏幕上只有它一件事。
       .visibility(this.switchSplash ? Visibility.None : Visibility.Visible)
       .translate({ y: this.switchSlide * MOTION_SESSION_SWITCH_SLIDE_VP })
-      if (this.statusBarText().length > 0 && !this.switchSplash) {
-        Row({ space: 8 }) {
-          // 上下文用量环（web `ContextRing.tsx` 同构）：常驻可视，≥80% 变告警色。
-          // ⛔ 无服务端用量时**不挂载**（web 画空轨道；这里整环不出现，绝不显示 "0%" 假值）。
-          if (ctxHasUsage(this.usage)) {
-            ContextRing({
-              percent: ctxPercent(this.usage),
-              label: ctxLabel(this.usage),
-              usage: this.usage,
-              theme: this.themeName,
-              onRefresh: () => {
-                this.buzz(HAPTIC_EVENT_SELECT);
-                if (this.store !== null) {
-                  void this.store.loadStatus();
-                }
-              },
-            })
-          }
-          // ⛔ "详情"的 onClick 绑在**这层内 Row**（不是外层 Row）：环自己带点击（弹明细浮层），
-          //    ArkUI 里更内层的 onClick 会吃掉事件 ⇒ 绑在外层就点不到"详情"。内 Row 用
-          //    layoutWeight(1) + 垂直 padding 补齐热区（≈ 改造前的整行可点面积）。
-          Row({ space: 10 }) {
-            Text(this.statusBarText())
-              .fontSize(typeOf('type.caption').size).fontColor(this.pal().textSecondary).layoutWeight(1)
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            if (this.todoCount() > 0 || this.goalLine().length > 0) {
-              Text(i18nT('详情')).fontSize(typeOf('type.caption').size).fontColor(this.pal().accentSoft).padding({ left: 6, right: 6 })
-            }
-          }
-          .layoutWeight(1)
-          .padding({ top: SPACE_XXS, bottom: SPACE_HAIR })
-          .onClick(() => {
-            this.anim(() => {
-              this.showStatus = true;
-            });
-          })
-        }
-        .width('100%').padding({ left: 10, right: 10 })
-      }
+      // V5：原独立 bottom statusBar 已整合进「双区悬浮指令坞」底栏（ContextRing + 模型胶囊）与顶栏状态胶囊，
+      // 彻底消除底部 4 层堆叠噪音，多释放 ~44vp 对话阅读视口。
 
       // 弱网：连接断开时明确告知（并说明恢复后会自动补齐，避免用户重复发）
       if (this.connState === 'reconnecting' || this.connState === 'connecting') {
@@ -8268,41 +8903,40 @@ struct Index {
         .border({ width: 1, color: this.pal().border })
       }
 
-      // 会话标签（池里的会话，切回瞬时；● 表示该会话正在跑）
+      // V6 克制会话标签条：去掉高饱和紫色胶囊噪音，采用极轻中性幽灵标签
       if (this.poolOrder.length > 1) {
         Scroll() {
-          Row({ space: 6 }) {
+          Row({ space: 4 }) {
             ForEach(this.poolOrder, (cid: string) => {
-              Row({ space: 4 }) {
-                Text(this.tabLabel(cid)).fontSize(typeOf('type.caption').size)
-                  // 选中态底色是**浅填充** `accentDeep`（浅色系 = 强调色 lighten(0.78)）⇒ 字色必须用
-                  // `accentText`（角色定义即"强调色浅底上的文字"）；`onAccent` 是为**实心** accent 底
-                  // 设计的白字，压在浅填充上浅色主题仅 1.1x（见对比度台账 B）
+              Row({ space: 5 }) {
+                if (this.tabRunning(cid)) {
+                  Row().width(5).height(5).borderRadius(RADIUS_FULL).backgroundColor(this.barTint('success'))
+                }
+                Text(this.tabLabel(cid)).fontSize(typeOf('type.micro').size)
                   .animation(animFast())
-                  .fontColor(cid === this.currentChat ? this.pal().accentText : this.pal().textSecondary)
+                  .fontColor(cid === this.currentChat ? this.barTint('primary') : this.barTint('textMuted'))
                   .fontWeight(cid === this.currentChat ? FontWeight.Medium : FontWeight.Normal)
                   .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .constraintSize({ maxWidth: 96 })
-                if (this.tabRunning(cid)) {
-                  Row().width(6).height(6).borderRadius(6 / 2).backgroundColor(this.pal().successText)
-                }
-                SymbolGlyph($r('sys.symbol.xmark')).fontSize(11).fontColor([colorOf(this.pal(), 'iconMuted')])
+                  .constraintSize({ maxWidth: 112 })
+                SymbolGlyph($r('sys.symbol.xmark')).fontSize(9).fontColor([this.barTint('muted')])
                   .accessibilityText(i18nT('关闭标签页'))
                   .onClick(() => {
                     this.buzz(HAPTIC_EVENT_SELECT);
                     this.closeTab(cid);
                   })
               }
-              .padding({ left: SPACE_XS, right: 6, top: SPACE_XXS, bottom: SPACE_XXS })
+              .padding({ left: 9, right: 7, top: 4, bottom: 4 })
               .animation(animFast())
-              .backgroundColor(cid === this.currentChat ? this.pal().accentDeep : this.pal().surfaceAlt)
-              .scale({ x: cid === this.currentChat ? 1.02 : 1, y: cid === this.currentChat ? 1.02 : 1 })
-              .borderRadius(RADIUS_CHIP)
+              .backgroundColor(cid === this.currentChat ? this.barTint('surfaceAlt') : Color.Transparent)
+              .border({
+                width: STROKE_HAIRLINE,
+                color: cid === this.currentChat ? this.barTint('rule') : Color.Transparent,
+              })
+              .borderRadius(RADIUS_FULL)
               .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
               .onClick(() => {
                 if (cid !== this.currentChat) {
                   this.buzz(HAPTIC_EVENT_SELECT);
-                  // 首帧立刻切换选中态胶囊与触感反馈，再异步拉取目标会话历史，位置原地不动
                   this.getUIContext().animateTo(animFast(), () => {
                     this.currentChat = cid;
                   });
@@ -8313,8 +8947,8 @@ struct Index {
           }
         }
         .scrollable(ScrollDirection.Horizontal)
-        .width('100%').padding({ left: 10, right: 10, top: 6 })
-        // ⛔ H0：横向滚动区自身 `clip(true)`（否则内容撑宽父级 ⇒ 溢出屏）
+        .scrollBar(BarState.Off)
+        .width('100%').padding({ left: SPACE_SM, right: SPACE_SM, top: 2, bottom: 2 })
         .clip(true)
       }
 
@@ -8457,29 +9091,13 @@ struct Index {
       // （"可以在这聊"），也正是「子代理会话进入后永远空白」观感的一半来源（空白 + 一个能打字的框）。
       // ⛔ 判据见 `isSubAgentChat()`（唯一来源 `core/sessiongroup.parseAgentChatID`）。
       if (!this.isSubAgentChat()) {
-      // 输入区：**单一面**（附件 / 输入 / 发送共用一条胶囊），靠留白分层，不靠描边。
-      Row({ space: SP_1 }) {
-        SymbolGlyph($r('sys.symbol.paperclip')).fontSize(22).fontColor([this.pal().textSecondary])
-          .padding({ left: SP_3, right: SP_1, top: SP_2, bottom: SP_2 })
-          .stateStyles({ pressed: { .opacity(0.5) }, normal: { .opacity(1) } })
-          .accessibilityText(i18nT('添加附件'))
-          .onClick(() => {
-            this.pickFiles();
-          })
-        SymbolGlyph($r('sys.symbol.picture')).fontSize(22).fontColor([this.pal().textSecondary])
-          .padding({ left: SP_1, right: SP_1, top: SP_2, bottom: SP_2 })
-          .stateStyles({ pressed: { .opacity(0.5) }, normal: { .opacity(1) } })
-          .accessibilityText(i18nT('添加图片'))
-          .onClick(() => {
-            this.pickImages();
-          })
-        // 占位文案**随状态/模式变化**（web `MessageInput.tsx:214-221` 同源；判据 `core/composer.ets`）：
-        // idle/busy 排队/插话 三态各不相同 —— busy 时输入框是用户**看得见的下一条反馈**，
-        // 必须提前说清"按下去是排队还是打断"（插话语义与普通发送相反）。
-        // ⛔ 文案一律单行：真机实测可用宽 240vp，web 桌面文案（含 `（Ctrl+Enter 发送）`）会换行被裁；
-        //    "回车键什么行为"由下方 `.enterKeyType(...)`（软键盘回车键标签）表达，不重复塞进占位。
+      // V5 双区悬浮指令坞（Dual-Zone Floating Command Dock）：
+      //   上区 = 100% 全宽多行输入画布（比旧单行宽 +35%）；
+      //   下区 = 集成工具栏（左：附件 + 图片 + 内嵌 ContextRing/模型胶囊；右：插话/排队切换 + 圆形主 CTA）。
+      Column() {
+      Column({ space: 2 }) {
+        // ── 上区：全宽输入画布 ──
         TextArea({ placeholder: composerPlaceholder(this.composerBtn().running, isInterruptSend(this.composerBtn().running, this.sendMode)), text: this.draft })
-          // 深链 `input.focus` 的落点（`focusControl.requestFocus(COMPOSER_INPUT_ID)`）
           .id(COMPOSER_INPUT_ID)
           .onChange((v: string) => {
             this.draft = v;
@@ -8487,7 +9105,6 @@ struct Index {
             this.scheduleDraftSave(v);
           })
           .enterKeyType(enterSends(this.sendKeyMode()) ? EnterKeyType.Send : EnterKeyType.NEW_LINE)
-          // 补全浮层的键盘导航（↑↓ / Tab / Esc）—— 只在浮层打开时消费，不影响正常输入。
           .onKeyEvent((e: KeyEvent) => {
             this.onComposerKey(e);
           })
@@ -8500,13 +9117,12 @@ struct Index {
           .onBlur(() => {
             this.composerFocused = false;
           })
-          .layoutWeight(1).constraintSize({ minHeight: 40, maxHeight: 150 })
-          .backgroundColor(this.pal().transparent).fontColor(this.pal().textPrimary)
-          .placeholderColor(this.pal().textMuted)
+          .width('100%').constraintSize({ minHeight: 40, maxHeight: 140 })
+          .backgroundColor(this.pal().transparent).fontColor(this.barTint('primary'))
+          .placeholderColor(this.barTint('textMuted'))
           .fontSize(typeOf('type.body').size)
-          .borderRadius(0).padding({ left: 0, right: 0 })
+          .borderRadius(0).padding({ left: 14, right: 14, top: 10, bottom: 2 })
           .onSubmit(() => {
-            // `@` 文件浮层打开时回车 = 接受选中候选（web `useCompletion.ts:383`）；否则按发送键模式发送。
             if (this.completionOpen() && completionKeyAction('Enter', this.fsActive(), false) === 'accept') {
               this.acceptCompletion();
               return;
@@ -8515,102 +9131,150 @@ struct Index {
               this.sendDraft();
             }
           })
-        if (this.composerBtn().running) {
-          Text(modeLabel(this.sendMode))
-            .fontSize(FS_CAPTION)
-            // ⚡ 2026-10-20 丝滑动画：插话/排队模式切换时文字颜色缓动
-            .animation(animBase())
-            .fontColor(this.sendMode === MODE_INTERRUPT ? this.pal().warn : this.pal().textMuted)
-            .padding({ left: SP_2, right: SP_2 })
-            .stateStyles({ pressed: { .opacity(0.5) }, normal: { .opacity(1) } })
-            .onClick(() => {
-              this.sendMode = toggleMode(this.sendMode);
-              this.toast(modeHint(this.sendMode));
-            })
-        }
-        // 唯一的主按钮 —— 语义**逐字对齐 web** `MessageInput.tsx:686-687/935-939`：
-        //   · 有内容（`composerCanSend`）⇒ **发送**（busy 时按 `sendMode` = 插队/排队）；
-        //   · busy 且无内容 ⇒ **停止**；停止请求在飞 ⇒ **转圈**（`LoadingProgress`）。
-        //   ⇒ 用户要求「busy 时输入了文字 ⇒ 按钮自动变插队/排队」= web 同一规则（此前原生缺）。
-        // ⚠️ `SymbolGlyph` 一旦给了固定 width/height **不会自动把图标居中**（图标会偏上/偏左）——
-        //    必须用 `Stack({alignContent: Alignment.Center})` 显式居中；圆形底、阴影、点击态挂在内层。
-        // ⛔ 热区：真机实测 `responseRegion` 的负偏移外扩**不生效**（AGENTS.md GOTCHA）⇒ 用**真实
-        //    44×44 布局盒**承载点击（盒**透明**、32 圆居中 ⇒ 观感不变、命中区真的 ≥44）。
-        Stack() {
-          Stack({ alignContent: Alignment.Center }) {
-            if (this.composerCancelling()) {
-              LoadingProgress()
-                .width(typeOf('type.callout').size)
-                .height(typeOf('type.callout').size)
-                .color(this.pal().textSecondary)
-            } else {
-              // ⚡ 插话模式（busy + 有内容 + `sendMode===interrupt`）时图标换成 `bolt`（逐字对齐
-              //    web `MessageInput.tsx:941` 的 `interruptMode ? <Zap/> : busy ? <Mail/> : <Send/>`）：
-              //    "点了这一下会把消息**注入正在跑的回合**"必须一眼可辨，不能与普通发送共用纸飞机
-              //    （用户要求「busy 时输入文字 ⇒ 按钮变插队/排队」的**视觉**落点；文字 chip 仍标模式名）。
-              SymbolGlyph(this.composerShowStop()
-                ? $r('sys.symbol.square_fill')
-                : (this.composerBtn().interject ? $r('sys.symbol.bolt_fill') : $r('sys.symbol.paperplane_fill')))
-                .fontSize(typeOf('type.callout').size)
-                // ⚡ 2026-10-20 丝滑动画：图标颜色缓动（与按钮底色缓动同步）
-                .animation(animBase())
-                .fontColor([this.composerShowStop() ? this.pal().textSecondary : this.pal().onAccent])
-                // ── 状态过渡：**同一个主按钮**的语义在「发送 → 插话 → 停止」之间切换 ────────────
-                // 用户要求「busy 时输入了文字 ⇒ cancel 按钮自动变成插队/排队按钮」的**视觉**落点；
-                // 图标**换**的那一下用 Apple SF Symbols 的 replace 惯用法过渡，而不是硬切。
-                // ⛔ `ReplaceSymbolEffect` 是**一次性**子类 ⇒ `tools/lint/inflight-single-source.sh`
-                //    的 A 类（循环动效）不管它，归其 B2 约束（已在脚本注释里明列）。
-                // ⚠️ 必须显式选 `CROSS_FADE`：这三枚符号（paperplane / bolt / square）**彼此无关**
-                //    （不是同一符号的变体）⇒ 默认的 `SEQUENTIAL` 不适用（SDK `symbolglyph.d.ts:265-300`
-                //    的 `ReplaceEffectType`：SEQUENTIAL=0 / CROSS_FADE=1 / SLASH_OVERLAY=2）。
-                .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE, ReplaceEffectType.CROSS_FADE))
+
+        // ── V6 极简底栏：去掉内层灰圆与长条框，只留通透悬浮字形 + 唯一主操作圆钮 ──
+        Row({ space: 2 }) {
+          Row() {
+            SymbolGlyph($r('sys.symbol.paperclip')).fontSize(19).fontColor([this.barTint('secondary')])
+          }
+          .width(36).height(36)
+          .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+          .borderRadius(RADIUS_FULL)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .accessibilityText(i18nT('添加附件'))
+          .onClick(() => {
+            this.pickFiles();
+          })
+
+          Row() {
+            SymbolGlyph($r('sys.symbol.picture')).fontSize(19).fontColor([this.barTint('secondary')])
+          }
+          .width(36).height(36)
+          .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+          .borderRadius(RADIUS_FULL)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .accessibilityText(i18nT('添加图片'))
+          .onClick(() => {
+            this.pickImages();
+          })
+
+          // 无底框轻量遥测（ContextRing + 精炼「deepseek-flash · 30%」）
+          if ((ctxHasUsage(this.usage) || this.dockMetaText().length > 0) && !this.switchSplash) {
+            Row({ space: 5 }) {
+              if (ctxHasUsage(this.usage)) {
+                ContextRing({
+                  percent: ctxPercent(this.usage),
+                  label: ctxLabel(this.usage),
+                  usage: this.usage,
+                  theme: this.themeName,
+                  onRefresh: () => {
+                    this.buzz(HAPTIC_EVENT_SELECT);
+                    if (this.store !== null) {
+                      void this.store.loadStatus();
+                    }
+                  },
+                })
+              }
+              if (this.dockMetaText().length > 0) {
+                Row() {
+                  Text(this.dockMetaText())
+                    .fontSize(typeOf('type.micro').size)
+                    .fontColor(this.barTint('textMuted'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .layoutWeight(1)
+                .padding({ top: 6, bottom: 6, right: 4 })
+                .onClick(() => {
+                  this.anim(() => {
+                    this.showStatus = true;
+                  });
+                })
+              }
             }
-          }
-          // 视觉 32vp（`SPACE_XXL`；⛔ 无 `control.send` token，见交付缺 token 清单）
-          .width(SPACE_XXL).height(SPACE_XXL)
-          .borderRadius(RADIUS_SHEET)   // = 32/2 ⇒ 正圆
-          // ⚡ 2026-10-20 丝滑动画：发送→停止按钮底色缓动（accent → surfaceHi）
-          .animation(animBase())
-          .backgroundColor(this.composerShowStop() ? this.pal().surfaceHi : this.pal().accent)
-          .shadow({ radius: this.composerShowStop() ? 0 : shadowRadiusOf(this.pal(), 'pill'), color: this.composerShowStop() ? this.pal().transparent : shadowColorOf(this.pal(), 'raised'), offsetX: 0, offsetY: 0 })
-        }
-        .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
-        .stateStyles({ pressed: { .opacity(PRESS_OPACITY).scale({ x: PRESS_SCALE, y: PRESS_SCALE }) }, normal: { .opacity(1).scale({ x: 1, y: 1 }) } })
-        .accessibilityText(this.composerShowStop() ? i18nT('停止') : i18nT('发送'))
-        .onClick(() => {
-          if (this.composerShowStop()) {
-            this.cancelTurn();
+            .layoutWeight(1)
+            .padding({ left: 4, right: 4 })
+            .alignItems(VerticalAlign.Center)
           } else {
-            this.sendDraft();
+            Blank().layoutWeight(1)
           }
-        })
+
+          if (this.composerBtn().running) {
+            Text(modeLabel(this.sendMode))
+              .fontSize(typeOf('type.micro').size)
+              .fontWeight(FontWeight.Medium)
+              .animation(animBase())
+              .fontColor(this.sendMode === MODE_INTERRUPT ? this.barTint('warn') : this.barTint('secondary'))
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .backgroundColor(this.sendMode === MODE_INTERRUPT ? this.barTint('warnBg') : this.barTint('surfaceAlt'))
+              .borderRadius(RADIUS_FULL)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+              .onClick(() => {
+                this.sendMode = toggleMode(this.sendMode);
+                this.toast(modeHint(this.sendMode));
+              })
+          }
+
+          // 全屏唯一高饱和视觉焦点：雕塑感主操作圆钮
+          Stack() {
+            Stack({ alignContent: Alignment.Center }) {
+              if (this.composerCancelling()) {
+                LoadingProgress()
+                  .width(typeOf('type.callout').size)
+                  .height(typeOf('type.callout').size)
+                  .color(this.barTint('secondary'))
+              } else {
+                SymbolGlyph(this.composerShowStop()
+                  ? $r('sys.symbol.square_fill')
+                  : (this.composerBtn().interject ? $r('sys.symbol.bolt_fill') : $r('sys.symbol.paperplane_fill')))
+                  .fontSize(typeOf('type.callout').size)
+                  .animation(animBase())
+                  .fontColor([this.composerShowStop() ? this.barTint('secondary') : this.barTint('onAccent')])
+                  .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE, ReplaceEffectType.CROSS_FADE))
+              }
+            }
+            .width(34).height(34)
+            .borderRadius(RADIUS_FULL)
+            .animation(animBase())
+            .backgroundColor(this.composerShowStop() ? this.barTint('surfaceHi') : this.barTint('accent'))
+          }
+          .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY).scale({ x: PRESS_SCALE, y: PRESS_SCALE }) }, normal: { .opacity(1).scale({ x: 1, y: 1 }) } })
+          .accessibilityText(this.composerShowStop() ? i18nT('停止') : i18nT('发送'))
+          .onClick(() => {
+            if (this.composerShowStop()) {
+              this.cancelTurn();
+            } else {
+              this.sendDraft();
+            }
+          })
+        }
+        .width('100%')
+        .padding({ left: 8, right: 4, top: 0, bottom: 4 })
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .constraintSize({ minHeight: 56 })
-      .padding({ left: SPACE_XXS, right: SPACE_XXS, top: SPACE_XXS, bottom: SPACE_XXS })
-      // V4 悬浮指令坞（Floating Command Dock）：抬升圆角卡 + 1px 顶部镜面高光边 + 弥散柔影 + 底部留白
+      // V5 双区悬浮指令坞：抬升卡片 + 1px 顶部镜面高光 + 柔影 + 聚焦强调描边
       .backgroundColor(surfaceFillOf(this.pal(), 'surface.input'))
       .borderRadius(RADIUS_SHEET)
-      // ⚡ 2026-10-20 丝滑动画：获焦时边框 accent 色缓动（与侧边栏搜索框聚焦动画同语义）
       .animation(animBase())
       .border({
         width: STROKE_HAIRLINE,
         color: this.composerFocused
-          ? this.pal().accent
+          ? this.barTint('accent')
           : {
               top: specularRimOf(paletteOf(this.themeName)),
-              left: hairlineOf(paletteOf(this.themeName)),
-              right: hairlineOf(paletteOf(this.themeName)),
-              bottom: hairlineOf(paletteOf(this.themeName)),
+              left: this.barTint('rule'),
+              right: this.barTint('rule'),
+              bottom: this.barTint('rule'),
             },
       })
       .shadow({
-        radius: shadowRadiusOf(paletteOf(this.themeName), 'raised'),
-        color: elevationColorOf(paletteOf(this.themeName), ELEV_RAISED),
+        radius: shadowRadiusOf(this.pal(), 'raised'),
+        color: elevationColorOf(this.pal(), ELEV_RAISED),
         offsetX: 0,
         offsetY: SPACE_HAIR,
       })
-      .margin({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XS, bottom: SPACE_SM })
       .id('xbot-composer')
       // ⛔ 实测底部栏高度 ⇒ 供 `Toast` 让位（提示浮在输入框上方，不压住用户正在打的字）。
       .onAreaChange((oldArea: Area, newArea: Area) => {
@@ -8619,6 +9283,9 @@ struct Index {
           this.composerBottomH = h;
         }
       })
+      }
+      .width('100%')
+      .padding({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XXS, bottom: SPACE_SM })
       }   // ← 关闭「子代理会话不渲染输入区」的 `if (!this.isSubAgentChat())`（见该块头注）
 
       // ── 常驻信息栏（插件**声明式 widget** 的落点）────────────────────────────────
@@ -9091,8 +9758,34 @@ struct Index {
       v = hairlineOf(p);
     } else if (role === 'accent') {
       v = p.accent;
+    } else if (role === 'accentSoft') {
+      v = p.accentSoft;
+    } else if (role === 'accentText') {
+      v = p.accentText;
+    } else if (role === 'accentDeep') {
+      v = p.accentDeep;
+    } else if (role === 'onAccent') {
+      v = p.onAccent;
+    } else if (role === 'primary') {
+      v = p.textPrimary;
+    } else if (role === 'textMuted') {
+      v = p.textMuted;
     } else if (role === 'surfaceAlt') {
       v = p.surfaceAlt;
+    } else if (role === 'surfaceHi') {
+      v = p.surfaceHi;
+    } else if (role === 'success') {
+      v = p.successText;
+    } else if (role === 'running') {
+      v = p.statusRunning;
+    } else if (role === 'warn') {
+      v = p.warn;
+    } else if (role === 'warnBg') {
+      v = p.warnBg;
+    } else if (role === 'card') {
+      v = surfaceFillOf(p, 'surface.card');
+    } else if (role === 'rim') {
+      v = specularRimOf(p);
     }
     this.barMemoRole = role;
     this.barMemoTheme = t;
@@ -11181,23 +11874,6 @@ struct Index {
     if (rev === lane.contentRev) {
       return;
     }
-    const now: number = Date.now();
-    const throttled: boolean = this.busy && now - lane.lastNonFollowAtMs < 100;
-    const covered: boolean = !shouldDeliverLive(this.anyModalOpen(), this.liveRowVisible,
-      this.busy, now, lane.lastDeliverAtMs);
-    if (throttled || covered) {
-      // ⛔ **尾随补偿**：只推迟、绝不丢弃。否则回合结束前最后一帧被闸门挡掉后
-      //   若再无 SSE 帧，屏幕会永久停在被丢弃的那一帧（用户症状：内容不再更新）。
-      this.scheduleLiveDeliver(throttled ? 100 - (now - lane.lastNonFollowAtMs) : 100);
-      return;
-    }
-    if (lane.timer !== -1) {
-      clearTimeout(lane.timer);
-      lane.timer = -1;
-    }
-    lane.lastNonFollowAtMs = now;
-    lane.lastDeliverAtMs = now;
-    lane.contentRev = rev;
     let text: string = '';
     let reasoning: string = '';
     let tools: ToolProgress[] = [];
@@ -11213,6 +11889,37 @@ struct Index {
         break;
       }
     }
+    // ── 工具状态/数量变化立刻直通（0ms 延迟），杜绝短 generating 被 100ms 限频吞掉导致“工具突然出现”──
+    let toolSig: string = '';
+    let hasGenerating: boolean = false;
+    for (let i = 0; i < tools.length; i++) {
+      const tp: ToolProgress = tools[i];
+      const st: string = tp.status !== undefined ? tp.status : '';
+      if (st === 'generating') {
+        hasGenerating = true;
+      }
+      toolSig += `${tp.name}:${tp.call_id !== undefined ? tp.call_id : i}:${st}|`;
+    }
+    const toolLifecycleChanged: boolean = toolSig !== lane.lastToolSig;
+    const minIntervalMs: number = hasGenerating ? 50 : 100;
+    const now: number = Date.now();
+    const throttled: boolean = this.busy && !toolLifecycleChanged && now - lane.lastNonFollowAtMs < minIntervalMs;
+    const covered: boolean = !shouldDeliverLive(this.anyModalOpen(), this.liveRowVisible,
+      this.busy, now, lane.lastDeliverAtMs);
+    if (throttled || covered) {
+      // ⛔ **尾随补偿**：只推迟、绝不丢弃。否则回合结束前最后一帧被闸门挡掉后
+      //   若再无 SSE 帧，屏幕会永久停在被丢弃的那一帧（用户症状：内容不再更新）。
+      this.scheduleLiveDeliver(throttled ? minIntervalMs - (now - lane.lastNonFollowAtMs) : 100);
+      return;
+    }
+    if (lane.timer !== -1) {
+      clearTimeout(lane.timer);
+      lane.timer = -1;
+    }
+    lane.lastNonFollowAtMs = now;
+    lane.lastDeliverAtMs = now;
+    lane.contentRev = rev;
+    lane.lastToolSig = toolSig;
     // 直接写**持有者**（`@Observed` ⇒ 只通知 `LiveTailView`；页面与行组件零重建）：
     // 不再用 `blocksSignature`/`toolsSignature` 之类的内容字符串比较 —— 变化信号就是
     // `liveRevision` 整数（O(1)）。页面自身只维护一个布尔（挂载判据），且只在翻转时写。
@@ -11832,6 +12539,7 @@ struct Index {
         .border({ width: STROKE_HAIRLINE, color: insetHairlineOf(this.palOnce()) })
         .borderRadius(RADIUS_CARD)
         .constraintSize({ maxHeight: 220 })
+        .clip(true)
       }
 
       // 最近目录候选（web `NewSessionDialog.tsx:91-114`；空 ⇒ 整段不渲染，对齐 web 的 `: null`）
@@ -12009,8 +12717,17 @@ struct Index {
   @Builder
   PanelsSheet() {
     Column({ space: SPACE_SM }) {
-      // ⚠️ 2026-10-12（目标③）：`刷新` / `✕` 原先只靠 `padding(SPACE_XS)` 撑热区（≈32 < 44，
-      //    违反 Apple HIG）⇒ 改**真实 ≥44 布局盒**（⛔ 不用 `responseRegion` 负偏移外扩 —— 真机实测无效）。
+      // V5 原生底部弹层拖拽条
+      Row() {
+        Row()
+          .width(36).height(4)
+          .borderRadius(RADIUS_FULL)
+          .backgroundColor(this.barTint('rule'))
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.Center)
+      .padding({ top: 2, bottom: 2 })
+
       Row({ space: SPACE_XS }) {
         Text(i18nT('运行面板')).fontSize(typeOf('type.headline').size).fontWeight(typeOf('type.headline').weight).fontColor(this.pal().textPrimary).layoutWeight(1)
         if (this.panelBusy) {
@@ -12095,39 +12812,44 @@ struct Index {
       //    指示线，不是填充块。用户亲报「实心芯片」：5 枚同形实心块读起来是"按钮墙"，且实心色块
       //    的视觉重量（5 × 色块）会压过面板标题本身的层级。
       //    等分形态**保持不变**（每片 `layoutWeight(1)` ⇒ 任何屏宽都齐平、不可能被裁/参差）。
-      Row({ space: SPACE_XS }) {
+      // V5 现代圆角胶囊分段轨道（保留 panelIndicatorColor 契约 + 抬升选中胶囊）
+      Row({ space: 2 }) {
         ForEach(this.panelTabs(), (tab: string) => {
-          Column({ space: SPACE_HAIR }) {
+          Column({ space: 3 }) {
             Text(this.panelTabLabel(tab))
-              .fontSize(typeOf('type.subhead').size)
-              .fontWeight(this.panelTab === tab ? FontWeight.Medium : typeOf('type.subhead').weight)
-              // ⛔ `accent` **不得**直接做文字色（对底仅 4.05 < 4.5，仓内铁律 `accent_chrome.test.ts`）
-              //    ⇒ 选中文字走 `accentSoft`（5.57–12.0 全主题过线），与设置页签同一口径。
-              // ⚡ 2026-10-20 丝滑动画：tab 切换时文字颜色缓动（与指示器缓动同步）
+              .fontSize(typeOf('type.caption').size)
+              .fontWeight(this.panelTab === tab ? FontWeight.Medium : FontWeight.Normal)
               .animation(animBase())
-              .fontColor(this.panelTab === tab ? this.pal().accentSoft : this.pal().textSecondary)
+              .fontColor(this.panelTab === tab ? this.pal().accentSoft : this.barTint('secondary'))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .textAlign(TextAlign.Center)
-            // 指示器：**仅选中项上色**（未选中 = 透明 ⇒ 失败方向安全：绝不让"状态缺失"读成"已选中"）。
             Row()
-              .width(SPACE_LG)
+              .width(16)
               .height(STROKE_RAIL)
-              .borderRadius(STROKE_RAIL)
+              .borderRadius(RADIUS_FULL)
               .backgroundColor(this.panelIndicatorColor(tab))
-              // 选中态缓动（与抽屉分段控件同一口径；只动指示器底色）
               .animation(animBase())
           }
           .layoutWeight(1)
           .constraintSize({ minHeight: HIT_TARGET_MIN })
+          .padding({ top: 6, bottom: 5 })
           .justifyContent(FlexAlign.Center)
           .alignItems(HorizontalAlign.Center)
+          .backgroundColor(this.panelTab === tab ? this.barTint('card') : Color.Transparent)
+          .borderRadius(10)
+          .animation(animBase())
           .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
           .onClick(() => {
             this.switchPanelTab(tab);
           })
         }, (tab: string) => `ptab-${tab}`)
-      }.width('100%')
+      }
+      .width('100%')
+      .padding(3)
+      .backgroundColor(this.barTint('surfaceAlt'))
+      .borderRadius(RADIUS_CARD)
+      .border({ width: STROKE_HAIRLINE, color: this.barTint('rule') })
 
       // ⛔ **不再有独立的「○ 加载中… / 断线」行**（2026-10-26 用户：每次刷新高度都跳一下）：
       //   这一行是条件渲染 ⇒ 出现/消失会把下方整片列表上下推 ~50vp。
@@ -12813,10 +13535,6 @@ struct Index {
             .fontSize(typeOf('type.title').size)
             .fontWeight(typeOf('type.title').weight)
             .fontColor(this.pal().textPrimary)
-          Text(i18nT('会话'))
-            .fontSize(typeOf('type.caption').size)
-            .fontColor(this.barTint('muted'))
-            .margin({ top: 3 })
         }
         .alignItems(VerticalAlign.Center)
         .layoutWeight(1)
@@ -13293,16 +14011,14 @@ struct Index {
                         // 却各占视线（原实现第二行恒显示 `Web` + `chat_026B326DE4C4`）。
                         // 超越 web：行内动作收进**尾部拇指区**（星标 + ⋯），各自真实 44×44 布局盒。
                         Row({ space: SPACE_XS }) {
-                          // 选中态左指示条（Apple Notes 风格——accent 色 3px 竖条）
-                          if (this.isCurrentSession(s.chat_id)) {
-                            Row()
-                              .width(3).height(20)
-                              .backgroundColor(this.barTint('accent'))
-                              .borderRadius(1.5)
-                              // 选中态左指示条（Apple Notes 风格——accent 色 3px 竖条）
-                              // 走 anim.ets 唯一工厂 `fadeTransition()`（⛔ 不就地构造过渡）
-                              .transition(fadeTransition())
-                          }
+                          // 选中态左指示条（固定 3px 槽位，确保选中与未选中会话标题左缘 100% 对齐同一竖轴）
+                          Row()
+                            .width(3).height(20)
+                            .backgroundColor(this.isCurrentSession(s.chat_id)
+                              ? this.barTint('accent')
+                              : Color.Transparent)
+                            .borderRadius(1.5)
+                            .animation(animBase())
                           // 前导**标记槽**（`MARKER_GUTTER`）：恒定占位、内容可空。
                           // 为什么：标记此前是**条件渲染** ⇒ 「有状态的会话」标题被顶右、「无状态的」贴左，
                           // 真机同屏量到标题左缘 **80px vs 134px（差 16vp）** ⇒ 整列参差（Apple 列表的
@@ -13384,19 +14100,27 @@ struct Index {
                       }
                     }
                     .width('100%')
-                    // 行高预算（2026-10-12 **二次**收紧）：行体内容 = 尾部 `⋯` 的 **44vp 真实热区盒**
-                    // （⛔ 不可小于 `HIT_TARGET_MIN`，`responseRegion` 外扩真机无效）⇒ **行高恒 == 44vp ==
-                    // Apple 单行列表高度**。前批把 `INSET_ROW_Y`(8) 收到 `SPACE_XXS`(4) ⇒ 52vp（仍比
-                    // Apple 44pt 高 ~18%）；本轮直接**去掉竖向内边距** —— 44 盒即行高：真机量测
-                    // **178px → 149px**（density 3.386），同屏多约 18% 行数
-                    // （用户 2026-10-12 亲报「只有那么一点点区域真的用于会话，用户要频繁的滚动」）。
-                    .padding({ left: INSET_ROW_X, right: INSET_ROW_X })
+                    // V5 悬浮会话卡片：去掉旧式通栏分割线，当前会话呈现抬升镜面卡 + 左侧强调指示条
+                    .padding({ left: SPACE_SM, right: SPACE_XXS, top: 3, bottom: 3 })
                     .backgroundColor(this.isCurrentSession(s.chat_id)
-                      ? surfaceFillOf(this.pal(), 'surface.card')
+                      ? this.barTint('card')
                       : Color.Transparent)
                     .border({
-                      width: this.isCurrentSession(s.chat_id) ? STROKE_HAIRLINE : 0,
-                      color: this.barTint('rule'),
+                      width: STROKE_HAIRLINE,
+                      color: this.isCurrentSession(s.chat_id)
+                        ? {
+                            top: this.barTint('rim'),
+                            left: this.barTint('rule'),
+                            right: this.barTint('rule'),
+                            bottom: this.barTint('rule'),
+                          }
+                        : Color.Transparent,
+                    })
+                    .shadow({
+                      radius: this.isCurrentSession(s.chat_id) ? 6 : 0,
+                      color: this.isCurrentSession(s.chat_id) ? elevationColorOf(this.pal(), ELEV_RAISED) : Color.Transparent,
+                      offsetX: 0,
+                      offsetY: this.isCurrentSession(s.chat_id) ? 1 : 0,
                     })
                     .borderRadius(RADIUS_CARD)
                     .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
@@ -13411,20 +14135,9 @@ struct Index {
                         this.switchSession(s.chat_id, s.channel !== undefined ? s.channel : '');
                       }
                     })
-                    // 结构性发丝（⛔ 不是装饰描边）：行与行之间的唯一分隔。
-                    // 左缘**内缩到文字起点**（Apple 的 inset separator：线只从正文起画，前导标记槽那片
-                    // 留白不画线）⇒ 视觉上"线跟着文字走"，与标题左缘形成同一条竖轴。
-                    // ⚠️ 2026-10-13（目标③「对标苹果」）：**每组的最后一行不留线** —— Apple 分组列表
-                    //    （`UITableView.insetGrouped` / iOS「设置」）组尾**不画**分隔线；原位画一条会在
-                    //    组尾形成"悬空线"，紧贴下一个组头 ⇒ 组与组之间读出两条平行线、分组层次反而糊。
-                    if (sIdx < g.items.length - 1) {
-                      Divider()
-                        .strokeWidth(STROKE_HAIRLINE)
-                        .color(hairlineOf(this.palOnce()))
-                        .margin({ left: INSET_ROW_X + MARKER_GUTTER + SPACE_XS, right: INSET_ROW_X })
-                    }
                   }
                   .width('100%')
+                  .padding({ left: SPACE_XXS, right: SPACE_XXS, top: 2, bottom: 2 })
                 }
               }, (s: SessionItem) => `${s.chat_id}#${s.label}#${s.running}#${s.status}`)
             }
@@ -13483,76 +14196,65 @@ struct Index {
       // ⚡ 取色**收敛**（性能预算 B 线 `this.pal()∨palOnce()` **只许减不许增**）：§21.122c 加
       //    「终端」键时若每键各读两次会顶穿 1353 ⇒ 整条底栏统一走记忆化助手 `barTint(role)`
       //    （实现见 `barTint` 注释：`@Builder` 体内不许声明局部量，只能在方法里收敛）。
-      Divider().strokeWidth(STROKE_HAIRLINE).color(this.barTint('rule')).margin({ top: SPACE_SM })
       Row() {
-        Column({ space: 2 }) {
+        Column({ space: 3 }) {
           SymbolGlyph($r('sys.symbol.gearshape'))
-            .fontSize(ICON_XL).fontColor([this.barTint('muted')])
+            .fontSize(19).fontColor([this.barTint('muted')])
           Text(i18nT('设置'))
             .fontSize(typeOf('type.micro').size).fontColor(this.barTint('text'))
         }
         .layoutWeight(1).height(HIT_TARGET_MIN)
         .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+        .borderRadius(RADIUS_CHIP)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .accessibilityText(i18nT('设置'))
         .onClick(() => {
           this.openSettingsPanel();
         })
-        // 「任务」「插件」已移至顶栏 ⋯ 菜单（对标 Apple：底栏只保留 4 导航键）
-        Column({ space: 2 }) {
+        Column({ space: 3 }) {
           SymbolGlyph($r('sys.symbol.folder'))
-            .fontSize(ICON_XL).fontColor([this.barTint('muted')])
+            .fontSize(19).fontColor([this.barTint('muted')])
           Text(i18nT('文件'))
             .fontSize(typeOf('type.micro').size).fontColor(this.barTint('text'))
         }
         .layoutWeight(1).height(HIT_TARGET_MIN)
         .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+        .borderRadius(RADIUS_CHIP)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .accessibilityText(i18nT('文件管理：原生文件面板（浏览/搜索/预览/加入聊天）'))
         .onClick(() => {
-          // §21.122bg：与顶栏「文件」同一出口（用户定向「文件不需要用 web」）⇒ **原生优先**。
-          // 收掉可能开着的 web 面板，否则两层面板叠着、退回时用户看到旧 web 页。
           this.panelUrl = '';
           this.showFiles = false;
           this.openFiles();
         })
-        // ── §21.122c：**终端**（web 内置面板 `core.terminal` 走 WebView）────────────────────
-        // 用户原话「终端和任务管理做的很差」——本仓此前**根本没有**终端入口（4 键里没有），
-        // 而 web 的终端面板（TerminalList + useTerminal）是完整能力。按用户定向：**渲染 web
-        // 自己的面板**（与 web 逐字同源、能力自动跟随 web 演进），⛔ 不再写一套原生终端。
-        Column({ space: 2 }) {
+        Column({ space: 3 }) {
           SymbolGlyph($r('sys.symbol.code'))
-            .fontSize(ICON_XL).fontColor([this.barTint('muted')])
+            .fontSize(19).fontColor([this.barTint('muted')])
           Text(i18nT('终端'))
             .fontSize(typeOf('type.micro').size).fontColor(this.barTint('text'))
         }
         .layoutWeight(1).height(HIT_TARGET_MIN)
         .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+        .borderRadius(RADIUS_CHIP)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .accessibilityText(i18nT('终端：原生终端（新建/切换会话终端；与运行面板终端页同一实现）'))
         .onClick(() => {
-          // §21.122bu：**统一到原生终端**（用户定向「一个页面必须只有一个形态」）。
-          // 形态判定 = `surfaceOf(SURF_TERMINAL)`（唯一真源）；入口动作走唯一出口 `openSurface`。
           this.openSurface(SURF_TERMINAL);
         })
-        // ── 竖向发丝：把**销毁性**动作（退出登录）与导航项拉开 ──────────────────────
-        // 2026-10-14（目标③「抽屉对标 Apple」）：Apple 不在主导航里放"等重的销毁项"——它要么收进
-        // 设置，要么与导航项**显式隔开**。本仓的「退出登录」功能已有更安全的入口
-        // （设置 → 账号：**两步确认** + 同一 `logout()` 路径）⇒ 底栏这枚保留为快捷方式，
-        // 但用一条竖向发丝把它与四个导航键分开 ⇒ 读成「4 导航 + 1 危险」，而不再是一排五个等权按钮。
         Column()
           .width(STROKE_HAIRLINE)
           .height(SPACE_LG)
           .backgroundColor(this.barTint('rule'))
-          .margin({ left: SPACE_XS, right: SPACE_XS })
-        Column({ space: 2 }) {
+          .margin({ left: SPACE_XXS, right: SPACE_XXS })
+        Column({ space: 3 }) {
           SymbolGlyph($r('sys.symbol.power'))
-            .fontSize(ICON_XL).fontColor([this.barTint('danger')])
+            .fontSize(19).fontColor([this.barTint('danger')])
           Text(i18nT('退出'))
             .fontSize(typeOf('type.micro').size).fontColor(this.barTint('danger'))
         }
         .layoutWeight(1).height(HIT_TARGET_MIN)
         .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+        .borderRadius(RADIUS_CHIP)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .accessibilityText(i18nT('退出登录'))
         .onClick(() => {
@@ -13560,6 +14262,11 @@ struct Index {
         })
       }
       .width('100%')
+      .padding({ left: SPACE_XXS, right: SPACE_XXS, top: SPACE_XXS, bottom: SPACE_XXS })
+      .margin({ top: SPACE_XS })
+      .backgroundColor(this.barTint('surfaceAlt'))
+      .borderRadius(RADIUS_CARD)
+      .border({ width: STROKE_HAIRLINE, color: this.barTint('rule') })
       .alignItems(VerticalAlign.Center)
     }
     // ⚠️ 88%（原 82%）：真机量测行内容仅 919px ⇒ 标题在"已标星 + 有相对时间 + ⋯"时被截断

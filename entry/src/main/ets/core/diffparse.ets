@@ -249,143 +249,75 @@ export class DiffStats {
 /** 是否为文件编辑/补丁类工具（展示 `+N -M` 统计的白名单）。 */
 export function isDiffEditTool(toolName: string): boolean {
   const n: string = toolName.trim();
-  return n === 'ApplyPatch' || n === 'Edit' || n === 'MultiEdit'
+  return n === 'ApplyPatch' || n === 'apply_patch' || n === 'Edit' || n === 'MultiEdit'
     || n === 'FileReplace' || n === 'FileCreate' || n === 'Write';
 }
 
-/**
- * 从编辑/补丁工具的 `tool_hints` / `detail` / `summary` 中轻量提取 `+added / -removed` 行数。
- * 优先解析 unified diff（结构化 JSON 或 ```diff 围栏），回退匹配 summary/detail 中的 `+N -M` 片段。
- * 非编辑工具或无 diff 内容时返回 `{ adds: 0, dels: 0 }`。
- */
-export class FileBadge {
-  tag: string;
-  color: string;
-
-  constructor(tag: string, color: string) {
-    this.tag = tag;
-    this.color = color;
-  }
-}
-
-const EMPTY_FILE_BADGE: FileBadge = new FileBadge('', '');
-
-/** 根据文件路径推断语言微徽标（Python/Rust/Go/TS/JS/ArkTS/CUDA/C++/Shell/MD/JSON 等）。 */
-export function fileBadgeForPath(filePath: string): FileBadge {
-  if (filePath.length === 0) {
-    return EMPTY_FILE_BADGE;
-  }
-  const clean: string = filePath.trim().replace(/^["'`]+|["'`]+$/g, '').split('?')[0];
-  const slash: number = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
-  const base: string = (slash >= 0 ? clean.substring(slash + 1) : clean).toLowerCase();
-  if (base.length === 0) {
-    return EMPTY_FILE_BADGE;
-  }
-  if (base === 'dockerfile' || base.indexOf('dockerfile.') === 0) {
-    return new FileBadge('DK', '#2496ED');
-  }
-  if (base === 'makefile') {
-    return new FileBadge('MK', '#64748B');
-  }
-  const dot: number = base.lastIndexOf('.');
-  if (dot <= 0 || dot >= base.length - 1) {
-    return EMPTY_FILE_BADGE;
-  }
-  const ext: string = base.substring(dot + 1);
-  if (ext === 'py' || ext === 'pyi') { return new FileBadge('PY', '#3B82F6'); }
-  if (ext === 'rs') { return new FileBadge('RS', '#DEA584'); }
-  if (ext === 'go') { return new FileBadge('GO', '#00ADD8'); }
-  if (ext === 'ts' || ext === 'tsx') { return new FileBadge('TS', '#3178C6'); }
-  if (ext === 'js' || ext === 'jsx' || ext === 'mjs' || ext === 'cjs') { return new FileBadge('JS', '#EAB308'); }
-  if (ext === 'ets') { return new FileBadge('ETS', '#0A59F7'); }
-  if (ext === 'cu' || ext === 'cuh') { return new FileBadge('CU', '#76B900'); }
-  if (ext === 'cpp' || ext === 'cc' || ext === 'cxx' || ext === 'hpp') { return new FileBadge('C++', '#3B82F6'); }
-  if (ext === 'c' || ext === 'h') { return new FileBadge('C', '#64748B'); }
-  if (ext === 'sh' || ext === 'bash' || ext === 'zsh') { return new FileBadge('SH', '#22C55E'); }
-  if (ext === 'json' || ext === 'jsonl') { return new FileBadge('{}', '#F59E0B'); }
-  if (ext === 'md' || ext === 'mdx') { return new FileBadge('MD', '#94A3B8'); }
-  if (ext === 'yml' || ext === 'yaml') { return new FileBadge('YML', '#EF4444'); }
-  if (ext === 'toml') { return new FileBadge('TML', '#D97706'); }
-  if (ext === 'sql') { return new FileBadge('SQL', '#E38C00'); }
-  if (ext === 'css' || ext === 'scss') { return new FileBadge('CSS', '#60A5FA'); }
-  if (ext === 'html') { return new FileBadge('HTM', '#F97316'); }
-  if (ext === 'java') { return new FileBadge('JV', '#ED8B00'); }
-  if (ext === 'kt') { return new FileBadge('KT', '#A855F7'); }
-  if (ext === 'swift') { return new FileBadge('SW', '#F05138'); }
-  if (ext === 'proto') { return new FileBadge('PB', '#06B6D4'); }
-  return EMPTY_FILE_BADGE;
-}
-
-/** 从工具调用的 label / args 提取主文件路径并返回语言微徽标。 */
-export function fileBadgeForTool(toolName: string, label?: string, args?: string): FileBadge {
-  if (toolName !== 'Read' && toolName !== 'FileReplace' && toolName !== 'FileCreate'
-    && toolName !== 'ApplyPatch' && toolName !== 'Edit' && toolName !== 'Write'
-    && toolName !== 'ViewImage' && toolName !== 'FileRead' && toolName !== 'Grep' && toolName !== 'Glob') {
-    return EMPTY_FILE_BADGE;
-  }
-  if (label !== undefined && label.length > 0) {
-    const colon: number = label.indexOf(': ');
-    if (colon >= 0) {
-      const rest: string = label.substring(colon + 2).trim();
-      const sp: number = rest.indexOf(' ');
-      const candidate: string = sp > 0 ? rest.substring(0, sp) : rest;
-      const b: FileBadge = fileBadgeForPath(candidate);
-      if (b.tag.length > 0) {
-        return b;
-      }
-    }
-  }
-  if (args !== undefined && args.length > 0) {
-    const pm: RegExpExecArray | null = /\*\*\* (?:Add|Update|Delete) File:\s*([^\r\n]+)/.exec(args);
-    if (pm !== null) {
-      const b: FileBadge = fileBadgeForPath(pm[1]);
-      if (b.tag.length > 0) {
-        return b;
-      }
-    }
-    const jm: RegExpExecArray | null = /"(?:path|file_path|target_file|filename)"\s*:\s*"([^"]+)"/.exec(args);
-    if (jm !== null) {
-      const b: FileBadge = fileBadgeForPath(jm[1]);
-      if (b.tag.length > 0) {
-        return b;
-      }
-    }
-  }
-  return EMPTY_FILE_BADGE;
-}
-
-function countTextLines(s: string): number {
+function countRawLines(s: string): number {
   if (s.length === 0) {
     return 0;
   }
   let n: number = 1;
   for (let i = 0; i < s.length; i++) {
-    if (s.charCodeAt(i) === 10) {
+    if (s.charAt(i) === '\n') {
       n++;
     }
   }
-  if (s.charCodeAt(s.length - 1) === 10) {
+  if (s.charAt(s.length - 1) === '\n') {
     n--;
   }
   return n;
 }
 
+function countCodexPatchLines(src: string, out: DiffStats): void {
+  const normalized: string = src.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\\r/g, '\n');
+  const lines: string[] = normalized.split('\n');
+  let inFile: boolean = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    if (line.startsWith('*** Add File:') || line.startsWith('*** Update File:') || line.startsWith('*** Delete File:')) {
+      inFile = true;
+      continue;
+    }
+    if (line.startsWith('*** End Patch') || line.startsWith('*** Move to:') || line.startsWith('@@')) {
+      continue;
+    }
+    if (!inFile) {
+      continue;
+    }
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      out.adds++;
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      out.dels++;
+    }
+  }
+}
+
+/**
+ * 从编辑/补丁工具提取 `+added / -removed` 行数（对齐 web `FoldedToolGroup.tsx:extractToolDiffStats`）：
+ *   1. 优先采用后端预计算 `diff_adds / diff_dels`（折叠历史回合仍完整保留）；
+ *   2. 回退解析 `tool_hints` / `detail` 中的 unified diff；
+ *   3. 回退解析 `args`（Codex patch、`FileCreate.content`、`old_string/new_string`）；
+ *   4. 最后匹配 `summary` / `detail` 中的 `+N -M` 片段。
+ */
 export function extractDiffStats(
   toolName: string,
   hints?: string,
   detail?: string,
   summary?: string,
+  diffAdds?: number,
+  diffDels?: number,
   args?: string,
-  preAdds?: number,
-  preDels?: number,
 ): DiffStats {
   const out: DiffStats = new DiffStats();
   if (!isDiffEditTool(toolName)) {
     return out;
   }
-  if ((preAdds !== undefined && preAdds > 0) || (preDels !== undefined && preDels > 0)) {
-    out.adds = preAdds !== undefined && preAdds > 0 ? preAdds : 0;
-    out.dels = preDels !== undefined && preDels > 0 ? preDels : 0;
+  const preAdds: number = diffAdds !== undefined && diffAdds > 0 ? diffAdds : 0;
+  const preDels: number = diffDels !== undefined && diffDels > 0 ? diffDels : 0;
+  if (preAdds > 0 || preDels > 0) {
+    out.adds = preAdds;
+    out.dels = preDels;
     return out;
   }
   const srcCandidate: string = (hints !== undefined && hints.length > 0)
@@ -403,46 +335,48 @@ export function extractDiffStats(
     }
   }
   if (args !== undefined && args.length > 0) {
-    if (args.indexOf('*** Begin Patch') >= 0) {
-      const lines: string[] = args.split('\n');
-      let inFile: boolean = false;
-      for (let i = 0; i < lines.length; i++) {
-        const l: string = lines[i];
-        if (l.indexOf('*** Add File:') === 0 || l.indexOf('*** Update File:') === 0 || l.indexOf('*** Delete File:') === 0) {
-          inFile = true;
-          continue;
-        }
-        if (l.indexOf('*** End Patch') === 0) {
-          break;
-        }
-        if (!inFile || l.indexOf('@@') === 0 || l.indexOf('*** ') === 0) {
-          continue;
-        }
-        if (l.charCodeAt(0) === 43) { out.adds++; }
-        else if (l.charCodeAt(0) === 45) { out.dels++; }
-      }
-      if (out.adds > 0 || out.dels > 0) {
-        return out;
-      }
-    } else {
-      try {
-        const parsed: Record<string, Object> = JSON.parse(args) as Record<string, Object>;
-        const contentVal: Object | undefined = parsed['content'];
-        if (toolName === 'FileCreate' && typeof contentVal === 'string' && contentVal.length > 0) {
-          out.adds = countTextLines(contentVal);
-          return out;
-        }
-        const oldVal: Object | undefined = parsed['old_string'];
-        const newVal: Object | undefined = parsed['new_string'];
-        if (typeof oldVal === 'string' || typeof newVal === 'string') {
-          out.adds = typeof newVal === 'string' ? countTextLines(newVal) : 0;
-          out.dels = typeof oldVal === 'string' ? countTextLines(oldVal) : 0;
+    try {
+      const parsed: Record<string, Object> = JSON.parse(args) as Record<string, Object>;
+      if (parsed !== null && typeof parsed === 'object') {
+        const patchVal: Object = parsed['patch'];
+        if (typeof patchVal === 'string' && patchVal.length > 0) {
+          countCodexPatchLines(patchVal, out);
           if (out.adds > 0 || out.dels > 0) {
             return out;
           }
         }
-      } catch {
-        // 非 JSON args
+        const inputVal: Object = parsed['input'];
+        if (typeof inputVal === 'string' && inputVal.indexOf('*** Begin Patch') >= 0) {
+          countCodexPatchLines(inputVal, out);
+          if (out.adds > 0 || out.dels > 0) {
+            return out;
+          }
+        }
+        if (toolName.trim() === 'FileCreate') {
+          const contentVal: Object = parsed['content'];
+          if (typeof contentVal === 'string' && contentVal.length > 0) {
+            out.adds = countRawLines(contentVal);
+            return out;
+          }
+        }
+        const oldVal: Object = parsed['old_string'];
+        const newVal: Object = parsed['new_string'];
+        if (typeof oldVal === 'string' || typeof newVal === 'string') {
+          const a: number = typeof newVal === 'string' ? countRawLines(newVal) : 0;
+          const d: number = typeof oldVal === 'string' ? countRawLines(oldVal) : 0;
+          if (a > 0 || d > 0) {
+            out.adds = a;
+            out.dels = d;
+            return out;
+          }
+        }
+      }
+    } catch (_e) {
+      if (args.indexOf('*** Begin Patch') >= 0) {
+        countCodexPatchLines(args, out);
+        if (out.adds > 0 || out.dels > 0) {
+          return out;
+        }
       }
     }
   }

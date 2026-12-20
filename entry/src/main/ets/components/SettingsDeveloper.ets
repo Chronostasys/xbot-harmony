@@ -410,41 +410,60 @@ export struct SettingsDeveloper {
 
   @Builder
   ExportSection() {
-    Column({ space: SP_2 }) {
-      Text(i18nT('导出会话'))
-        .fontSize(FS_CAPTION)
-        .fontColor(this.pal().textPrimary)
-        .width('100%')
-      Text(this.chatID.length > 0 ? `当前会话：${sessionDisplayKey(this.channel, this.chatID)}` : i18nT('未打开会话（导出按钮禁用）。'))
-        .fontSize(FS_CAPTION)
-        .fontColor(this.pal().textMuted)
-        .width('100%')
+    Column({ space: 0 }) {
+      Column({ space: 2 }) {
+        Text(i18nT('导出会话'))
+          .fontSize(FS_CAPTION)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.pal().textPrimary)
+          .width('100%')
+        Text(this.chatID.length > 0 ? `当前会话：${sessionDisplayKey(this.channel, this.chatID)}` : i18nT('未打开会话（导出按钮禁用）。'))
+          .fontSize(11)
+          .fontFamily('monospace')
+          .fontColor(this.pal().textMuted)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+      .width('100%')
+      .padding({ bottom: SP_2 })
 
+      // V6 精致分组行列表（取代 5 块刺眼大紫砖）：左标题说明 + 右克制次级「导出」按钮
       ForEach(exportActions(), (a: ExportAction) => {
-        Row({ space: SP_2 }) {
-          Button(this.exportBusy === a.id ? '导出中…' : a.title)
-            .fontSize(FS_CAPTION)
-            // ⚡ 2026-10-20 丝滑动画：可用态切换时文字/背景颜色缓动
-            .animation(animBase())
-            .fontColor(this.chatID.length > 0 ? this.pal().onAccent : this.pal().textMuted)
-            .backgroundColor(this.chatID.length > 0 ? this.pal().accent : this.pal().surfaceAlt)
-            .borderRadius(R_MD)
-            // ⛔ 命中区 ≥ 44（Apple HIG）：32 低于阈值（审计命中）；
-            //    文字按钮在 Row(space:SP_2) 里**不宜 responseRegion 外扩**（会与兄弟重叠 ⇒ 误触）。
-            .constraintSize({ minHeight: HIT_TARGET_MIN })
-            .enabled(this.chatID.length > 0 && this.exportBusy.length === 0)
-            .onClick(() => {
-              void this.exportOne(a);
-            })
-          Text(a.desc)
-            .fontSize(10)
-            .fontColor(this.pal().textMuted)
+        Column() {
+          Divider().strokeWidth(1).color(this.pal().border)
+          Row({ space: SP_3 }) {
+            Column({ space: 2 }) {
+              Text(a.title)
+                .fontSize(FS_CAPTION)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.pal().textPrimary)
+                .width('100%')
+              Text(a.desc)
+                .fontSize(11)
+                .fontColor(this.pal().textMuted)
+                .width('100%')
+            }
             .layoutWeight(1)
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .alignItems(HorizontalAlign.Start)
+
+            SettingsButton({
+              label: this.exportBusy === a.id ? '导出中…' : '导出',
+              kind: 'secondary',
+              busy: this.chatID.length === 0 || this.exportBusy.length > 0,
+              theme: this.theme,
+              onTap: () => {
+                if (this.chatID.length > 0 && this.exportBusy.length === 0) {
+                  void this.exportOne(a);
+                }
+              },
+            })
+          }
+          .width('100%')
+          .padding({ top: SP_2, bottom: SP_2 })
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
-        .alignItems(VerticalAlign.Center)
       }, (a: ExportAction) => `exp-${a.id}`)
 
       if (this.exportNote.length > 0) {
@@ -452,18 +471,20 @@ export struct SettingsDeveloper {
           .fontSize(FS_CAPTION)
           .fontColor(this.pal().successText)
           .width('100%')
+          .padding({ top: SP_2 })
       }
       if (this.exportErr.length > 0) {
         Text(`导出失败：${this.exportErr}`)
           .fontSize(FS_CAPTION)
           .fontColor(this.pal().dangerText)
           .width('100%')
+          .padding({ top: SP_2 })
       }
     }
     .width('100%')
-    .padding(SP_3)
+    .padding({ left: SP_4, right: SP_4, top: SP_3, bottom: SP_2 })
     .backgroundColor(this.pal().surface)
-    .borderRadius(R_LG)
+    .borderRadius(R_XL)
     .border({ width: 1, color: this.pal().border })
     .alignItems(HorizontalAlign.Start)
   }
@@ -556,78 +577,78 @@ export struct SettingsDeveloper {
         theme: this.theme,
       })
 
-      // ── 开关（默认关；本地持久化，不同步服务端）──
-      SettingsToolRow({
-        label: '启用开发者工具（SSE 录制）',
-        description: '打开后记录所有 SSE 事件；仅在排障时开启（关闭时零额外开销）。',
-        isOn: this.devEnabled,
-        indented: false,
-        busy: false,
-        mono: false,
-        theme: this.theme,
-        names: ['developer-mode'],
-        onToggle: (names: string[], next: boolean) => {
-          this.onToggleDev(next);
-        },
-      })
-
-      // ── 应用日志（二级入口；用户 2026-10-16：日志是纯 debug 功能，不该占侧边栏主导航）──
-      Row({ space: SP_2 }) {
-        SymbolGlyph($r('sys.symbol.doc_text'))
-          .fontSize(18)
-          .fontColor([this.pal().textSecondary])
-        Column({ space: 2 }) {
-          Text(i18nT('应用日志'))
-            .fontSize(FS_CAPTION)
-            .fontColor(this.pal().textPrimary)
-          Text(i18nT('查看当前会话运行期日志（连接 / 切会话 / 发送 / 错误）'))
-            .fontSize(10)
-            .fontColor(this.pal().textMuted)
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-        SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(14)
-          // ⛔ 图标弱色必须走计算型 role `iconMuted`（porcelain 下 textMuted < 3:1 不达非文本门槛）
-          .fontColor([colorOf(this.pal(), 'iconMuted')])
-      }
-      .width('100%')
-      .height(HIT_TARGET_MIN)
-      .alignItems(VerticalAlign.Center)
-      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-      .accessibilityText(i18nT('打开应用日志'))
-      .onClick(() => {
-        this.onOpenLog();
-      })
-
-      // ── 迭代号标记开关（用户 2026-10-21：「把迭代号这个搞成开关，在开发者里搞个设置，关掉就不显示」）──
-      // 与「应用日志」同一分区；写入 `AppStorage('xbotIterBadge')`，`IterBlocksView` 用
-      // `@StorageProp` 自己订阅 ⇒ 切换后**已存在行**立即跟随（不必重进会话）。
-      Row({ space: SPACE_SM }) {
-        Column({ space: 2 }) {
-          Text(i18nT('显示迭代号'))
-            .fontSize(typeOf('type.body').size)
-            .fontColor(this.pal().textPrimary)
-          Text(i18nT('在每个迭代块左上角显示 #号、是否在飞、工具数（排障用）'))
-            .fontSize(typeOf('type.caption').size)
-            .fontColor(this.pal().textMuted)
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-        Toggle({ type: ToggleType.Switch, isOn: this.iterBadgeOn })
-          .onChange((on: boolean) => {
+      // ── 调试与诊断分组卡（统一 Inset Grouped 卡片 + 右置强调色开关）──
+      Column({ space: 0 }) {
+        SettingsToolRow({
+          label: '启用开发者工具（SSE 录制）',
+          description: '打开后记录所有 SSE 事件；仅在排障时开启（关闭时零额外开销）。',
+          isOn: this.devEnabled,
+          indented: false,
+          busy: false,
+          mono: false,
+          theme: this.theme,
+          names: ['developer-mode'],
+          onToggle: (names: string[], next: boolean) => {
+            this.onToggleDev(next);
+          },
+        })
+        Divider().strokeWidth(1).color(this.pal().border)
+        SettingsToolRow({
+          label: '显示迭代号',
+          description: '在每个迭代块左上角显示 #号、是否在飞、工具数（排障用）。',
+          isOn: this.iterBadgeOn,
+          indented: false,
+          busy: false,
+          mono: false,
+          theme: this.theme,
+          names: ['iter-badge'],
+          onToggle: (_names: string[], on: boolean) => {
             this.iterBadgeOn = on;
             AppStorage.setOrCreate<boolean>('xbotIterBadge', on);
-          })
+          },
+        })
+        Divider().strokeWidth(1).color(this.pal().border)
+        Row({ space: SP_2 }) {
+          Column({ space: 2 }) {
+            Text(i18nT('应用日志'))
+              .fontSize(typeOf('type.subhead').size)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.pal().textPrimary)
+            Text(i18nT('查看当前会话运行期日志（连接 / 切会话 / 发送 / 错误）'))
+              .fontSize(typeOf('type.callout').size)
+              .fontColor(this.pal().textMuted)
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(14)
+            .fontColor([colorOf(this.pal(), 'iconMuted')])
+        }
+        .width('100%')
+        .constraintSize({ minHeight: HIT_TARGET_MIN })
+        .padding({ top: SP_2, bottom: SP_2 })
+        .alignItems(VerticalAlign.Center)
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+        .accessibilityText(i18nT('打开应用日志'))
+        .onClick(() => {
+          this.onOpenLog();
+        })
       }
       .width('100%')
-      .height(HIT_TARGET_MIN)
-      .alignItems(VerticalAlign.Center)
+      .padding({ left: SP_4, right: SP_4, top: SP_1, bottom: SP_1 })
+      .backgroundColor(this.pal().surface)
+      .borderRadius(R_XL)
+      .border({ width: 1, color: this.pal().border })
 
-      // ── 实况窗（Live View Kit）自检 + 手动测试 ──
-      this.LiveViewSection()
+      // ── 实况窗（Live View Kit）独立卡片 ──
+      Column() {
+        this.LiveViewSection()
+      }
+      .width('100%')
+      .padding(SP_4)
+      .backgroundColor(this.pal().surface)
+      .borderRadius(R_XL)
+      .border({ width: 1, color: this.pal().border })
 
       // ── 导出会话（对齐 web `SettingsDeveloper.tsx:42-...`；形态表在 `core/export.exportActions()`）──
       this.ExportSection()
@@ -745,12 +766,12 @@ export struct SettingsDeveloper {
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
-      .padding({ left: SP_5, right: SP_5, top: SP_4, bottom: SP_4 })
+      .padding({ left: SP_4, right: SP_4, top: SP_2, bottom: SP_4 })
     }
     .width('100%')
     .layoutWeight(1)
     .edgeEffect(EdgeEffect.Spring)
-    .scrollBar(BarState.Auto)
+    .scrollBar(BarState.Off)
     .align(Alignment.Top)
   }
 }

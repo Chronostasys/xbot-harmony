@@ -8,6 +8,7 @@
  *   3. 有界步长展开（`+10` / `+40`），杜绝一次性挂载上千节点阻塞主线程。
  */
 import { Palette, paletteOf, surfacesOf } from '../core/theme';
+import { withAlpha } from '../core/bubble';
 import { FS_CAPTION, FS_META, R_LG, R_MD, R_XL, SP_1, SP_2, SP_3 } from '../core/tokens';
 import { PRESS_OPACITY, surfaceFillOf } from '../core/design';
 import { animPhysicsSpring } from './anim';
@@ -19,10 +20,6 @@ import {
   splitDiffIntoHunks,
 } from '../core/turnreview';
 
-const COLOR_ADD: string = '#10B981';
-const COLOR_DEL: string = '#F43F5E';
-const BG_ADD: string = '#1F10B981';
-const BG_DEL: string = '#1FF43F5E';
 const DISMISS_DRAG_VP: number = 96;
 /** 单次点击「+N more lines」最多展开的行数上限，防止大文件一次性挂载过多节点卡死主线程。 */
 const MAX_BATCH_EXPAND_LINES: number = 40;
@@ -329,7 +326,7 @@ struct ReviewFileCard {
         .width(12)
         .fontSize(11)
         .fontFamily('monospace')
-        .fontColor(dl.kind === 'add' ? COLOR_ADD : (dl.kind === 'del' ? COLOR_DEL : this.pal().textMuted))
+        .fontColor(dl.kind === 'add' ? this.pal().successText : (dl.kind === 'del' ? this.pal().dangerText : this.pal().textMuted))
         .textAlign(TextAlign.Center)
         .flexShrink(0)
       Text(dl.text.length > 0 ? dl.text : ' ')
@@ -341,7 +338,9 @@ struct ReviewFileCard {
     }
     .constraintSize({ minWidth: '100%' })
     .padding({ left: 4, right: 12, top: 1, bottom: 1 })
-    .backgroundColor(dl.kind === 'add' ? BG_ADD : (dl.kind === 'del' ? BG_DEL : Color.Transparent))
+    .backgroundColor(dl.kind === 'add'
+      ? withAlpha(this.pal().successText, 0.14)
+      : (dl.kind === 'del' ? withAlpha(this.pal().dangerText, 0.14) : Color.Transparent))
     .alignItems(VerticalAlign.Center)
   }
 
@@ -371,11 +370,11 @@ struct ReviewFileCard {
         Text(`+${this.file.added}`)
           .fontSize(11)
           .fontFamily('monospace')
-          .fontColor(COLOR_ADD)
+          .fontColor(this.pal().successText)
         Text(`-${this.file.removed}`)
           .fontSize(11)
           .fontFamily('monospace')
-          .fontColor(COLOR_DEL)
+          .fontColor(this.pal().dangerText)
       }
       .width('100%')
       .padding({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_2 })
@@ -524,7 +523,7 @@ export struct ReviewSheet {
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor('#80000000')
+        .backgroundColor(withAlpha(this.pal().appBg, 0.62))
         .opacity(this.backdropOpacity)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
         .onClick(() => {
@@ -624,11 +623,11 @@ export struct ReviewSheet {
           Text(`+${this.totalAdded}`)
             .fontSize(11)
             .fontFamily('monospace')
-            .fontColor(COLOR_ADD)
+            .fontColor(this.pal().successText)
           Text(`-${this.totalRemoved}`)
             .fontSize(11)
             .fontFamily('monospace')
-            .fontColor(COLOR_DEL)
+            .fontColor(this.pal().dangerText)
         }
         .width('100%')
         .padding({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_2 })

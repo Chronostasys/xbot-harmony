@@ -278,13 +278,13 @@ export struct SettingsAgent {
         .width('100%')
         .layoutWeight(1)
         .edgeEffect(EdgeEffect.Spring)
-        .scrollBar(BarState.Auto)
+        .scrollBar(BarState.Off)
         .align(Alignment.Top)
       }
     }
     .width('100%')
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Start)
-    .padding({ left: SP_5, right: SP_5, top: SP_4, bottom: SP_4 })
+    .padding({ left: SP_4, right: SP_4, top: SP_2, bottom: SP_4 })
   }
 }

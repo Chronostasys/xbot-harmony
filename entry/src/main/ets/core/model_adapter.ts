@@ -16,7 +16,7 @@
  *
  * ⛔ 适配层**只做搬运**：不合并、不去重、不比较内容 —— 所有判据都在 `step.ts` 一处。
  */
-import type { AckIntent, Block, DetailInput, DoneFrame, FailIntent, FinalFrame, Frame, IterNum, OpenFrame,
+import type { AckIntent, Block, CompactionFrame, DetailInput, DoneFrame, FailIntent, FinalFrame, Frame, IterNum, OpenFrame,
   SendIntent, SessionFrame, State, SubAgentNode, TextPatch, TickFrame, ToolMeta, ToolRec, ToolStatus, ToolTick,
   TurnID, TurnRec, UserLine, LegacyLine, Compaction } from './model_types';
 import { newTurn, toolStatusOf } from './model_types';
@@ -36,6 +36,10 @@ interface WireTool {
   readonly uiMode?: string;
   readonly uiLibs?: string;
   readonly toolHints?: string;
+  readonly diffAdds?: number;
+  readonly diffDels?: number;
+  readonly diff_adds?: number;
+  readonly diff_dels?: number;
   readonly args?: string;
   readonly detail?: string;
   readonly summary?: string;
@@ -78,6 +82,12 @@ interface WireUser {
   readonly dbID?: number;
 }
 
+interface WireCompactionEntry {
+  readonly afterIteration: number;
+  readonly content: string;
+  readonly timestamp?: string;
+}
+
 /** 事件信封（只用到这些字段；判别用 `type`）。 */
 export interface WireEvent {
   readonly type: string;
@@ -109,6 +119,8 @@ export interface WireEvent {
   readonly queued?: boolean;
   readonly commandReply?: boolean;
   readonly progressHistory?: readonly WireIteration[];
+  readonly compactions?: readonly WireCompactionEntry[];
+  readonly compaction?: WireCompactionEntry;
   readonly stats?: unknown;
   readonly usage?: unknown;
 }
@@ -126,6 +138,8 @@ function toToolRec(t: WireTool, iteration: IterNum, idx: number): ToolRec {
     uiMode: t.uiMode,
     uiLibs: t.uiLibs,
     toolHints: t.toolHints,
+    diffAdds: t.diffAdds !== undefined && t.diffAdds > 0 ? t.diffAdds : (t.diff_adds !== undefined && t.diff_adds > 0 ? t.diff_adds : undefined),
+    diffDels: t.diffDels !== undefined && t.diffDels > 0 ? t.diffDels : (t.diff_dels !== undefined && t.diff_dels > 0 ? t.diff_dels : undefined),
     args: t.args,
     detail: t.detail,
     summary: t.summary,
@@ -245,6 +259,18 @@ export function adapt(ev: WireEvent, chat: string, epoch: number,
         push(ev.streamingTools);
         push(ev.activeTools);
         push(ev.completedTools);
+        let tickComps: Compaction[] | undefined = undefined;
+        if (ev.compactions !== undefined && ev.compactions.length > 0) {
+          tickComps = [];
+          for (let ci = 0; ci < ev.compactions.length; ci++) {
+            const c = ev.compactions[ci];
+            tickComps.push({
+              afterIteration: c.afterIteration,
+              content: c.content,
+              timestamp: c.timestamp !== undefined && c.timestamp.length > 0 ? c.timestamp : undefined,
+            });
+          }
+        }
         out.push({
           kind: 'tick', epoch, seq, chat, turn, iteration,
           phase: ev.phase !== undefined ? ev.phase : 'thinking',
@@ -256,6 +282,7 @@ export function adapt(ev: WireEvent, chat: string, epoch: number,
           reasoning: ev.reasoning !== undefined ? fullText(ev.reasoning) : undefined,
           tools,
           genui: ev.genui !== undefined ? ev.genui : '',
+          compactions: tickComps,
         } as TickFrame);
       }
       // 该帧携带的**已完成迭代** ⇒ 逐条 `done`（老 wire 的"增量"在这里被摊平成位置状态）
@@ -370,6 +397,21 @@ export function adapt(ev: WireEvent, chat: string, epoch: number,
         if (w.iteration !== undefined && w.iteration > 0) blocks.push(toBlock(w));
       }
       return blocks.length === 0 ? [] : [{ kind: 'detail', turn, blocks } as DetailInput];
+    }
+    case 'turn_compacted': {
+      if (ev.compaction === undefined) return [];
+      const raw: number = ev.turnID !== undefined && ev.turnID !== null ? ev.turnID : 0;
+      const turn: TurnID = raw > 0
+        ? raw as TurnID
+        : (fallbackTurn !== undefined && fallbackTurn > 0 ? fallbackTurn as TurnID : 0 as TurnID);
+      if (turn <= 0) return [];
+      const c = ev.compaction;
+      const compaction: Compaction = {
+        afterIteration: c.afterIteration,
+        content: c.content,
+        timestamp: c.timestamp !== undefined && c.timestamp.length > 0 ? c.timestamp : undefined,
+      };
+      return [{ kind: 'compaction', epoch, seq, chat, turn, compaction } as CompactionFrame];
     }
     default:
       return [];

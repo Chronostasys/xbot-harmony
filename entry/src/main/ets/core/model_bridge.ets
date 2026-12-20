@@ -45,6 +45,8 @@ export function toToolProgress(t: ToolRec): ToolProgress {
     ui_mode: t.meta.uiMode,
     gen_chars: t.state.genChars,
     tool_hints: t.meta.toolHints,
+    diff_adds: t.meta.diffAdds,
+    diff_dels: t.meta.diffDels,
   };
   toolByRec.set(t as Object, out);
   return out;
@@ -181,12 +183,17 @@ export function historyEventToWire(ev: DomainEvent): WireHistoryMessage[] {
     // `compactions` 只存在于 committed/fold 的 payload（`LiveSnapshot` 没有该字段）。
     // `compactions` 只存在于 committed/fold 的 payload（`LiveSnapshot` 没有该字段）。
     const compsSrc: readonly WebCompaction[] | undefined = t.phase.kind === 'committed'
-      ? t.phase.payload.compactions : undefined;
+      ? t.phase.payload.compactions : t.phase.data.compactions;
     const wireComps: WireCompaction[] = [];
     if (compsSrc !== undefined) {
       for (let ci = 0; ci < compsSrc.length; ci++) {
         const cc: string | undefined = compsSrc[ci].content;
-        wireComps.push({ after_iteration: compsSrc[ci].afterIteration, content: cc !== undefined && cc !== null ? cc : '' });
+        const ts: string | undefined = compsSrc[ci].timestamp;
+        wireComps.push({
+          after_iteration: compsSrc[ci].afterIteration,
+          content: cc !== undefined && cc !== null ? cc : '',
+          timestamp: ts !== undefined && ts !== null && ts.length > 0 ? ts : undefined,
+        });
       }
     }
     out.push({
@@ -352,7 +359,9 @@ export function stepEvent(st: State, ev: DomainEvent, chat: string, cancelTurn?:
   }
   // ⛔ 缺 turn_id 的普通收尾帧（cancel ack / 重启恢复）必须落到"正在收尾的那一轮"
   //   （见 `endingTurnOf` 的长注释）——否则该轮永不 `final`，行恒 `isLive`。
-  const fallbackTurn: number = needsEndingTurn(ev) ? endingTurnOf(st) : 0;
+  const fallbackTurn: number = needsEndingTurn(ev)
+    ? endingTurnOf(st)
+    : (ev.type === 'turn_compacted' && (ev.turnID === null || ev.turnID === undefined) ? endingTurnOf(st) : 0);
   // ⛔ **取消的归属**（2026-10-24 用户点名的竞态）：turn-less 的 cancel ack 只能收尾
   //   "用户按下取消时正在跑的那一轮" —— 那个轮号**客户端自己知道**（`store.performCancel`
   //   记的 `cancelTurn`），不需要猜。
@@ -430,7 +439,12 @@ function fillAssistant(row: ChatRow, r: PAssistantRow, isLive: boolean): void {
   // 压缩点（`Compaction` → `WebCompaction`，字段同形，逐字段搬运）
   const comps: WebCompaction[] = [];
   for (let i = 0; i < r.compactions.length; i++) {
-    comps.push({ afterIteration: r.compactions[i].afterIteration, content: r.compactions[i].content });
+    const c = r.compactions[i];
+    const item: WebCompaction = { afterIteration: c.afterIteration, content: c.content };
+    if (c.timestamp !== undefined && c.timestamp.length > 0) {
+      item.timestamp = c.timestamp;
+    }
+    comps.push(item);
   }
   row.compactions = comps;
   row.subAgents = [];

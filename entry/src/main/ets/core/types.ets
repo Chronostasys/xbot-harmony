@@ -81,8 +81,9 @@ export interface ToolProgress {
   ui_libs?: string[];
   /** 工具提示（PostToolUse hook 产出的 markdown，含 ```diff 围栏）—— diff 卡的**唯一数据源**。 */
   tool_hints?: string;
-  /** 后端预计算的编辑类工具 +A/-R 行数（折叠历史省略 detail/args 时仍保留）。 */
+  /** 后端预计算的新增行数（折叠历史回合仍保留，供工具胶囊 `+N` 徽标直接展示）。 */
   diff_adds?: number;
+  /** 后端预计算的删除行数（折叠历史回合仍保留，供工具胶囊 `-M` 徽标直接展示）。 */
   diff_dels?: number;
 }
 

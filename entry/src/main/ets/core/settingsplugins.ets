@@ -859,11 +859,14 @@ export class SettingsRootRow {
   label: string = '';
   /** 分区行专用：是否**组内最后一行**（Apple 分组列表：组尾不画分隔线）。 */
   last: boolean = false;
-  constructor(isHeader: boolean, key: string, label: string, last: boolean) {
+  /** 分区行专用：是否**组内第一行**（iOS / HarmonyOS NEXT Inset Grouped 顶圆角）。 */
+  first: boolean = false;
+  constructor(isHeader: boolean, key: string, label: string, last: boolean, first: boolean = false) {
     this.isHeader = isHeader;
     this.key = key;
     this.label = label;
     this.last = last;
+    this.first = first;
   }
 }
 
@@ -872,10 +875,11 @@ export function settingsRootRows(all: SettingsTabSpec[]): SettingsRootRow[] {
   const groups: SettingsGroupSpec[] = settingsRootGroups(all);
   const out: SettingsRootRow[] = [];
   for (let g = 0; g < groups.length; g++) {
-    out.push(new SettingsRootRow(true, groups[g].key, groups[g].title, false));
+    out.push(new SettingsRootRow(true, groups[g].key, groups[g].title, false, false));
     for (let i = 0; i < groups[g].items.length; i++) {
       const isLast: boolean = i === groups[g].items.length - 1;
-      out.push(new SettingsRootRow(false, groups[g].items[i].id, groups[g].items[i].label, isLast));
+      const isFirst: boolean = i === 0;
+      out.push(new SettingsRootRow(false, groups[g].items[i].id, groups[g].items[i].label, isLast, isFirst));
     }
   }
   return out;

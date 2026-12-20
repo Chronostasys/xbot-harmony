@@ -308,17 +308,35 @@ export function parseMarkdown(src: string): MdBlock[] {
       continue;
     }
 
-    // 围栏代码块
-    const fence: RegExpMatchArray | null = line.match(/^\s*(```+|~~~+)\s*([\w#+-]*)\s*$/);
-    if (fence !== null) {
+    // 围栏代码块（兼容标准 CommonMark 围栏 + 飞书/微信粘贴常见的 ` ```PLAIN_TEXT 首行内容 `）
+    const fence: RegExpMatchArray | null = line.match(/^\s*(```+|~~~+)(.*)$/);
+    if (fence !== null && (fence[1].charAt(0) !== '`' || fence[2].indexOf('`') < 0)) {
       flushPara();
       const marker: string = fence[1].charAt(0);
+      const infoRaw: string = fence[2] !== undefined ? fence[2].trim() : '';
       const b: MdBlock = new MdBlock();
       b.kind = MdBlockKind.Code;
-      b.lang = fence[2] !== undefined ? fence[2] : '';
       b.start = lineOff[i];
-      i++;
       const body: string[] = [];
+      if (infoRaw.length > 0) {
+        const spIdx: number = infoRaw.search(/\s/);
+        if (spIdx < 0) {
+          b.lang = infoRaw;
+        } else {
+          const headTok: string = infoRaw.substring(0, spIdx).trim();
+          const tailTok: string = infoRaw.substring(spIdx).trim();
+          if (/^[\w#+-]+$/.test(headTok)) {
+            b.lang = headTok;
+            if (tailTok.length > 0 && !/^[a-zA-Z_][\w-]*=/.test(tailTok)) {
+              body.push(tailTok);
+            }
+          } else {
+            b.lang = '';
+            body.push(infoRaw);
+          }
+        }
+      }
+      i++;
       while (i < lines.length) {
         const l: string = lines[i];
         if (l.trim().startsWith(marker.repeat(3))) {

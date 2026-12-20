@@ -89,6 +89,14 @@ eq('alignOf：越界 ⇒ 左', [alignOf([1, 2], 5), alignOf([], 0)], [0, 0]);
 // 无对齐标记的表格 ⇒ 全左（不误判）
 eq('普通表格分隔行 ⇒ 全左', parseMarkdown('| a | b |\n| --- | --- |\n| 1 | 2 |')[0].aligns, [0, 0]);
 
+// ── 飞书/微信粘贴围栏（```PLAIN_TEXT ssh-ed25519\n...\n```）不丢首行、不产生尾随空代码块 ──
+{
+  const pasted = parseMarkdown('root@1.2.3.4 帮我加一下公钥\n```PLAIN_TEXT ssh-ed25519\nAAAAC3Nza\n```');
+  eq('粘贴围栏块数 = 2（段落 + 代码块）', pasted.length, 2);
+  eq('粘贴围栏语言标签', pasted[1].lang, 'PLAIN_TEXT');
+  eq('粘贴围栏保留首行与正文', pasted[1].code, 'ssh-ed25519\nAAAAC3Nza');
+}
+
 console.log(`markdown.test: ${pass} passed, ${fail} failed`);
 if (fail > 0) {
   throw new Error('markdown 解析器测试失败');

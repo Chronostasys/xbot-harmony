@@ -110,6 +110,8 @@ struct ChannelFieldRow {
       TextInput({ text: this.value, placeholder: this.placeholder })
         .enabled(!this.busy)
         .type(this.secret && !this.revealed ? InputType.Password : InputType.Normal)
+        // 修复双眼睛图标 bug：已有自定义「显示/隐藏」入口，关闭系统 Password 内置眼睛图标
+        .showPasswordIcon(false)
         .fontSize(FS_CAPTION)
         .fontColor(this.pal().textPrimary)
         .placeholderColor(this.pal().textMuted)
@@ -230,6 +232,7 @@ struct ChannelCard {
           .fontColor(this.pal().textPrimary)
           .layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.isOn })
+          .selectedColor(this.pal().accent)
           .enabled(!this.busy)
           .onChange((on: boolean) => {
             this.onToggle(on);
@@ -1116,14 +1119,14 @@ export struct SettingsChannels {
         .width('100%')
         .layoutWeight(1)
         .edgeEffect(EdgeEffect.Spring)
-        .scrollBar(BarState.Auto)
+        .scrollBar(BarState.Off)
         .align(Alignment.Top)
       }
     }
     .width('100%')
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Start)
-    .padding({ left: SP_5, right: SP_5, top: SP_4, bottom: SP_4 })
+    .padding({ left: SP_4, right: SP_4, top: SP_2, bottom: SP_4 })
   }
 
   // ── 平行数组（把 schema + draft 摊平成 @Prop 友好的基础类型数组）─────────────

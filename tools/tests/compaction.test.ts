@@ -14,10 +14,16 @@ declare function require(m: 'path'): { join(...p: string[]): string };
 declare const __dirname: string;
 
 import {
-  anchorsAt, COMPACTED_LABEL, compactionAnchors, CompactMarker, DEFAULT_MARKER_TITLE,
+  anchorsAt, COMPACTED_LABEL, compactionAnchorTitle, compactionAnchors, compactionCoordBadge,
+  CompactMarker, DEFAULT_MARKER_TITLE, formatCompactionDensity, formatCompactionTime,
   hasExpandableBody, NO_COMPACTIONS, splitMarker,
 } from '../../entry/src/main/ets/core/compaction';
 import { WebCompaction } from '../../entry/src/main/ets/core/chattypes';
+import { normalizeEvent } from '../../entry/src/main/ets/core/normalize';
+import { initialChatState, reduce } from '../../entry/src/main/ets/core/reduce';
+import { emptyState, type State } from '../../entry/src/main/ets/core/model_types';
+import { adapt } from '../../entry/src/main/ets/core/model_adapter';
+import { stepAll } from '../../entry/src/main/ets/core/model_step';
 
 const fs = require('fs');
 const pathMod = require('path');
@@ -182,6 +188,78 @@ ok('undefined ⇒ 不可展开', !hasExpandableBody(undefined));
   eq('★ after = last+1 ⇒ 锚到末迭代（末尾）', dump(compactionAnchors([1, 4, 5, 8, 9], [mk(10)])), '9:[10]');
   eq('★ after 远超末尾 ⇒ 仍挂起（不画错位置）', dump(compactionAnchors([1, 2], [mk(99)])), '');
   eq('★ after 在中间 ⇒ 锚到 ≤after 的最大块', dump(compactionAnchors([1, 4, 5, 8, 9], [mk(4)])), '4:[4]');
+}
+
+// ── ⑫ Memory Crystal 遥测格式（对齐 web CompactionDivider.tsx）──
+{
+  eq('coordBadge(22)', compactionCoordBadge(22), 'ITER #22');
+  eq('coordBadge(0)', compactionCoordBadge(0), 'TURN HEAD');
+  eq('anchorTitle(22)', compactionAnchorTitle(22), 'CAUSAL ANCHOR · AFTER ITER #22');
+  eq('anchorTitle(0)', compactionAnchorTitle(0), 'CAUSAL ANCHOR · TURN HEAD');
+  eq('density(0)', formatCompactionDensity(0), '');
+  eq('density(420)', formatCompactionDensity(420), 'Σ 420c');
+  eq('density(6210)', formatCompactionDensity(6210), 'Σ 6.2k');
+  eq('time(empty)', formatCompactionTime(''), '');
+  eq('time(invalid)', formatCompactionTime('not-a-date'), '');
+  ok('time(valid RFC3339) => HH:mm:ss', /^\d{2}:\d{2}:\d{2}$/.test(formatCompactionTime('2026-12-09T16:32:45Z')));
+}
+
+// ── ⑬ 实时 causal compaction 链路 + 跨时间戳格式去重（web 6716ca1f + 7f5c0c07）──
+{
+  const evs = normalizeEvent({
+    type: 'compaction',
+    chat_id: 'chat_1',
+    seq: 10,
+    compaction: {
+      turn_id: 7,
+      after_iteration: 3,
+      content: '[Compacted context]\n\nSummary body',
+      timestamp: '2026-12-09T16:32:45.000Z',
+    },
+  }, 'chat_1');
+  ok('normalize compaction => 1 turn_compacted event', evs !== null && evs.length === 1 && evs[0].type === 'turn_compacted');
+
+  // reduce: live turn 接收 compaction + 随后 progress_structured 带不同格式时间戳（±1s）⇒ 必须去重为 1 条
+  let s = initialChatState('chat_1');
+  const openEvs = normalizeEvent({
+    type: 'progress_structured',
+    chat_id: 'chat_1',
+    seq: 1,
+    progress: { phase: 'thinking', iteration: 3, turn_id: 7, active_tools: [] },
+  }, 'chat_1') ?? [];
+  for (const e of openEvs) s = reduce(s, e);
+  for (const e of (evs ?? [])) s = reduce(s, e);
+  const dupTickEvs = normalizeEvent({
+    type: 'progress_structured',
+    chat_id: 'chat_1',
+    seq: 11,
+    progress: {
+      phase: 'thinking',
+      iteration: 4,
+      turn_id: 7,
+      active_tools: [],
+      compactions: [
+        { after_iteration: 3, content: '[Compacted context]\n\nSummary body', timestamp: '2026-12-09T16:32:46Z' },
+      ],
+    },
+  }, 'chat_1') ?? [];
+  for (const e of dupTickEvs) s = reduce(s, e);
+  const t = s.turns.get(7 as never);
+  const comps = t && t.phase.kind !== 'committed' ? t.phase.data.compactions : [];
+  eq('reduce 跨时间戳格式去重 ⇒ 恰 1 条压缩点', comps ? comps.length : 0, 1);
+
+  // model_adapter + model_step: 同样的 live compaction + 跨时间戳去重
+  let ms: State = emptyState('chat_1', 0, -1);
+  ms = stepAll(ms, adapt({ type: 'turn_started', seq: 1, turnID: 7, content: 'hi' }, 'chat_1', 0), '2026-12-09T16:32:40Z').state;
+  for (const e of (evs ?? [])) {
+    ms = stepAll(ms, adapt(e as never, 'chat_1', 0), '2026-12-09T16:32:45Z').state;
+  }
+  for (const e of dupTickEvs) {
+    ms = stepAll(ms, adapt(e as never, 'chat_1', 0), '2026-12-09T16:32:46Z').state;
+  }
+  const mt = ms.turns.get(7);
+  eq('model_step 实时压缩 + 跨时间戳去重 ⇒ 恰 1 条压缩点', mt ? mt.compactions.length : 0, 1);
+  eq('model_step 保留 afterIteration=3', mt ? mt.compactions[0].afterIteration : -1, 3);
 }
 console.log(`\ncompaction.test: ${pass} passed / ${fail} failed`);
 if (fail > 0) { process.exit(1); }

@@ -23,7 +23,8 @@
  *    ⇒ 子树不随数据重建）。
  * ⛔ `@Prop` **不能叫 `enabled`**（ArkUI `CustomComponent` 基类成员，会判 10505001）⇒ 统一 `isOn`。
  */
-import { Palette, paletteOf } from '../core/theme';
+import { Palette, paletteOf, isLightPalette } from '../core/theme';
+import { withAlpha } from '../core/bubble';
 import { SP_1 } from '../core/tokens';
 import { animBase } from './anim';
 import {
@@ -105,12 +106,6 @@ export struct SettingsToolRow {
 
   build() {
     Row({ space: SPACE_SM }) {
-      Toggle({ type: ToggleType.Switch, isOn: this.isOn })
-        .enabled(!this.busy)
-        .opacity(this.busy ? 0.5 : 1)
-        .onChange((isOn: boolean) => {
-          this.onToggle(this.names, isOn);
-        })
       Column({ space: SPACE_HAIR }) {
         Text(i18nT(this.label))
           .fontSize(fs('type.subhead'))
@@ -129,22 +124,32 @@ export struct SettingsToolRow {
             .lineHeight(lh('type.callout'))
             .letterSpacing(tk('type.callout'))
             .fontColor(tc(this.pal(), 'type.callout'))
-            .maxLines(2)
+            // 工具行（mono=true）描述可能是长达数十行的 LLM 工具 schema ⇒ 限制 2 行省略；
+            // 普通偏好开关（mono=false）文案简短 ⇒ 完整折行绝不截断。
+            .maxLines(this.mono ? 2 : 10)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
         }
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
+
+      Toggle({ type: ToggleType.Switch, isOn: this.isOn })
+        .selectedColor(this.pal().accent)
+        .enabled(!this.busy)
+        .opacity(this.busy ? 0.5 : 1)
+        .onChange((isOn: boolean) => {
+          this.onToggle(this.names, isOn);
+        })
     }
     .width('100%')
     .alignItems(VerticalAlign.Center)
     .constraintSize({ minHeight: HIT_TARGET_MIN })
     .padding({
       left: this.indented ? SPACE_XL : 0,
-      right: INSET_ROW_X,
-      top: INSET_ROW_Y,
-      bottom: INSET_ROW_Y,
+      right: 0,
+      top: INSET_ROW_Y + 3,
+      bottom: INSET_ROW_Y + 3,
     })
   }
 }
@@ -175,12 +180,6 @@ export struct SettingsMcpHead {
 
   build() {
     Row({ space: SPACE_SM }) {
-      Toggle({ type: ToggleType.Switch, isOn: this.allEnabled })
-        .enabled(!this.busy)
-        .opacity(this.busy ? 0.5 : 1)
-        .onChange((isOn: boolean) => {
-          this.onToggle(this.names, isOn);
-        })
       Column({ space: SPACE_HAIR }) {
         Text(this.server)
           .fontSize(fs('type.subhead'))
@@ -192,19 +191,27 @@ export struct SettingsMcpHead {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
         Text(`${this.count} 个工具`)
-          .fontSize(fs('type.subhead'))
-          .fontWeight(fw('type.subhead'))
-          .lineHeight(lh('type.subhead'))
-          .fontColor(tc(this.pal(), 'type.subhead'))
+          .fontSize(fs('type.caption'))
+          .fontWeight(fw('type.caption'))
+          .lineHeight(lh('type.caption'))
+          .fontColor(tc(this.pal(), 'type.caption'))
           .width('100%')
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
+
+      Toggle({ type: ToggleType.Switch, isOn: this.allEnabled })
+        .selectedColor(this.pal().accent)
+        .enabled(!this.busy)
+        .opacity(this.busy ? 0.5 : 1)
+        .onChange((isOn: boolean) => {
+          this.onToggle(this.names, isOn);
+        })
     }
     .width('100%')
     .constraintSize({ minHeight: HIT_TARGET_MIN })
     .alignItems(VerticalAlign.Center)
-    .padding({ left: INSET_ROW_X, right: INSET_ROW_X })
+    .padding({ left: 0, right: 0, top: INSET_ROW_Y, bottom: INSET_ROW_Y })
   }
 }
 
@@ -252,8 +259,6 @@ export struct SettingsNumberRow {
             .fontWeight(fw('type.callout'))
             .lineHeight(lh('type.callout'))
             .fontColor(tc(this.pal(), 'type.callout'))
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
         }
       }
@@ -297,8 +302,8 @@ export struct SettingsNumberRow {
       .alignItems(VerticalAlign.Center)
     }
     .width('100%')
-    .alignItems(VerticalAlign.Top)
-    .padding({ right: INSET_ROW_X, top: INSET_ROW_Y, bottom: INSET_ROW_Y })
+    .alignItems(VerticalAlign.Center)
+    .padding({ left: 0, right: 0, top: INSET_ROW_Y, bottom: INSET_ROW_Y })
   }
 }
 
@@ -348,36 +353,67 @@ export struct SettingsChipRow {
     return this.options;
   }
 
-  build() {
-    Column({ space: SPACE_HAIR }) {
-      Text(i18nT(this.label))
-        .fontSize(fs('type.subhead'))
-        .fontWeight(fw('type.subhead'))
-        .lineHeight(lh('type.subhead'))
-        .fontColor(tc(this.pal(), 'type.subhead'))
-        .width('100%')
-      if (this.description.length > 0) {
-        Text(i18nT(this.description))
-          .fontSize(fs('type.callout'))
-          .fontWeight(fw('type.callout'))
-          .lineHeight(lh('type.callout'))
-          .fontColor(tc(this.pal(), 'type.callout'))
-          .width('100%')
+  /** 长文案选项（如存储后端、图片输出格式、发送快捷键）走轻量列表单选形态。 */
+  private useListMode(): boolean {
+    for (let i = 0; i < this.options.length; i++) {
+      if (this.labelOf(this.options[i]).length > 8) {
+        return true;
       }
-      Flex({ wrap: FlexWrap.Wrap }) {
-        ForEach(this.chips(), (opt: string) => {
-          Text(this.labelOf(opt))
-            .fontSize(fs('type.subhead'))
-            .fontWeight(fw('type.subhead'))
-            // ⚡ 2026-10-20 丝滑动画：选中态文字/背景/边框颜色缓动
-            .animation(animBase())
-            .fontColor(opt === this.value ? this.pal().onAccent : this.pal().textSecondary)
-            .padding({ left: INSET_ROW_X, right: INSET_ROW_X, top: INSET_ROW_Y, bottom: INSET_ROW_Y })
-            .backgroundColor(opt === this.value ? this.pal().accent : this.pal().surfaceAlt)
-            .borderRadius(RADIUS_PILL)
-            .border({ width: STROKE_HAIRLINE, color: opt === this.value ? this.pal().accent : hairlineOf(this.pal()) })
-            .margin({ right: SPACE_XS, bottom: SPACE_XS })
+    }
+    return false;
+  }
+
+  /** 2–4 个短选项（语言 / 字号 / 协议 / API 类型 / 聊天界面）走 Apple iOS 全宽分段控件。 */
+  private useSegmentMode(): boolean {
+    return !this.useListMode() && this.options.length >= 2 && this.options.length <= 4;
+  }
+
+  build() {
+    Column({ space: SPACE_SM }) {
+      Column({ space: SPACE_HAIR }) {
+        Text(i18nT(this.label))
+          .fontSize(fs('type.subhead'))
+          .fontWeight(FontWeight.Medium)
+          .lineHeight(lh('type.subhead'))
+          .fontColor(tc(this.pal(), 'type.subhead'))
+          .width('100%')
+        if (this.description.length > 0) {
+          Text(i18nT(this.description))
+            .fontSize(fs('type.callout'))
+            .fontWeight(fw('type.callout'))
+            .lineHeight(lh('type.callout'))
+            .fontColor(tc(this.pal(), 'type.callout'))
+            .width('100%')
+        }
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+
+      if (this.useListMode()) {
+        // 轻量无框列表单选（去嵌套方框，选中态柔色微亮 + 右侧对勾）
+        Column({ space: 4 }) {
+          ForEach(this.chips(), (opt: string) => {
+            Row({ space: SPACE_SM }) {
+              Text(this.labelOf(opt))
+                .fontSize(fs('type.subhead'))
+                .fontWeight(opt === this.value ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(opt === this.value ? this.pal().textPrimary : this.pal().textSecondary)
+                .layoutWeight(1)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (opt === this.value) {
+                SymbolGlyph($r('sys.symbol.checkmark'))
+                  .fontSize(15)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor([this.pal().accent])
+              }
+            }
+            .width('100%')
             .constraintSize({ minHeight: HIT_TARGET_MIN })
+            .padding({ left: SPACE_SM, right: SPACE_SM, top: INSET_ROW_Y, bottom: INSET_ROW_Y })
+            .backgroundColor(opt === this.value ? withAlpha(this.pal().accent, isLightPalette(this.pal()) ? 0.09 : 0.16) : Color.Transparent)
+            .borderRadius(RADIUS_CHIP + 2)
+            .alignItems(VerticalAlign.Center)
             .opacity(this.busy ? 0.5 : 1)
             .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
             .onClick(() => {
@@ -385,13 +421,76 @@ export struct SettingsChipRow {
                 this.onSelect(opt);
               }
             })
-        }, (opt: string) => `chip|${opt}`)
+          }, (opt: string) => `chip|${opt}|${opt === this.value ? 1 : 0}`)
+        }
+        .width('100%')
+      } else if (this.useSegmentMode()) {
+        // Apple iOS 全宽分段控件：一体化圆角轨道 + 浮起白/亮滑块，彻底消除零散粗框
+        Row({ space: 3 }) {
+          ForEach(this.chips(), (opt: string) => {
+            Text(this.labelOf(opt))
+              .layoutWeight(1)
+              .height(36)
+              .textAlign(TextAlign.Center)
+              .fontSize(fs('type.caption'))
+              .fontWeight(opt === this.value ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(opt === this.value ? this.pal().textPrimary : this.pal().textSecondary)
+              .backgroundColor(opt === this.value
+                ? (isLightPalette(this.pal()) ? this.pal().surface : this.pal().surfaceHi)
+                : Color.Transparent)
+              .borderRadius(9)
+              .shadow(opt === this.value
+                ? {
+                    radius: 6,
+                    color: withAlpha(this.pal().textPrimary, isLightPalette(this.pal()) ? 0.10 : 0.30),
+                    offsetX: 0,
+                    offsetY: 1,
+                  }
+                : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .animation(animBase())
+              .opacity(this.busy ? 0.5 : 1)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+              .onClick(() => {
+                if (!this.busy) {
+                  this.onSelect(opt);
+                }
+              })
+          }, (opt: string) => `seg|${opt}|${opt === this.value ? 1 : 0}`)
+        }
+        .width('100%')
+        .padding(3)
+        .backgroundColor(this.pal().surfaceAlt)
+        .borderRadius(12)
+      } else {
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(this.chips(), (opt: string) => {
+            Text(this.labelOf(opt))
+              .fontSize(fs('type.caption'))
+              .fontWeight(opt === this.value ? FontWeight.Medium : FontWeight.Normal)
+              .animation(animBase())
+              .fontColor(opt === this.value ? this.pal().accent : this.pal().textSecondary)
+              .padding({ left: SPACE_SM, right: SPACE_SM, top: 8, bottom: 8 })
+              .backgroundColor(opt === this.value ? withAlpha(this.pal().accent, 0.14) : this.pal().surfaceAlt)
+              .borderRadius(RADIUS_PILL)
+              .margin({ right: SPACE_XS, bottom: SPACE_XS })
+              .constraintSize({ minHeight: 36 })
+              .opacity(this.busy ? 0.5 : 1)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+              .onClick(() => {
+                if (!this.busy) {
+                  this.onSelect(opt);
+                }
+              })
+          }, (opt: string) => `chip|${opt}|${opt === this.value ? 1 : 0}`)
+        }
+        .width('100%')
       }
-      .width('100%')
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .padding({ right: INSET_ROW_X, top: INSET_ROW_Y, bottom: INSET_ROW_Y })
+    .padding({ left: 0, right: 0, top: INSET_ROW_Y + 4, bottom: INSET_ROW_Y + 4 })
   }
 }
 
@@ -481,6 +580,7 @@ export struct SettingsSubCard {
   @Prop isDefault: boolean = false;
   @Prop modelCount: number = 0;
   @Prop busy: boolean = false;
+  @Prop embedded: boolean = false;
   @Prop theme: string = 'dark';
   onToggle: (subId: string, next: boolean) => void = () => {
   };
@@ -493,32 +593,44 @@ export struct SettingsSubCard {
 
   build() {
     Column({ space: SPACE_XS }) {
-      // 第一行：名称 + 默认徽标 + 启用开关
+      // 第一行：名称 + 协议/默认徽标 + 启用开关
       Row({ space: SPACE_XS }) {
         Column({ space: SPACE_HAIR }) {
           Row({ space: SPACE_XS }) {
             Text(this.name.length > 0 ? this.name : this.subId)
-              .fontSize(fs('type.subhead'))
-              .fontWeight(fw('type.subhead'))
-              .lineHeight(lh('type.subhead'))
-              .fontColor(tc(this.pal(), 'type.subhead'))
+              .fontSize(fs('type.body'))
+              .fontWeight(FontWeight.Medium)
+              .lineHeight(lh('type.body'))
+              .fontColor(this.pal().textPrimary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: '60%' })
+            Text(providerLine(this.provider, ''))
+              .fontSize(fs('type.micro'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.pal().textSecondary)
+              .padding({ left: INSET_CHIP_X, right: INSET_CHIP_X, top: INSET_CHIP_Y, bottom: INSET_CHIP_Y })
+              .backgroundColor(this.pal().surfaceAlt)
+              .borderRadius(RADIUS_CHIP)
+              .maxLines(1)
             if (this.isDefault) {
               Text(i18nT('默认'))
                 .fontSize(fs('type.micro'))
-                .fontWeight(fw('type.micro'))
+                .fontWeight(FontWeight.Medium)
                 .fontColor(this.pal().accentText)
                 .padding({ left: INSET_CHIP_X, right: INSET_CHIP_X, top: INSET_CHIP_Y, bottom: INSET_CHIP_Y })
                 .backgroundColor(this.pal().accentDeep)
                 .borderRadius(RADIUS_CHIP)
+                .maxLines(1)
             }
           }
-          Text(`${providerLine(this.provider, '')} · ${stripScheme(this.baseUrl)}`)
-            .fontSize(fs('type.subhead'))
-            .fontWeight(fw('type.subhead'))
-            .lineHeight(lh('type.subhead'))
-            .fontColor(tc(this.pal(), 'type.caption'))
+          .alignItems(VerticalAlign.Center)
+
+          Text(`${stripScheme(this.baseUrl)} · ${displayApiKey(this.apiKey)}`)
+            .fontSize(fs('type.micro'))
+            .fontFamily('monospace')
+            .lineHeight(lh('type.caption'))
+            .fontColor(this.pal().textMuted)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
@@ -527,6 +639,7 @@ export struct SettingsSubCard {
         .layoutWeight(1)
 
         Toggle({ type: ToggleType.Switch, isOn: this.isOn })
+          .selectedColor(this.pal().accent)
           .enabled(!this.busy)
           .opacity(this.busy ? 0.5 : 1)
           .onChange((isOn: boolean) => {
@@ -534,57 +647,36 @@ export struct SettingsSubCard {
           })
       }
       .width('100%')
-      .alignItems(VerticalAlign.Top)
+      .alignItems(VerticalAlign.Center)
 
-      // 第二行：模型 + 模型数
+      // 第二行：默认模型 + 模型数 + 设为默认
       Row({ space: SPACE_XS }) {
         Text(this.model.length > 0 ? this.model : i18nT('未指定默认模型'))
-          .fontSize(fs('type.subhead'))
-          .fontWeight(fw('type.subhead'))
-          .lineHeight(lh('type.subhead'))
-          .fontColor(this.pal().textSecondary)
+          .fontSize(fs('type.caption'))
+          .fontFamily('monospace')
+          .fontColor(this.model.length > 0 ? this.pal().textSecondary : this.pal().textMuted)
+          .padding({ left: SPACE_XS, right: SPACE_XS, top: 3, bottom: 3 })
+          .backgroundColor(this.pal().surfaceAlt)
+          .borderRadius(RADIUS_CHIP)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-        Text(`${this.modelCount} ${i18nT('个模型')}`)
-          .fontSize(fs('type.subhead'))
-          .fontWeight(fw('type.subhead'))
-          .lineHeight(lh('type.subhead'))
-          .fontColor(tc(this.pal(), 'type.caption'))
-      }
-      .width('100%')
+          .constraintSize({ maxWidth: '58%' })
 
-      // 第三行：掩码密钥（只读）+ 设默认
-      Row({ space: SPACE_XS }) {
-        Column({ space: SPACE_HAIR }) {
-          Text(i18nT('API Key（服务端掩码，只读）'))
-            .fontSize(fs('type.subhead'))
-            .fontWeight(fw('type.subhead'))
-            .lineHeight(lh('type.subhead'))
-            .fontColor(tc(this.pal(), 'type.caption'))
-            .width('100%')
-          Text(displayApiKey(this.apiKey))
-            .fontSize(fs('type.subhead'))
-            .fontWeight(fw('type.subhead'))
-            .lineHeight(lh('type.subhead'))
-            .fontFamily('monospace')
-            .fontColor(this.pal().textSecondary)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
+        Text(`${this.modelCount} ${i18nT('个模型')}`)
+          .fontSize(fs('type.caption'))
+          .fontColor(this.pal().textMuted)
+          .maxLines(1)
+
+        Blank().layoutWeight(1)
 
         if (!this.isDefault) {
           Text(i18nT('设为默认'))
-            .fontSize(fs('type.subhead'))
-            .fontWeight(fw('type.subhead'))
+            .fontSize(fs('type.caption'))
+            .fontWeight(FontWeight.Medium)
             .fontColor(this.pal().accentSoft)
-            .padding({ left: INSET_ROW_X, right: INSET_ROW_X, top: INSET_ROW_Y, bottom: INSET_ROW_Y })
+            .padding({ left: SPACE_SM, right: SPACE_SM, top: 5, bottom: 5 })
+            .backgroundColor(withAlpha(this.pal().accent, 0.14))
             .borderRadius(RADIUS_PILL)
-            .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
-            .constraintSize({ minHeight: HIT_TARGET_MIN })
             .opacity(this.busy ? 0.5 : 1)
             .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
             .onClick(() => {
@@ -600,11 +692,11 @@ export struct SettingsSubCard {
     .width('100%')
     .alignItems(HorizontalAlign.Start)
     .padding({ left: INSET_CARD_X, right: INSET_CARD_X, top: INSET_CARD_Y, bottom: INSET_CARD_Y })
-    .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
-    .borderRadius(RADIUS_CARD)
+    .backgroundColor(this.embedded ? Color.Transparent : surfaceFillOf(this.pal(), 'surface.card'))
+    .borderRadius(this.embedded ? 0 : RADIUS_CARD)
     // **面→面**轮廓走 `structuralRuleOf`（浅色 = 更强轮廓，深色 = `border` 逐字节）；
     // 面**内**行分隔/控件边仍走 `hairlineOf`（⛔ 不混用，见 `docs/DESIGN-SYSTEM.md §13.5`）。
-    .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
+    .border(this.embedded ? { width: 0 } : { width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
   }
 }
 
@@ -629,13 +721,7 @@ export struct SettingsPanelHeader {
 
   build() {
     Column({ space: SPACE_HAIR }) {
-      Text(i18nT(this.title))
-        .fontSize(fs('type.headline'))
-        .fontWeight(fw('type.headline'))
-        .lineHeight(lh('type.headline'))
-        .letterSpacing(tk('type.headline'))
-        .fontColor(tc(this.pal(), 'type.headline'))
-        .width('100%')
+      // 顶栏已展示当前子页标题（`< 外观` / `< 通知` / …），此处仅展示克制的说明导语，消除重复双标题。
       if (this.subtitle.length > 0) {
         Text(i18nT(this.subtitle))
           .fontSize(fs('type.callout'))
@@ -643,9 +729,17 @@ export struct SettingsPanelHeader {
           .lineHeight(lh('type.callout'))
           .fontColor(tc(this.pal(), 'type.callout'))
           .width('100%')
+      } else if (this.title.length > 0) {
+        Text(i18nT(this.title))
+          .fontSize(fs('type.subhead'))
+          .fontWeight(fw('type.subhead'))
+          .lineHeight(lh('type.subhead'))
+          .fontColor(tc(this.pal(), 'type.caption'))
+          .width('100%')
       }
     }
     .width('100%')
+    .padding({ left: 2, right: 2, bottom: SPACE_HAIR })
     .alignItems(HorizontalAlign.Start)
   }
 }
@@ -674,29 +768,17 @@ export struct SettingsGroupHeader {
   }
 
   build() {
-    Column({ space: SPACE_XS }) {
+    Row() {
       Text(i18nT(this.title))
-        .fontSize(fs('type.subhead'))
-        .fontWeight(fw('type.subhead'))
-        .lineHeight(lh('type.subhead'))
-        .letterSpacing(tk('type.subhead'))
-        .fontColor(tc(this.pal(), 'type.caption'))
-        .width('100%')
-      Divider()
-        .strokeWidth(STROKE_HAIRLINE)
-        .color(hairlineOf(this.pal()))
+        .fontSize(fs('type.caption'))
+        .fontWeight(FontWeight.Medium)
+        .lineHeight(lh('type.caption'))
+        .letterSpacing(tk('type.caption'))
+        .fontColor(this.pal().textMuted)
         .width('100%')
     }
     .width('100%')
-    .alignItems(HorizontalAlign.Start)
-    // ⚠️ 2026-10-13（目标③「对标苹果」·真机逐像素量测）：**组标题与内容必须同轴**。
-    //    实测（1320×2848 装机帧）：组标题左缘 **69px**（= 容器内缩 `SPACE_LG`20vp），
-    //    而它下面的**行内容**左缘 **110px**（= 20 + `INSET_ROW_X`12）⇒ 同一段里标题/发丝
-    //    与内容**差 12vp**，眼睛读成"标题浮在左边"。
-    //    web 权威 `components/settings/SettingsSection.tsx:30-37`：标题与 children **同在一个
-    //    `px-4` 的卡里**（不是各缩各的）⇒ 本仓按同一口径把标题与发丝一起移到**内容轴**。
-    //    ⛔ 行内缩不动（`INSET_ROW_X` 是全仓 8+ 处的既有口径：`SettingsRows` 各行 / `PluginHost` 各行）。
-    .padding({ left: INSET_ROW_X, right: INSET_ROW_X, top: SPACE_MD, bottom: SPACE_XS })
+    .padding({ left: SPACE_XS, right: SPACE_XS, top: SPACE_MD, bottom: SPACE_HAIR })
   }
 }
 
@@ -774,6 +856,8 @@ export struct SettingsActionRow {
   @Prop action: string = '';
   @Prop description: string = '';
   @Prop busy: boolean = false;
+  /** true = 置于已带左右内距的分组卡内，水平贴齐卡片内容轴（避免双重缩进）。 */
+  @Prop flush: boolean = false;
   @Prop theme: string = 'dark';
   onAction: () => void = () => {
   };
@@ -787,7 +871,7 @@ export struct SettingsActionRow {
       Column({ space: SPACE_HAIR }) {
         Text(i18nT(this.label))
           .fontSize(fs('type.subhead'))
-          .fontWeight(fw('type.subhead'))
+          .fontWeight(FontWeight.Medium)
           .lineHeight(lh('type.subhead'))
           .fontColor(tc(this.pal(), 'type.subhead'))
           .width('100%')
@@ -802,15 +886,13 @@ export struct SettingsActionRow {
       .layoutWeight(1)
 
       Text(this.action)
-        .fontSize(fs('type.subhead'))
-        .fontWeight(fw('type.subhead'))
-        .fontColor(this.pal().accentSoft)
-        .padding({ left: INSET_ROW_X, right: INSET_ROW_X, top: INSET_ROW_Y, bottom: INSET_ROW_Y })
-        // ⛔ 命中区 ≥ `HIT_TARGET_MIN`(44, Apple HIG)：原先只靠 padding 撑高（≈32）⇒ 低于阈值。
-        //    本行**已**声明 `constraintSize({ minHeight: HIT_TARGET_MIN })`（见 build 末尾）⇒ 抬到 44 不改变行高。
-        .constraintSize({ minHeight: HIT_TARGET_MIN })
+        .fontSize(fs('type.caption'))
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.pal().accent)
+        .padding({ left: SPACE_SM, right: SPACE_SM, top: 8, bottom: 8 })
+        .constraintSize({ minHeight: 36 })
+        .backgroundColor(withAlpha(this.pal().accent, isLightPalette(this.pal()) ? 0.10 : 0.15))
         .borderRadius(RADIUS_PILL)
-        .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
         .opacity(this.busy ? 0.5 : 1)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .onClick(() => {
@@ -822,7 +904,12 @@ export struct SettingsActionRow {
     .width('100%')
     .alignItems(VerticalAlign.Center)
     .constraintSize({ minHeight: HIT_TARGET_MIN })
-    .padding({ left: INSET_ROW_X, right: INSET_ROW_X, top: INSET_ROW_Y, bottom: INSET_ROW_Y })
+    .padding({
+      left: this.flush ? 0 : INSET_ROW_X,
+      right: this.flush ? 0 : INSET_ROW_X,
+      top: INSET_ROW_Y + 3,
+      bottom: INSET_ROW_Y + 3,
+    })
   }
 }
 

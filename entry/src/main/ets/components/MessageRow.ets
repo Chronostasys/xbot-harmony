@@ -483,6 +483,7 @@ export struct MessageRowView {
           changedFiles: this.row.changedFiles,
           cwd: this.cwd,
           timestamp: this.row.timestamp,
+          copyText: this.row.content,
           feedbackRating: this.row.feedbackRating,
           theme: this.themeId(),
           onOpenReview: (summary: TurnDiffSummary, focusPath: string) => {
@@ -490,6 +491,9 @@ export struct MessageRowView {
           },
           onRate: (target: number) => {
             this.onRateFeedback(target);
+          },
+          onCopyReply: (text: string) => {
+            this.onCopy(text, '回复');
           },
         })
       }

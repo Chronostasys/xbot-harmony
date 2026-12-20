@@ -28,12 +28,13 @@ import { XbotHttp } from '../core/http';
 import { normalizeLocale } from '../core/i18n';
 import { KEY_LOCALE, settingOf } from '../core/settings';
 import {
-  PRESS_OPACITY,   INSET_CARD_X, INSET_CARD_Y, INSET_ROW_X, INSET_ROW_Y, RADIUS_CARD, RADIUS_PILL,
-  STROKE_HAIRLINE, STROKE_RAIL, HIT_TARGET_MIN, SPACE_HAIR, SPACE_XS, SPACE_SM, SPACE_MD, SPACE_LG,
+  PRESS_OPACITY,   INSET_CARD_X, INSET_CARD_Y, INSET_ROW_X, INSET_ROW_Y, RADIUS_CARD, RADIUS_FULL, RADIUS_PILL,
+  STROKE_HAIRLINE, STROKE_RAIL, HIT_TARGET_MIN, SPACE_HAIR, SPACE_XXS, SPACE_XS, SPACE_SM, SPACE_MD, SPACE_LG,
   ICON_MD,
   SHEET_ACTION_GLYPH,
   hairlineOf, structuralRuleOf, surfaceFillOf, colorOf,
 } from '../core/design';
+import { withAlpha } from '../core/bubble';
 import { SettingsAbout } from './SettingsAbout';
 import { SettingsAccount } from './SettingsAccount';
 import { SettingsAgent } from './SettingsAgent';
@@ -288,72 +289,71 @@ export struct SettingsPanel {
   /** 通知分区内容（无参 `@Builder` ⇒ 读 `this`，随状态重建）。 */
   @Builder
   NotifySection() {
-    Column({ space: SPACE_SM }) {
-      SettingsPanelHeader({
-        title: '通知',
-        subtitle: '控制系统通知的内容与触发（与 Web 端共用同一份服务端偏好）。',
-        theme: this.theme,
-      })
-      if (this.notifyErr.length > 0) {
-        SettingsErrorBar({ message: this.notifyErr, theme: this.theme })
-      }
-      // 与其它分区同款：根 Column 吃剩余高度，卡片进可滚容器（内容超长时可滚到底部）。
-      Scroll() {
+    Scroll() {
+      Column({ space: SPACE_SM }) {
+        SettingsPanelHeader({
+          title: '通知',
+          subtitle: '控制系统通知的内容与触发（与 Web 端共用同一份服务端偏好）。',
+          theme: this.theme,
+        })
+        if (this.notifyErr.length > 0) {
+          SettingsErrorBar({ message: this.notifyErr, theme: this.theme })
+        }
         Column({ space: 0 }) {
-        SettingsToolRow({
-          label: settingLabel(KEY_NOTIFY_ASK),
-          description: '智能体向你提问、等你回答时发系统通知。',
-          isOn: this.notifyAskOn,
-          busy: this.notifyBusy || !this.notifyLoaded,
-          mono: false,
-          theme: this.theme,
-          names: [KEY_NOTIFY_ASK],
-          onToggle: (_names: string[], next: boolean) => {
-            void this.setNotifyPref(KEY_NOTIFY_ASK, next);
-          },
-        })
-        SettingsToolRow({
-          label: settingLabel(KEY_NOTIFY_TURN_DONE),
-          description: '一轮回复结束时发系统通知（同一回合去重，不重复打扰）。',
-          isOn: this.notifyTurnDoneOn,
-          busy: this.notifyBusy || !this.notifyLoaded,
-          mono: false,
-          theme: this.theme,
-          names: [KEY_NOTIFY_TURN_DONE],
-          onToggle: (_names: string[], next: boolean) => {
-            void this.setNotifyPref(KEY_NOTIFY_TURN_DONE, next);
-          },
-        })
-        SettingsToolRow({
-          label: settingLabel(KEY_NOTIFY_DETAIL),
-          description: '关闭后系统通知只提示「有回复/在等你」，不展示回复正文。',
-          isOn: this.notifyDetailOn,
-          busy: this.notifyBusy || !this.notifyLoaded,
-          mono: false,
-          theme: this.theme,
-          names: [KEY_NOTIFY_DETAIL],
-          onToggle: (_names: string[], next: boolean) => {
-            void this.setNotifyPref(KEY_NOTIFY_DETAIL, next);
-          },
-        })
+          SettingsToolRow({
+            label: settingLabel(KEY_NOTIFY_ASK),
+            description: '智能体向你提问、等你回答时发系统通知。',
+            isOn: this.notifyAskOn,
+            busy: this.notifyBusy || !this.notifyLoaded,
+            mono: false,
+            theme: this.theme,
+            names: [KEY_NOTIFY_ASK],
+            onToggle: (_names: string[], next: boolean) => {
+              void this.setNotifyPref(KEY_NOTIFY_ASK, next);
+            },
+          })
+          Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal()))
+          SettingsToolRow({
+            label: settingLabel(KEY_NOTIFY_TURN_DONE),
+            description: '一轮回复结束时发系统通知（同一回合去重，不重复打扰）。',
+            isOn: this.notifyTurnDoneOn,
+            busy: this.notifyBusy || !this.notifyLoaded,
+            mono: false,
+            theme: this.theme,
+            names: [KEY_NOTIFY_TURN_DONE],
+            onToggle: (_names: string[], next: boolean) => {
+              void this.setNotifyPref(KEY_NOTIFY_TURN_DONE, next);
+            },
+          })
+          Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal()))
+          SettingsToolRow({
+            label: settingLabel(KEY_NOTIFY_DETAIL),
+            description: '关闭后系统通知只提示「有回复/在等你」，不展示回复正文。',
+            isOn: this.notifyDetailOn,
+            busy: this.notifyBusy || !this.notifyLoaded,
+            mono: false,
+            theme: this.theme,
+            names: [KEY_NOTIFY_DETAIL],
+            onToggle: (_names: string[], next: boolean) => {
+              void this.setNotifyPref(KEY_NOTIFY_DETAIL, next);
+            },
+          })
+        }
+        .width('100%')
+        .padding({ left: INSET_CARD_X + 2, right: INSET_CARD_X + 2, top: SPACE_XXS, bottom: SPACE_XXS })
+        .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+        .borderRadius(RADIUS_CARD)
+        .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
       }
       .width('100%')
-      .padding({ left: INSET_CARD_X, right: INSET_CARD_X, top: INSET_CARD_Y, bottom: INSET_CARD_Y })
-      .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
-      .borderRadius(RADIUS_CARD)
-      // **面→面**轮廓走 `structuralRuleOf`（浅色 = `borderStrong`，比面内强一档；深色 = `border` 逐字节）；
-      // 与本面板内的其它卡（`SettingsRows`）同层级 ⇒ 同通道（`docs/DESIGN-SYSTEM.md §13.5`）。
-      .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
-      }
-      .width('100%')
-      .layoutWeight(1)
-      .edgeEffect(EdgeEffect.Spring)
-      .scrollBar(BarState.Auto)
-      .align(Alignment.Top)
+      .padding({ left: SPACE_MD, right: SPACE_MD, top: SPACE_XS, bottom: SPACE_LG })
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
     .layoutWeight(1)
-    .alignItems(HorizontalAlign.Start)
+    .edgeEffect(EdgeEffect.Spring)
+    .scrollBar(BarState.Off)
+    .align(Alignment.Top)
   }
 
   /**
@@ -362,16 +362,55 @@ export struct SettingsPanel {
    * ⛔ X 走 `onClose`（面板**自己**的关闭入口）——见 `core/sheets.ets` 的 flag 所有权表。
    * ⚠️ 收敛后 `pages/Index.ets` **不再**画这层头部（原 `:2707-2714` 由 sidebar-ux 删）。
    */
+  /** V5 设置分区图标映射（仅用 SDK 21 已验证的系统符号）。 */
+  private rowIcon(key: string): Resource {
+    if (key === SETTINGS_TAB_APPEARANCE) { return $r('sys.symbol.star_fill'); }
+    if (key === SETTINGS_TAB_NOTIFY) { return $r('sys.symbol.bolt_fill'); }
+    if (key === SETTINGS_TAB_TOOLS) { return $r('sys.symbol.gearshape'); }
+    if (key === SETTINGS_TAB_LLM) { return $r('sys.symbol.lightbulb'); }
+    if (key === SETTINGS_TAB_AGENT) { return $r('sys.symbol.person_2'); }
+    if (key === SETTINGS_TAB_CHANNELS) { return $r('sys.symbol.paperplane_fill'); }
+    if (key === SETTINGS_TAB_STORAGE) { return $r('sys.symbol.archivebox'); }
+    if (key === SETTINGS_TAB_WEBUSERS) { return $r('sys.symbol.computer'); }
+    if (key === SETTINGS_TAB_ACCOUNT) { return $r('sys.symbol.person_2'); }
+    if (key === SETTINGS_TAB_PLUGINS) { return $r('sys.symbol.puzzle'); }
+    if (key === SETTINGS_TAB_DEVELOPER) { return $r('sys.symbol.code'); }
+    return $r('sys.symbol.info_circle');
+  }
+
+  /** V5 设置分区图标徽章语义色（走当前主题令牌，深浅自适应）。 */
+  private rowTone(key: string): string {
+    const p: Palette = this.pal();
+    if (key === SETTINGS_TAB_APPEARANCE || key === SETTINGS_TAB_LLM || key === SETTINGS_TAB_WEBUSERS) {
+      return p.accent;
+    }
+    if (key === SETTINGS_TAB_NOTIFY || key === SETTINGS_TAB_STORAGE) {
+      return p.warn;
+    }
+    if (key === SETTINGS_TAB_AGENT || key === SETTINGS_TAB_PLUGINS) {
+      return p.successText;
+    }
+    if (key === SETTINGS_TAB_TOOLS || key === SETTINGS_TAB_CHANNELS || key === SETTINGS_TAB_ACCOUNT) {
+      return p.accentSoft;
+    }
+    return p.textSecondary;
+  }
+
   @Builder
   Header() {
-    Row({ space: SPACE_HAIR }) {
-      // 钻入分区 ⇒ 页头出**返回键**（Apple 主从式第二层 = 返回 + 本层标题）。
-      // ⚠️ 根列表态**不渲染**返回键（也⛔ 不放"占位空盒"）：标题左缘与其它面板保持同一条竖轴。
+    Row({ space: SPACE_XS }) {
       if (this.active.length > 0) {
         Row() {
-          SymbolGlyph($r('sys.symbol.chevron_left'))
-            .fontSize(SHEET_ACTION_GLYPH)
-            .fontColor([colorOf(this.pal(), 'iconMuted')])
+          Row() {
+            SymbolGlyph($r('sys.symbol.chevron_left'))
+              .fontSize(SHEET_ACTION_GLYPH)
+              .fontColor([this.pal().textPrimary])
+          }
+          .width(34).height(34)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .backgroundColor(this.pal().surfaceAlt)
+          .borderRadius(RADIUS_FULL)
         }
         .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
         .justifyContent(FlexAlign.Center)
@@ -389,21 +428,29 @@ export struct SettingsPanel {
         .letterSpacing(tk('type.headline'))
         .fontColor(tc(this.pal(), 'type.headline'))
         .layoutWeight(1)
-      SymbolGlyph($r('sys.symbol.xmark'))
-        .fontSize(SHEET_ACTION_GLYPH)
-        .fontColor([colorOf(this.pal(), 'iconMuted')])
-        .padding(SPACE_MD)
-        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-        .accessibilityText(i18nT('关闭'))
-        .onClick(() => {
-          this.onClose();
-        })
+      Row() {
+        Row() {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(16)
+            .fontColor([colorOf(this.pal(), 'iconMuted')])
+        }
+        .width(34).height(34)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .backgroundColor(this.pal().surfaceAlt)
+        .borderRadius(RADIUS_FULL)
+      }
+      .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
+      .justifyContent(FlexAlign.Center)
+      .alignItems(VerticalAlign.Center)
+      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+      .accessibilityText(i18nT('关闭'))
+      .onClick(() => {
+        this.onClose();
+      })
     }
     .width('100%')
     .alignItems(VerticalAlign.Center)
-    // ⚠️ 页头底距 = **显式** 12vp（`SPACE_SM`）：`build()` 的根 `Column` 已改成 `space: 0`
-    //    （见那里的注释：原先 header→芯片条→分区 三层间距叠成 36vp 死空间）⇒ 这一条是
-    //    「页头 → 芯片条」的唯一间距。⛔ 不要再动成 `SPACE_XS`（8vp 会贴着芯片条）。
     .padding({ left: SPACE_LG, right: SPACE_XS, top: SPACE_XS, bottom: SPACE_SM })
   }
 
@@ -427,47 +474,77 @@ export struct SettingsPanel {
       ForEach(this.rootRows(), (r: SettingsRootRow) => {
         ListItem() {
           if (r.isHeader) {
-            // 组头（Apple 分组列表的小号组名）：⛔ **不可点、不参与选择、无箭头**。
+            // V5 iOS / HarmonyOS NEXT Inset Grouped 组头
             Text(i18nT(r.label))
               .fontSize(fs('type.caption'))
+              .fontWeight(FontWeight.Medium)
               .lineHeight(lh('type.caption'))
               .fontColor(tc(this.pal(), 'type.caption'))
               .width('100%')
-              .padding({ left: INSET_ROW_X, top: SPACE_MD, bottom: SPACE_XS })
+              .padding({ left: SPACE_SM + INSET_ROW_X, top: SPACE_MD, bottom: 6 })
           } else {
+            // V5 Inset Grouped 卡片行：单 ForEach 内完成首末圆角 + 28×28 语义柔彩图标徽章 + 内缩发丝线
             Column() {
-              Row() {
-                Text(i18nT(r.label))
-                  .fontSize(fs('type.body'))
-                  .lineHeight(lh('type.body'))
-                  .fontColor(tc(this.pal(), 'type.body'))
-                  .layoutWeight(1)
-                SymbolGlyph($r('sys.symbol.chevron_right'))
-                  .fontSize(ICON_MD)
-                  .fontColor([colorOf(this.pal(), 'iconMuted')])
+              Column() {
+                Row({ space: SPACE_SM }) {
+                  Stack({ alignContent: Alignment.Center }) {
+                    SymbolGlyph(this.rowIcon(r.key))
+                      .fontSize(15)
+                      .fontColor([this.rowTone(r.key)])
+                  }
+                  .width(28).height(28)
+                  .borderRadius(8)
+                  .backgroundColor(withAlpha(this.rowTone(r.key), 0.14))
+                  Text(i18nT(r.label))
+                    .fontSize(fs('type.body'))
+                    .fontWeight(FontWeight.Medium)
+                    .lineHeight(lh('type.body'))
+                    .fontColor(tc(this.pal(), 'type.body'))
+                    .layoutWeight(1)
+                  SymbolGlyph($r('sys.symbol.chevron_right'))
+                    .fontSize(ICON_MD)
+                    .fontColor([colorOf(this.pal(), 'iconMuted')])
+                }
+                .width('100%')
+                .constraintSize({ minHeight: HIT_TARGET_MIN })
+                .padding({ left: INSET_ROW_X, right: INSET_ROW_X, top: 2, bottom: 2 })
+                .alignItems(VerticalAlign.Center)
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                .accessibilityText(`${i18nT(r.label)}：设置分区`)
+                .onClick(() => {
+                  this.openSection(r.key);
+                })
+                if (!r.last) {
+                  Divider()
+                    .strokeWidth(STROKE_HAIRLINE)
+                    .color(hairlineOf(this.pal()))
+                    .margin({ left: INSET_ROW_X + 28 + SPACE_SM, right: INSET_ROW_X })
+                }
               }
               .width('100%')
-              .constraintSize({ minHeight: HIT_TARGET_MIN })
-              .padding({ left: INSET_ROW_X, right: INSET_ROW_X })
-              .alignItems(VerticalAlign.Center)
-              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-              .accessibilityText(`${i18nT(r.label)}：设置分区`)
-              .onClick(() => {
-                this.openSection(r.key);
+              .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+              .borderRadius({
+                topLeft: r.first ? RADIUS_CARD : 0,
+                topRight: r.first ? RADIUS_CARD : 0,
+                bottomLeft: r.last ? RADIUS_CARD : 0,
+                bottomRight: r.last ? RADIUS_CARD : 0,
               })
-              // 行分隔线：**左缘内缩到文字起点**（Apple inset separator）——与抽屉会话行同口径。
-              // ⚠️ 组内**末行不留线**（Apple 分组列表组尾不画线，画了会在组尾形成悬空线）。
-              if (!r.last) {
-                Divider()
-                  .strokeWidth(STROKE_HAIRLINE)
-                  .color(hairlineOf(this.pal()))
-                  .margin({ left: INSET_ROW_X, right: INSET_ROW_X })
-              }
+              .border({
+                width: {
+                  top: r.first ? STROKE_HAIRLINE : 0,
+                  bottom: r.last ? STROKE_HAIRLINE : 0,
+                  left: STROKE_HAIRLINE,
+                  right: STROKE_HAIRLINE,
+                },
+                color: hairlineOf(this.pal()),
+              })
+              .clip(true)
             }
             .width('100%')
+            .padding({ left: SPACE_SM, right: SPACE_SM })
           }
         }
-      }, (r: SettingsRootRow) => `${r.isHeader ? 'h' : 'r'}|${r.key}`)
+      }, (r: SettingsRootRow) => `${r.isHeader ? 'h' : 'r'}|${r.key}|${r.first ? '1' : '0'}|${r.last ? '1' : '0'}`)
     }
     .width('100%')
     .layoutWeight(1)
@@ -535,7 +612,7 @@ export struct SettingsPanel {
     .width('100%')
     .height('100%')
     .alignItems(HorizontalAlign.Start)
-    .padding({ left: SPACE_LG, right: SPACE_LG, top: SPACE_XS })
+    .padding({ top: SPACE_XS })
     // 开合过渡（E3 统一）：与其它弹层同一条 `sheetTransition()`（滑入 + 淡入，只用 transform/opacity）。
     .transition(sheetTransition())
   }

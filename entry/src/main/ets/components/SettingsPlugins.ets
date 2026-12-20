@@ -277,6 +277,7 @@ struct PluginFieldRow {
             .fontColor(this.pal().textMuted)
         } else if (this.kind === PLUGIN_FIELD_BOOLEAN) {
           Toggle({ type: ToggleType.Switch, isOn: this.b })
+            .selectedColor(this.pal().accent)
             .enabled(!this.busy)
             .onChange((on: boolean) => {
               this.onBool(on);
@@ -831,17 +832,25 @@ export struct SettingsPlugins {
             } else {
               ForEach(this.filtered().entries, (e: PluginConfigEntry) => {
               Column({ space: SP_2 }) {
-                // 插件头：名称 + runtime + 启停 + 重载
+                // 插件头：名称 + runtime（去重 title===name）+ 重载 + 强调色开关
                 Row({ space: SP_2 }) {
                   Column({ space: 2 }) {
                     Text(e.name)
-                      .fontSize(FS_CAPTION)
+                      .fontSize(FS_CAPTION + 2)
+                      .fontWeight(FontWeight.Medium)
                       .fontColor(this.pal().textPrimary)
                       .width('100%')
-                    Text(e.title.length > 0 ? e.title : e.runtime)
-                      .fontSize(FS_CAPTION)
-                      .fontColor(this.pal().textMuted)
-                      .width('100%')
+                    if (e.title.length > 0 && e.title !== e.name) {
+                      Text(e.title)
+                        .fontSize(FS_CAPTION)
+                        .fontColor(this.pal().textMuted)
+                        .width('100%')
+                    } else if (e.runtime.length > 0) {
+                      Text(e.runtime)
+                        .fontSize(FS_CAPTION)
+                        .fontColor(this.pal().textMuted)
+                        .width('100%')
+                    }
                   }
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
@@ -849,11 +858,10 @@ export struct SettingsPlugins {
                   Text(this.confirmReload === e.id ? i18nT('确认重载？') : i18nT('重载'))
                     .constraintSize({ minHeight: HIT_TARGET_MIN })
                     .fontSize(FS_CAPTION)
-                    .fontColor(this.pal().warn)
-                    .padding({ left: SP_2, right: SP_2, top: SP_1, bottom: SP_1 })
-                    // ⚡ 2026-10-20 丝滑动画：确认态切换时背景色缓动
+                    .fontColor(this.confirmReload === e.id ? this.pal().warn : this.pal().textSecondary)
+                    .padding({ left: SP_3, right: SP_3, top: SP_1, bottom: SP_1 })
                     .animation(animBase())
-                    .backgroundColor(this.confirmReload === e.id ? this.pal().warnBg : this.pal().transparent)
+                    .backgroundColor(this.confirmReload === e.id ? this.pal().warnBg : this.pal().surfaceAlt)
                     .borderRadius(R_LG)
                     .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
                     .onClick(() => {
@@ -865,6 +873,7 @@ export struct SettingsPlugins {
                     })
 
                   Toggle({ type: ToggleType.Switch, isOn: e.isOn })
+                    .selectedColor(this.pal().accent)
                     .enabled(this.busy.length === 0)
                     .onChange((on: boolean) => {
                       void this.toggleEnabled(e.id, on);
@@ -979,49 +988,67 @@ export struct SettingsPlugins {
             .fontColor(this.pal().textMuted)
             .width('100%')
         } else {
-          ForEach(this.backend.entries, (e: PluginStatusEntry) => {
-            Row({ space: SP_2 }) {
-              Text(e.name)
-                .fontSize(FS_CAPTION)
-                .fontColor(this.pal().textPrimary)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-              Text(pluginStatusMetaText(e))
-                .fontSize(FS_CAPTION)
-                .fontColor(this.pal().textMuted)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(this.confirmReload === e.id ? i18nT('确认重载？') : i18nT('重载'))
-                .constraintSize({ minHeight: HIT_TARGET_MIN })
-                .fontSize(FS_CAPTION)
-                .fontColor(this.pal().warn)
-                .padding({ left: SP_2, right: SP_2, top: SP_1, bottom: SP_1 })
-                // ⚡ 2026-10-20 丝滑动画：确认态切换时背景色缓动
-                .animation(animBase())
-                .backgroundColor(this.confirmReload === e.id ? this.pal().warnBg : this.pal().transparent)
-                .borderRadius(R_LG)
-                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-                .onClick(() => {
-                  if (this.confirmReload === e.id) {
-                    void this.reload(e.id);
-                  } else if (this.busy.length === 0) {
-                    this.confirmReload = e.id;
+          Column({ space: 0 }) {
+            ForEach(this.backend.entries, (e: PluginStatusEntry, idx: number) => {
+              Column({ space: 0 }) {
+                if (idx > 0) {
+                  Divider().strokeWidth(0.5).color(this.pal().border).padding({ left: SP_4 })
+                }
+                Row({ space: SP_2 }) {
+                  Column({ space: 2 }) {
+                    Text(e.name)
+                      .fontSize(FS_CAPTION + 1)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.pal().textPrimary)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                    Text(pluginStatusMetaText(e))
+                      .fontSize(FS_CAPTION)
+                      .fontColor(this.pal().textMuted)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
                   }
-                })
-              Toggle({ type: ToggleType.Switch, isOn: pluginStatusIsActive(e.state) })
-                .enabled(this.busy.length === 0)
-                .onChange((on: boolean) => {
-                  void this.toggleEnabled(e.id, on);
-                })
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-            .padding(SP_2)
-            .backgroundColor(this.pal().surface)
-            .borderRadius(R_XL)
-            .border({ width: 1, color: this.pal().border })
-          }, (e: PluginStatusEntry) => e.id)
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  Text(this.confirmReload === e.id ? i18nT('确认重载？') : i18nT('重载'))
+                    .constraintSize({ minHeight: 32 })
+                    .fontSize(FS_CAPTION)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.pal().warn)
+                    .padding({ left: SP_2, right: SP_2, top: 4, bottom: 4 })
+                    // ⚡ 2026-10-20 丝滑动画：确认态切换时背景色缓动
+                    .animation(animBase())
+                    .backgroundColor(this.confirmReload === e.id ? this.pal().warnBg : this.pal().surfaceAlt)
+                    .borderRadius(R_LG)
+                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                    .onClick(() => {
+                      if (this.confirmReload === e.id) {
+                        void this.reload(e.id);
+                      } else if (this.busy.length === 0) {
+                        this.confirmReload = e.id;
+                      }
+                    })
+                  Toggle({ type: ToggleType.Switch, isOn: pluginStatusIsActive(e.state) })
+                    .selectedColor(this.pal().accent)
+                    .enabled(this.busy.length === 0)
+                    .onChange((on: boolean) => {
+                      void this.toggleEnabled(e.id, on);
+                    })
+                }
+                .width('100%')
+                .alignItems(VerticalAlign.Center)
+                .padding({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_2 })
+              }
+              .width('100%')
+            }, (e: PluginStatusEntry) => e.id)
+          }
+          .width('100%')
+          .backgroundColor(this.pal().surface)
+          .borderRadius(R_XL)
+          .border({ width: 1, color: this.pal().border })
         }
       }
       .width('100%')
@@ -1033,13 +1060,13 @@ export struct SettingsPlugins {
       .width('100%')
       .layoutWeight(1)
       .edgeEffect(EdgeEffect.Spring)
-      .scrollBar(BarState.Auto)
+      .scrollBar(BarState.Off)
       .align(Alignment.Top)
     }
     .width('100%')
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Start)
-    .padding({ left: SP_5, right: SP_5, top: SP_4, bottom: SP_4 })
+    .padding({ left: SP_4, right: SP_4, top: SP_2, bottom: SP_4 })
   }
 
   private optValuesOf(p: PluginConfigProperty): string[] {

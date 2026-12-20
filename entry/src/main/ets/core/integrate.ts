@@ -237,6 +237,7 @@ function snapshotToLive(live: ProgressSnapshot): LiveSnapshot {
     // 思考字数停在上一次流式的值（真机症状：数字不涨、结束时才跳）。
     reasoning: live.reasoningStreamContent || live.lastReasoning || '',
     iterations: live.iterationHistory ?? [],
+    compactions: live.compactions && live.compactions.length > 0 ? live.compactions : undefined,
     // busy 快照折叠视图的区域窗口声明（live 闭环）—— live/frozen 行顶部的
     // 「更早区域」分隔条数据源（与 committed 的 payload.regionsBefore 同语义）。
     regionsBefore: live.iterationRegionsBefore,

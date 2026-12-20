@@ -43,6 +43,9 @@ export interface WebToolProgress {
   detail: string
   args: string
   toolHints: string
+  /** Precomputed +A/-R line counts from backend (preserved even on folded history). */
+  diffAdds?: number
+  diffDels?: number
   /** Iteration number this tool belongs to (from server). Used to filter
    * cross-iteration tool pollution — completedTools should only contain
    * tools from the CURRENT iteration, not all iterations. */
@@ -184,6 +187,7 @@ export interface ProgressSnapshot {
   activeTools: WebToolProgress[];
   completedTools: WebToolProgress[];
   iterationHistory: WebIteration[];
+  compactions?: WebCompaction[];
   streamingTools: WebToolProgress[];
   /** 折叠视图窗口声明（后端 iteration_regions_before）。 */
   iterationRegionsBefore?: number;
@@ -210,6 +214,7 @@ export const EMPTY_PROGRESS_SNAPSHOT: ProgressSnapshot = {
   activeTools: [],
   completedTools: [],
   iterationHistory: [],
+  compactions: [],
   streamingTools: [],
   genuiContent: '',
   lastIter: 0,

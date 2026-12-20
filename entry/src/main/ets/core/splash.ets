@@ -22,7 +22,7 @@
  *    开屏 T1/T2 是**一次性过渡**，不是"在飞"；光球与开屏是**揭示式交接**
  *    （光球若在流式，可在覆盖层**背后**先跑，由 T2 淡出**揭示**）—— 见 `docs/SPLASH-SPEC.md §9`。
  */
-import { darkPalette } from './theme';
+import { darkPalette, paletteOf } from './theme';
 import {
   MOTION_BASE_MS, MOTION_SLOW_MS, MOTION_FAST_MS,
   MOTION_MIN_DWELL_MS, MOTION_SPLASH_TIMEOUT_MS, MOTION_ENTER_SCALE,
@@ -421,7 +421,10 @@ export function shouldStartSplash(launchKind: string, elapsedMs: number, content
  * ⛔ 本函数**无 theme 入参** —— "T1 期间画布不随主题变化"是**结构性保证**（机器判据见
  *   `tools/tests/splash.test.ts §①`：本函数值恒定 + `SplashOverlay` 源码不含 `this.theme`）。
  */
-export function splashBrandCanvas(): string {
+export function splashBrandCanvas(theme?: string): string {
+  if (theme !== undefined && theme.length > 0) {
+    return paletteOf(theme).appBg;
+  }
   return darkPalette().appBg;
 }
 

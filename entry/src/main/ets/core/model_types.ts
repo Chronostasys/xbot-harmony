@@ -53,6 +53,8 @@ export interface ToolMeta {
   readonly uiMode?: string;
   readonly uiLibs?: string;
   readonly toolHints?: string;
+  readonly diffAdds?: number;
+  readonly diffDels?: number;
   readonly args?: string;
   readonly detail?: string;
   readonly summary?: string;
@@ -99,6 +101,7 @@ export interface SubAgentNode {
 export interface Compaction {
   readonly afterIteration: number;
   readonly content: string;
+  readonly timestamp?: string;
 }
 
 /** 一个**已提交**迭代：**恰好一块/迭代**，工具号恒等于块号。 */
@@ -270,6 +273,7 @@ export interface TickFrame {
   readonly content?: TextPatch;
   readonly reasoning?: TextPatch;
   readonly tools: readonly ToolTick[];
+  readonly compactions?: readonly Compaction[];
   readonly genui: string;
   readonly stats?: Stats;
   readonly usage?: Usage;
@@ -319,7 +323,17 @@ export interface KeepaliveFrame {
   readonly chat: ChatID;
 }
 
-export type Frame = OpenFrame | TickFrame | DoneFrame | FinalFrame | SessionFrame | KeepaliveFrame;
+/** 服务端实时广播的 turn 内上下文压缩边界帧（MsgTypeCompaction）。 */
+export interface CompactionFrame {
+  readonly kind: 'compaction';
+  readonly epoch: number;
+  readonly seq: Seq;
+  readonly chat: ChatID;
+  readonly turn: TurnID;
+  readonly compaction: Compaction;
+}
+
+export type Frame = OpenFrame | TickFrame | DoneFrame | FinalFrame | SessionFrame | KeepaliveFrame | CompactionFrame;
 
 // ─── 本机意图（不进网络）────────────────────────────────────
 

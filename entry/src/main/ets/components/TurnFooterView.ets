@@ -8,7 +8,7 @@
 import { ChangedFileStat, HistoryIteration } from '../core/types';
 import { Palette, paletteOf, surfacesOf } from '../core/theme';
 import { FS_CAPTION, FS_META, R_MD, R_LG, SP_1, SP_2, SP_3 } from '../core/tokens';
-import { PRESS_OPACITY, RADIUS_CHIP, surfaceFillOf } from '../core/design';
+import { PRESS_OPACITY, RADIUS_CARD, RADIUS_CHIP, surfaceFillOf } from '../core/design';
 import { animGentleSpring } from './anim';
 import {
   TurnChangedFile,
@@ -16,9 +16,6 @@ import {
   aggregateTurnDiffs,
   formatRelativeTime,
 } from '../core/turnreview';
-
-const COLOR_ADD: string = '#10B981';
-const COLOR_DEL: string = '#F43F5E';
 
 @Component
 export struct TurnFooterView {
@@ -28,6 +25,7 @@ export struct TurnFooterView {
   changedFiles: ChangedFileStat[] = [];
   cwd: string = '';
   timestamp: string = '';
+  copyText: string = '';
   @Prop feedbackRating: number = 0;
   @Prop theme: string = 'dark';
   @StorageProp('appTheme') appTheme: string = '';
@@ -35,8 +33,10 @@ export struct TurnFooterView {
   onOpenReview: (summary: TurnDiffSummary, focusPath: string) => void =
     (summary: TurnDiffSummary, focusPath: string) => {};
   onRate: (target: number) => void = (target: number) => {};
+  onCopyReply: (text: string) => void = (text: string) => {};
 
   @State filesExpanded: boolean = false;
+  @State copied: boolean = false;
 
   /** 挂载时一次性聚合缓存，build() 内零重复解析 unified diff。 */
   private cachedSummary: TurnDiffSummary = new TurnDiffSummary([], 0, 0);
@@ -55,6 +55,19 @@ export struct TurnFooterView {
     return paletteOf(this.themeId());
   }
 
+  private resolvedCopyText(): string {
+    if (this.copyText.trim().length > 0) {
+      return this.copyText;
+    }
+    for (let i = this.iterations.length - 1; i >= 0; i--) {
+      const c: string | undefined = this.iterations[i].content;
+      if (c !== undefined && c.trim().length > 0) {
+        return c;
+      }
+    }
+    return '';
+  }
+
   build() {
     Column({ space: SP_2 }) {
       // 1. 改动文件汇总卡片（有文件改动时显示）
@@ -62,12 +75,33 @@ export struct TurnFooterView {
         this.ChangedFilesCard(this.cachedSummary)
       }
 
-      // 2. 底部静态操作栏（点赞 / 点踩 / 相对时间；复制已由长按菜单承担）
+      // 2. 底部静态操作栏（一键复制 / 点赞 / 点踩 / 相对时间；对齐 web TurnFooter.tsx）
       Row({ space: 4 }) {
+        if (this.resolvedCopyText().length > 0) {
+          Button({ type: ButtonType.Normal }) {
+            SymbolGlyph(this.copied ? $r('sys.symbol.checkmark') : $r('sys.symbol.rectangle_on_rectangle'))
+              .fontSize(14)
+              .fontColor([this.copied ? this.pal().successText : this.pal().textMuted])
+          }
+          .width(28)
+          .height(28)
+          .backgroundColor(Color.Transparent)
+          .borderRadius(6)
+          .accessibilityText('复制回复')
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+          .onClick(() => {
+            const text: string = this.resolvedCopyText();
+            if (text.length > 0) {
+              this.onCopyReply(text);
+              this.copied = true;
+            }
+          })
+        }
+
         Button({ type: ButtonType.Normal }) {
           SymbolGlyph($r('sys.symbol.hand_thumbsup'))
             .fontSize(14)
-            .fontColor([this.feedbackRating === 1 ? COLOR_ADD : this.pal().textMuted])
+            .fontColor([this.feedbackRating === 1 ? this.pal().successText : this.pal().textMuted])
         }
         .width(28)
         .height(28)
@@ -82,7 +116,7 @@ export struct TurnFooterView {
         Button({ type: ButtonType.Normal }) {
           SymbolGlyph($r('sys.symbol.hand_thumbsdown'))
             .fontSize(14)
-            .fontColor([this.feedbackRating === -1 ? COLOR_DEL : this.pal().textMuted])
+            .fontColor([this.feedbackRating === -1 ? this.pal().dangerText : this.pal().textMuted])
         }
         .width(28)
         .height(28)
@@ -122,11 +156,11 @@ export struct TurnFooterView {
           Text(`+${summary.totalAdded}`)
             .fontSize(FS_META)
             .fontFamily('monospace')
-            .fontColor(COLOR_ADD)
+            .fontColor(this.pal().successText)
           Text(`-${summary.totalRemoved}`)
             .fontSize(FS_META)
             .fontFamily('monospace')
-            .fontColor(COLOR_DEL)
+            .fontColor(this.pal().dangerText)
           SymbolGlyph(this.filesExpanded ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
             .fontSize(12)
             .fontColor([this.pal().textMuted])
@@ -188,11 +222,11 @@ export struct TurnFooterView {
               Text(`+${file.added}`)
                 .fontSize(11)
                 .fontFamily('monospace')
-                .fontColor(COLOR_ADD)
+                .fontColor(this.pal().successText)
               Text(`-${file.removed}`)
                 .fontSize(11)
                 .fontFamily('monospace')
-                .fontColor(COLOR_DEL)
+                .fontColor(this.pal().dangerText)
             }
             .width('100%')
             .padding({ left: SP_2, right: SP_2, top: 6, bottom: 6 })
@@ -210,7 +244,7 @@ export struct TurnFooterView {
     }
     .width('100%')
     .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
-    .borderRadius(R_LG)
+    .borderRadius(RADIUS_CARD)
     .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
     .geometryTransition(this.turnID > 0 ? `xbot-review-card-${this.turnID}` : '')
     .clip(true)

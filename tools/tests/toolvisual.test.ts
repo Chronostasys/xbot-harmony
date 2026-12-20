@@ -12,8 +12,9 @@
 declare const process: { exit: (c: number) => void };
 
 import {
-  PILL_LIVE_GLOW_RADIUS, TOOL_CAT_EDIT, chipBgOf, effectsMemo, glowColorOf, paletteMemo, pillBgOf,
-  pillTextColorOf, pillVisual, statusColorOf, timelineNodeKind, timelineRailColorOf, toolCategoryOf,
+  PILL_LIVE_GLOW_RADIUS, TOOL_CAT_EDIT, chipBgOf, effectsMemo, formatToolParam, glowColorOf, paletteMemo,
+  pillBgOf, pillBorderColorOf, pillSurfaceBgOf, pillTextColorOf, pillVisual, splitToolPillLabel,
+  statusColorOf, timelineNodeKind, timelineRailColorOf, toolCategoryOf,
 } from '../../entry/src/main/ets/core/toolvisual';
 import { ALL_THEMES, THEME_DARK, THEME_PORCELAIN, isLightPalette } from '../../entry/src/main/ets/core/theme';
 import {
@@ -107,6 +108,19 @@ for (let ti = 0; ti < ALL_THEMES.length; ti++) {
   const th: string = ALL_THEMES[ti];
   eq(`[${th}] 轨道色非空且以 # 开头`, timelineRailColorOf(th).charAt(0), '#');
 }
+
+// ── ⑦ 方案 A 精密胶囊：参数美化、拆分与失败态底色/边框 ──────────────────────
+eq('参数美化：数组值', formatToolParam('{"task_id": ["3f8f492a"]}'), 'task_id: 3f8f492a');
+eq('参数美化：对象数组计数', formatToolParam('{"todos": [{"a":1},{"a":2}]}'), 'todos (2)');
+eq('参数美化：非 JSON 原样保留', formatToolParam('cd /Users/bobli'), 'cd /Users/bobli');
+const spShell = splitToolPillLabel('Shell: cd /Users/bobli', 'Shell');
+eq('拆分 Shell title', spShell.title, 'Shell');
+eq('拆分 Shell param', spShell.param, 'cd /Users/bobli');
+const spBg = splitToolPillLabel('bg:33b1f8e3', 'bg_task');
+eq('拆分无冒号空格标签', spBg.title, 'bg:33b1f8e3');
+eq('拆分无冒号空格参数空', spBg.param, '');
+eq('失败胶囊底色 ≠ 普通底色', pillSurfaceBgOf(ST_ERROR, false, THEME_DARK) !== pillBgOf(ST_DONE, false, THEME_DARK), true);
+eq('失败胶囊边框色非空', pillBorderColorOf(ST_ERROR, false, false, THEME_DARK).charAt(0), '#');
 
 console.log(`  toolvisual: ${pass} passed, ${fail} failed`);
 process.exit(fail > 0 ? 1 : 0);

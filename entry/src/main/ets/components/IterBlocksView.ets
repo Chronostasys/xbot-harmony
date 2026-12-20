@@ -15,6 +15,7 @@
  *   · 判据全部来自 `core/*`（折叠/合并/分组/状态档），本文件不新增判定；
  *   · 视觉与拆分前**逐字节一致**（`ForEach` 键、间距、取色口径全部原样搬运）。
  */
+import { pasteboard } from '@kit.BasicServicesKit';
 import { mergeToolOnlyIterations } from '../core/pillmerge';
 import { HistoryIteration, IterBlocks, ToolProgress  } from '../core/types';
 import { WebCompaction } from '../core/chattypes';
@@ -27,16 +28,20 @@ import { R_LG, R_MD, SP_1, SP_2, SP_3, FS_CAPTION, FS_META } from '../core/token
 import {
   ELEV_OVERLAY, GAP_PILL, INSET_PILL_Y, PILL_HALF_W, POPOVER_W, POPOVER_W_OVERFLOW, STROKE_HAIRLINE, structuralRuleOf,
   PRESS_OPACITY, RADIUS_CARD, RADIUS_FULL, SPACE_HAIR, SPACE_SM, SPACE_XS, SPACE_XXS,
-  colorOf, elevationColorOf, surfaceFillOf, typeOf,
+  colorOf, elevationColorOf, surfaceFillOf, typeOf, wellOf,
 } from '../core/design';
-import { anchorsAt, COMPACTED_LABEL, compactionAnchors, splitMarker } from '../core/compaction';
+import {
+  anchorsAt, COMPACTED_LABEL, compactionAnchorTitle, compactionAnchors, compactionCoordBadge,
+  formatCompactionDensity, formatCompactionTime, splitMarker,
+} from '../core/compaction';
+import { t as i18nT } from '../core/i18n';
 import { MarkdownView } from './MarkdownView';
 import { GenuiPanelCard } from './GenuiPanelCard';
 import { genuiCardSubtitle, genuiCardTitle, genuiCode, genuiRenderable } from '../core/genui';
 import { ThinkingLine } from './ThinkingLine';
 import { ToolPill, statusColorOf } from './ToolVisual';
-import { timelineNodeKind, timelineRailColorOf } from '../core/toolvisual';
-import { extractDiffStats, fileBadgeForTool } from '../core/diffparse';
+import { extractDiffStats } from '../core/diffparse';
+import { extractToolFilePath, formatApplyPatchPillLabel } from '../core/filelang';
 import { SyntheticCard } from './SyntheticCard';
 import { LlmErrorNotice } from './LlmErrorNotice';
 import { isSyntheticToolName } from '../core/synthhints';
@@ -144,6 +149,26 @@ export struct IterBlocksView {
    *   ⇒ 绑定改用**槽位**（渲染下标，逐枚唯一）；`popKey` 只负责"查哪枚工具"。
    */
   @State popAt: string = '';
+  /** 全局工具浮层互斥键：任意一行打开浮层时立刻收起其它行的旧浮层，杜绝双浮层叠罗汉。 */
+  @StorageLink('xbotActiveToolPop') @Watch('onGlobalToolPop') activeToolPop: string = '';
+  private myPopToken: string = '';
+
+  private onGlobalToolPop(): void {
+    if (this.activeToolPop !== this.myPopToken) {
+      if (this.popAt.length > 0 || this.popKey.length > 0) {
+        this.popKey = '';
+        this.popAt = '';
+        this.popPendingSlot = '';
+      }
+      if (this.overIter >= 0) {
+        this.overIter = -1;
+        this.overGroup = 0;
+        this.overList = [];
+        this.overPending = false;
+      }
+      this.myPopToken = '';
+    }
+  }
   /**
    * 正在**为该槽位预取详情**（`bindPopup` 的子树只构建一次 ⇒ 必须"先取数再打开"，
    * 与 `+N` 的 `toggleOverflow` 完全同源；用户 2026-11-18：「普通的工具 pill 也有这个问题」）。
@@ -278,6 +303,9 @@ export struct IterBlocksView {
     this.anchorsRev = -1;
   }
 
+  private anchorsBlockCount: number = -1;
+  private anchorsCompCount: number = -1;
+
   private compactionMap(): Map<number, WebCompaction[]> {
     const gen: number = this.cpGen;   // 读一次 @StorageProp ⇒ 建立渲染依赖（见字段注释）
     if (gen !== this.anchorsGen) {
@@ -288,13 +316,15 @@ export struct IterBlocksView {
     if (comps.length === 0) {
       return NO_ANCHORS;
     }
-    if (this.anchorsRev === this.iters.rev) {
-      return this.anchorsCache;
-    }
     // ⛔ 用**合并后的块**（与渲染遍历**同一份**派生视图，见下方 ForEach）：纯工具迭代被 `pillmerge`
     //   合并后 head 迭代号会变，若锚点仍按未合并号算，`compactionsAt(head)` 恒查不到 ⇒
     //   压缩点「算出来了但不渲染」（真机 `[CPT] render anchors=10 kept=1/1` 而无胶囊）。
     const blocks: HistoryIteration[] = this.mergedBlocks();
+    if (this.anchorsRev === this.iters.rev
+      && this.anchorsBlockCount === blocks.length
+      && this.anchorsCompCount === comps.length) {
+      return this.anchorsCache;
+    }
     const nums: number[] = [];
     for (let i = 0; i < blocks.length; i++) {
       nums.push(blocks[i].iteration);
@@ -310,6 +340,8 @@ export struct IterBlocksView {
       console.info(`[CPT] render iters=${nums.join(',')} comps=${afterList.join(',')} anchors=${keys.join(',')} kept=${keys.length}/${comps.length} head0=${h0v === undefined ? 0 : h0v.length}`);
     }
     this.anchorsRev = this.iters.rev;
+    this.anchorsBlockCount = blocks.length;
+    this.anchorsCompCount = comps.length;
     return this.anchorsCache;
   }
 
@@ -362,28 +394,19 @@ export struct IterBlocksView {
     return pillView(group).hidden;
   }
 
-  /** 多步工具组是否显示 1px 精密时间线轨道（≥2 枚工具时开启）。 */
-  private groupHasRail(group: ToolProgress[], it: HistoryIteration, gi: number): boolean {
-    return this.groupShownPills(group).length > 1 || this.badgeCount(group, it, gi) > 0;
-  }
-
-  /** 1px 精密时间线轨道的语义状态档（钴蓝运行中 / 翡翠成功 / 玫瑰红失败）。 */
-  private groupRailKind(group: ToolProgress[]): string {
-    const kinds: string[] = [];
-    for (let i = 0; i < group.length; i++) {
-      kinds.push(this.toolKind(group[i]));
-    }
-    return timelineNodeKind(kinds);
-  }
-
   /** 编辑类工具 Diff 新增行数（>0 才在胶囊尾部展示 `+N`）。 */
   private toolDiffAdds(t: ToolProgress): number {
-    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary, t.args, t.diff_adds, t.diff_dels).adds;
+    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary, t.diff_adds, t.diff_dels, t.args).adds;
   }
 
   /** 编辑类工具 Diff 删除行数（>0 才在胶囊尾部展示 `-M`）。 */
   private toolDiffDels(t: ToolProgress): number {
-    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary, t.args, t.diff_adds, t.diff_dels).dels;
+    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary, t.diff_adds, t.diff_dels, t.args).dels;
+  }
+
+  /** 文件类工具目标路径（供 ToolPill 渲染文件语言徽标）。 */
+  private toolFilePath(t: ToolProgress): string {
+    return extractToolFilePath(t.name, t.label, t.args, t.summary, t.tool_hints);
   }
 
   /** 工具在 `it.tools` 里的**原始下标**（pill 唯一键的兜底）。 */
@@ -431,6 +454,8 @@ export struct IterBlocksView {
         this.popAt = slot;
         this.popToolIdx = ti;
         this.popPendingSlot = '';
+        this.myPopToken = `it#${slot}#${myGen}`;
+        this.activeToolPop = this.myPopToken;
       });
   }
 
@@ -764,83 +789,66 @@ export struct IterBlocksView {
             })
           } else {
             if (this.groupShownPills(group).length > 0 || this.badgeCount(group, it, gi) > 0) {
-              Stack({ alignContent: Alignment.TopStart }) {
-                Flex({ wrap: FlexWrap.Wrap }) {
-                  ForEach(this.groupShownPills(group), (t: ToolProgress, ti: number) => {
-                    // 一律等宽（⛔ builder 体内不得声明局部量：ArkTS 10905209）
-                    this.ToolItem(it, t, this.origIndex(it, t), false)
-                  }, (t: ToolProgress, ti: number) => `${this.toolKey(this.iters.turnID, it.iteration, t.name)}#${t.call_id !== undefined ? t.call_id : ''}#${this.origIndex(it, t)}`
-                    + `#${t.status !== undefined ? t.status : ''}#${t.gen_chars !== undefined ? t.gen_chars : 0}`)
-                    // ⛔ key 必须含 status/gen_chars（`tool-pill-key` 判据：否则 ForEach 复用旧节点
-                    //   ⇒ pending→running 不重绘、字数冻结）。"消失一瞬间"的**真因不是 key**，
-                    //   而是模型在分桶帧里把工具丢了（已修：`applyToolTicks` 同迭代内只增不减）。
-                  if (this.groupHideCount(group) > 0) {
-                    Row() {
-                      if (this.overPending) {
-                        LoadingProgress()
-                          .width(BADGE_SPINNER)
-                          .height(BADGE_SPINNER)
-                          .color(this.pal().textSecondary)
-                      } else {
-                        Text(`+${this.badgeCount(group, it, gi)}`)
-                          .fontSize(FS_CAPTION)
-                          .fontColor(this.pal().textSecondary)
-                      }
+              // 方案 A：统一零缩进双列精密胶囊网格，取消割裂的局部竖线与孤立圆点，
+              // 无论 1 枚、2 枚还是 +N，左边缘与思考行和正文严格对齐在同一条垂直基准线上。
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(this.groupShownPills(group), (t: ToolProgress, ti: number) => {
+                  // 统一精密双列半宽网格（单枚同样保持半宽，绝不撑满整行）
+                  this.ToolItem(it, t, this.origIndex(it, t), ti % 2 === 1)
+                }, (t: ToolProgress, ti: number) => `${this.toolKey(this.iters.turnID, it.iteration, t.name)}#${t.call_id !== undefined ? t.call_id : ''}#${this.origIndex(it, t)}`
+                  + `#${t.status !== undefined ? t.status : ''}#${t.gen_chars !== undefined ? t.gen_chars : 0}`)
+                  // ⛔ key 必须含 status/gen_chars（`tool-pill-key` 判据：否则 ForEach 复用旧节点
+                  //   ⇒ pending→running 不重绘、字数冻结）。"消失一瞬间"的**真因不是 key**，
+                  //   而是模型在分桶帧里把工具丢了（已修：`applyToolTicks` 同迭代内只增不减）。
+                if (this.groupHideCount(group) > 0) {
+                  Row() {
+                    if (this.overPending) {
+                      LoadingProgress()
+                        .width(BADGE_SPINNER)
+                        .height(BADGE_SPINNER)
+                        .color(this.pal().textSecondary)
+                    } else {
+                      Text(`+${this.badgeCount(group, it, gi)}`)
+                        .fontSize(FS_CAPTION)
+                        .fontColor(this.pal().textSecondary)
                     }
-                      .padding({ left: SP_2, right: SP_2, top: INSET_PILL_Y, bottom: INSET_PILL_Y })
-                      .margin(GAP_PILL)
-                      .animation(animBase())
-                      .backgroundColor(this.overIter === it.iteration && this.overGroup === gi
-                        ? surfaceFillOf(this.pal(), 'surface.card') : this.pal().surfaceAlt)
-                      .borderRadius(R_LG)
-                      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-                      .onClick(() => {
-                        this.toggleOverflow(it, gi, group);
-                      })                    .bindPopup(this.overIter === it.iteration && this.overGroup === gi, {
-                        builder: this.OverflowPopBody,
-                        placement: Placement.Bottom,
-                        enableArrow: false,
-                        mask: false,
-                        popupColor: surfaceFillOf(this.pal(), 'surface.overlay'),
-                        radius: RADIUS_CARD,
-                        shadow: { radius: shadowRadiusOf(this.pal(), 'overlay'), color: elevationColorOf(this.pal(), ELEV_OVERLAY), offsetX: 0, offsetY: 0 },
-                        width: POPOVER_W_OVERFLOW,
-                        // ⛔ **必须**配套 `onWillDismiss`（用户 2026-11-18：「新工具完成了它数字还是老的，
-                        //   我点开后才变对；点一下变一下、再点回来」）：点外部/按返回关闭时若不清 `overIter`，
-                        //   `badgeCount()` 会一直认为"浮层还开着"⇒ 数字永远取**冻结的 `overList.length`**。
-                        onWillDismiss: (action: DismissPopupAction) => {
-                          this.overIter = -1;
-                          this.overGroup = 0;
-                          this.overList = [];
-                          this.overPending = false;
-                        },
-                      })
-
                   }
-                }
-                .width('100%')
-                .padding({ left: this.groupHasRail(group, it, gi) ? SPACE_SM : 0 })
-                .margin({ left: this.groupHasRail(group, it, gi) ? SPACE_XXS : 0 })
-                .border({
-                  width: { left: this.groupHasRail(group, it, gi) ? STROKE_HAIRLINE : 0 },
-                  color: { left: timelineRailColorOf(this.themeId()) },
-                })
-                .gesture(LongPressGesture().onAction(() => {
-                  this.onOpenToolsCtx(it.iteration);
-                }))
+                    .padding({ left: SP_2, right: SP_2, top: INSET_PILL_Y + 1, bottom: INSET_PILL_Y + 1 })
+                    .margin({ top: GAP_PILL, bottom: GAP_PILL, right: GAP_PILL * 2 })
+                    .animation(animBase())
+                    .backgroundColor(this.overIter === it.iteration && this.overGroup === gi
+                      ? surfaceFillOf(this.pal(), 'surface.card') : this.pal().surfaceAlt)
+                    .borderRadius(R_LG)
+                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                    .onClick(() => {
+                      this.toggleOverflow(it, gi, group);
+                    })
+                    .bindPopup(this.overIter === it.iteration && this.overGroup === gi, {
+                      builder: this.OverflowPopBody,
+                      placement: Placement.Bottom,
+                      enableArrow: false,
+                      mask: false,
+                      popupColor: surfaceFillOf(this.pal(), 'surface.overlay'),
+                      radius: RADIUS_CARD,
+                      shadow: { radius: shadowRadiusOf(this.pal(), 'overlay'), color: elevationColorOf(this.pal(), ELEV_OVERLAY), offsetX: 0, offsetY: 0 },
+                      width: POPOVER_W_OVERFLOW,
+                      // ⛔ **必须**配套 `onWillDismiss`（用户 2026-11-18：「新工具完成了它数字还是老的，
+                      //   我点开后才变对；点一下变一下、再点回来」）：点外部/按返回关闭时若不清 `overIter`，
+                      //   `badgeCount()` 会一直认为"浮层还开着"⇒ 数字永远取**冻结的 `overList.length`**。
+                      onWillDismiss: (action: DismissPopupAction) => {
+                        this.overIter = -1;
+                        this.overGroup = 0;
+                        this.overList = [];
+                        this.overPending = false;
+                      },
+                    })
 
-                // V4 1px 精密时间线语义状态节点（多步工具组显示：钴蓝执行中 / 翡翠成功 / 玫瑰红失败）
-                if (this.groupHasRail(group, it, gi)) {
-                  Row()
-                    .width(SPACE_XXS + SPACE_HAIR)
-                    .height(SPACE_XXS + SPACE_HAIR)
-                    .borderRadius(RADIUS_FULL)
-                    .backgroundColor(statusColorOf(this.groupRailKind(group), this.themeId()))
-                    .margin({ left: SPACE_HAIR, top: SPACE_XS })
-                    .hitTestBehavior(HitTestMode.None)
                 }
               }
               .width('100%')
+              .gesture(LongPressGesture().onAction(() => {
+                this.onOpenToolsCtx(it.iteration);
+              }))
             }
           }
         }, (group: ToolProgress[], gi: number) => `grp#${this.iters.rowID}#${it.iteration}#${gi}`)
@@ -886,15 +894,14 @@ export struct IterBlocksView {
   ToolPillItem(it: HistoryIteration, t: ToolProgress, ti: number, wide: boolean) {
     Stack() {
       ToolPill({
-        label: this.toolLabelText(t),
+        label: formatApplyPatchPillLabel(t.name, this.toolLabelText(t), t.args, t.summary, t.tool_hints),
         toolName: t.name,
+        filePath: this.toolFilePath(t),
         labelSpans: this.toolLabelSpans(t),
         kind: this.toolKind(t),
         chip: this.toolChip(t),
         diffAdds: this.toolDiffAdds(t),
         diffDels: this.toolDiffDels(t),
-        fileBadgeTag: fileBadgeForTool(t.name, t.label, t.args).tag,
-        fileBadgeColor: fileBadgeForTool(t.name, t.label, t.args).color,
         live: this.toolLive(t),
         selected: this.popKey.length > 0 && this.popKey === this.pillKeyOf(it, t, ti),
         pending: this.popPendingSlot.length > 0 && this.popPendingSlot === this.slotOf(it, ti),
@@ -922,9 +929,8 @@ export struct IterBlocksView {
           .hitTestBehavior(HitTestMode.None)
       }
     }
-    .margin(GAP_PILL)
-    // ⛔ **一律等宽**（用户 2026-10-28：「首先，工具不等宽了」）：落单的那一枚也保持半宽，
-    //   否则同一屏里出现"满宽 + 半宽"两种 pill ⇒ 观感不齐（`wide` 参数保留但恒 false）。
+    .margin({ top: GAP_PILL, bottom: GAP_PILL, right: wide ? 0 : GAP_PILL * 2 })
+    // 统一精密双列半宽网格（PILL_HALF_W），单枚同样保持半宽，绝不占满整行
     .width(PILL_HALF_W)
     .clip(true)
     .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
@@ -955,15 +961,33 @@ export struct IterBlocksView {
       // ── turn 顶部（第一个迭代之前）的压缩点：`afterIteration === 0` ───────────────
       if (this.compactionsAt(0).length > 0) {
         ForEach(this.compactionsAt(0), (c: WebCompaction, ci: number) => {
-          CompactionDividerRow({ body: splitMarker(c.content).body, theme: this.themeId() })
-        }, (c: WebCompaction, ci: number) => `${this.iters.rowID}#cpt#head#${ci}`)
+          CompactionDividerRow({
+            afterIteration: c.afterIteration,
+            body: splitMarker(c.content).body,
+            timestamp: c.timestamp !== undefined ? c.timestamp : '',
+            theme: this.themeId(),
+            mdTheme: this.mdTheme,
+            fontScaleV: this.fontScaleV,
+            wrapCodeV: this.wrapCodeV,
+            onToast: this.onToast,
+          })
+        }, (c: WebCompaction, ci: number) => `${this.iters.rowID}#cpt#head#${ci}#${c.afterIteration}#${(c.content !== undefined ? c.content.length : 0)}`)
       }
       ForEach(this.mergedBlocks(), (it: HistoryIteration) => {
         this.IterationBlock(it)
         if (this.compactionsAt(it.iteration).length > 0) {
           ForEach(this.compactionsAt(it.iteration), (c: WebCompaction, ci: number) => {
-            CompactionDividerRow({ body: splitMarker(c.content).body, theme: this.themeId() })
-          }, (c: WebCompaction, ci: number) => `${this.iters.rowID}#cpt#${it.iteration}#${ci}`)
+            CompactionDividerRow({
+              afterIteration: c.afterIteration,
+              body: splitMarker(c.content).body,
+              timestamp: c.timestamp !== undefined ? c.timestamp : '',
+              theme: this.themeId(),
+              mdTheme: this.mdTheme,
+              fontScaleV: this.fontScaleV,
+              wrapCodeV: this.wrapCodeV,
+              onToast: this.onToast,
+            })
+          }, (c: WebCompaction, ci: number) => `${this.iters.rowID}#cpt#${it.iteration}#${ci}#${c.afterIteration}#${(c.content !== undefined ? c.content.length : 0)}`)
         }
         // ⚠️ 键**不含** `rev`：`live_key_stability` 判据要求"稳定身份"（rev 每帧内容变化都自增，
         //   放进键会让每个流式 tick 重建块 ⇒ 与"稳定身份"的既有契约冲突）。同号权威覆盖的
@@ -997,10 +1021,19 @@ export struct IterBlocksView {
  */
 @Component
 struct CompactionDividerRow {
+  /** 因果坐标（发生在第 N 次迭代之后；0 = TURN HEAD）。 */
+  @Prop afterIteration: number = 0;
   /** 摘要正文（可展开；空 ⇒ 不可展开）。由 `splitMarker(content).body` 派生。 */
   @Prop body: string = '';
+  /** 压缩发生时刻（ISO/RFC3339；用于 24h HH:mm:ss 遥测胶囊展示）。 */
+  @Prop timestamp: string = '';
   /** 显式主题覆盖（测试/独立预览）；生产留空 ⇒ 跟随 AppStorage 订阅。 */
   @Prop theme: string = 'dark';
+  @Prop mdTheme: string = 'vscode-dark';
+  @Prop fontScaleV: number = 1;
+  @Prop wrapCodeV: boolean = true;
+  onToast: (msg: string) => void = () => {
+  };
   /** 全局主题订阅（生产唯一真源；主题变更时本组件各自重渲染，见 MessageRowView 的根因说明）。 */
   @StorageProp('appTheme') appTheme: string = '';
 
@@ -1017,36 +1050,107 @@ struct CompactionDividerRow {
   }
   /** 展开态（真 @State ⇒ 点击可切换、子树重建）。 */
   @State open: boolean = false;
+  /** 复制反馈态（1.5s 后恢复）。 */
+  @State copied: boolean = false;
+  private copyTimer: number = -1;
+
+  aboutToDisappear(): void {
+    if (this.copyTimer >= 0) {
+      clearTimeout(this.copyTimer);
+      this.copyTimer = -1;
+    }
+  }
 
   private pal(): Palette {
     return paletteOf(this.themeId());
   }
 
+  private copyBody(): void {
+    if (this.body.length === 0) {
+      return;
+    }
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.body);
+      pasteboard.getSystemPasteboard().setData(data);
+    } catch (_e) {
+      // 模拟器/受限环境下忽略剪贴板异常
+    }
+    this.copied = true;
+    this.onToast(i18nT('已复制'));
+    if (this.copyTimer >= 0) {
+      clearTimeout(this.copyTimer);
+    }
+    this.copyTimer = setTimeout(() => {
+      this.copyTimer = -1;
+      this.copied = false;
+    }, 1500);
+  }
+
   build() {
     Column({ space: 6 }) {
       Row({ space: 8 }) {
-        // 左发丝线（web `h-px flex-1 bg-border/70`）
-        Divider()
-          .strokeWidth(1)
-          .color(withAlpha(this.pal().border, COMPACT_LINE_ALPHA))
+        // 左渐变发丝线（对齐 web `bg-gradient-to-r from-transparent via-border to-accent/35`）
+        Row()
+          .height(1)
           .layoutWeight(1)
-        // 虚线胶囊（web `rounded-full border border-dashed border-border bg-bg-secondary
-        //   px-2.5 py-0.5 text-[11px] text-text-muted`）
-        Row({ space: 6 }) {
-          // 图标取色走 `iconMuted`（弱图标专用；porcelain 下 `textMuted` < 3:1）
-          SymbolGlyph($r('sys.symbol.archivebox')).fontSize(12).fontColor([colorOf(this.pal(), 'iconMuted')])
-          Text(COMPACTED_LABEL).fontSize(FS_META).fontColor(this.pal().textMuted)
+          .linearGradient({
+            angle: 90,
+            colors: [
+              [withAlpha(this.pal().border, 0), 0.0],
+              [withAlpha(this.pal().border, COMPACT_LINE_ALPHA), 0.55],
+              [withAlpha(this.pal().accent, 0.35), 1.0],
+            ],
+          })
+
+        // 精密虚线遥测胶囊（对齐 web `CompactionDivider.tsx`：`Archive + 上下文已压缩 + ITER #N + Σ 6.2k + 00:32:45 + ⌄`）
+        Row({ space: 5 }) {
+          SymbolGlyph($r('sys.symbol.archivebox'))
+            .fontSize(12)
+            .fontColor([withAlpha(this.pal().accent, 0.85)])
+          Text(i18nT(COMPACTED_LABEL))
+            .fontSize(FS_META)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.open ? this.pal().textPrimary : this.pal().textSecondary)
+            .maxLines(1)
+          Text(compactionCoordBadge(this.afterIteration))
+            .fontFamily('monospace')
+            .fontSize(9.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.pal().accentText)
+            .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+            .backgroundColor(wellOf(this.pal()))
+            .borderRadius(4)
+            .maxLines(1)
+          if (formatCompactionDensity(this.body.length).length > 0) {
+            Text(formatCompactionDensity(this.body.length))
+              .fontFamily('monospace')
+              .fontSize(9.5)
+              .fontColor(this.pal().textMuted)
+              .maxLines(1)
+          }
+          if (formatCompactionTime(this.timestamp).length > 0) {
+            Text(formatCompactionTime(this.timestamp))
+              .fontFamily('monospace')
+              .fontSize(9.5)
+              .fontColor(this.pal().textMuted)
+              .maxLines(1)
+          }
           if (this.body.length > 0) {
-            // 同上：折叠指示图标走 `iconMuted`
-            SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([colorOf(this.pal(), 'iconMuted')])
+            SymbolGlyph($r('sys.symbol.chevron_down'))
+              .fontSize(12)
+              .fontColor([colorOf(this.pal(), 'iconMuted')])
               .rotate({ angle: this.open ? 180 : 0 })
               .animation(animFast())
           }
         }
-        .padding({ left: 10, right: 10, top: SPACE_HAIR, bottom: SPACE_HAIR })
-        .backgroundColor(this.pal().surfaceAlt)
+        .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+        .backgroundColor(this.open ? withAlpha(this.pal().accent, 0.10) : withAlpha(this.pal().surfaceAlt, 0.90))
         .borderRadius(RADIUS_FULL)
-        .border({ width: 1, color: this.pal().border, style: BorderStyle.Dashed })
+        .border({
+          width: 1,
+          color: this.open ? withAlpha(this.pal().accent, 0.60) : withAlpha(this.pal().border, 0.85),
+          style: BorderStyle.Dashed,
+        })
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .onClick(() => {
           // 无正文 ⇒ 点击无操作（web：按钮存在但 `open && body` 才展开）
@@ -1054,38 +1158,95 @@ struct CompactionDividerRow {
             this.open = !this.open;
           }
         })
-        // 右发丝线
-        Divider()
-          .strokeWidth(1)
-          .color(withAlpha(this.pal().border, COMPACT_LINE_ALPHA))
+
+        // 右渐变发丝线（对齐 web `bg-gradient-to-l from-transparent via-border to-accent/35`）
+        Row()
+          .height(1)
           .layoutWeight(1)
+          .linearGradient({
+            angle: 90,
+            colors: [
+              [withAlpha(this.pal().accent, 0.35), 0.0],
+              [withAlpha(this.pal().border, COMPACT_LINE_ALPHA), 0.45],
+              [withAlpha(this.pal().border, 0), 1.0],
+            ],
+          })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      // 展开的摘要正文（web `:57-61`：可滚动、保留换行、弱化文字）
+      // 展开的 Memory Crystal 卡片（对齐 web `CompactionDivider.tsx:111-134`：顶栏 CAUSAL ANCHOR + Copy + Markdown 正文）
       if (this.open && this.body.length > 0) {
-        Scroll() {
-          Text(this.body)
-            .fontSize(FS_CAPTION)
-            .fontColor(this.pal().textSecondary)
-            .textAlign(TextAlign.Start)
+        Column() {
+          Row({ space: 6 }) {
+            Row({ space: 5 }) {
+              SymbolGlyph($r('sys.symbol.star_fill'))
+                .fontSize(11)
+                .fontColor([this.pal().accentText])
+              Text(compactionAnchorTitle(this.afterIteration))
+                .fontFamily('monospace')
+                .fontSize(10)
+                .fontWeight(FontWeight.Medium)
+                .letterSpacing(0.5)
+                .fontColor(this.pal().accentText)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+            }
+            .layoutWeight(1)
+            .alignItems(VerticalAlign.Center)
+
+            Row({ space: 4 }) {
+              SymbolGlyph(this.copied ? $r('sys.symbol.checkmark') : $r('sys.symbol.rectangle_on_rectangle'))
+                .fontSize(11)
+                .fontColor([this.copied ? this.pal().success : this.pal().textMuted])
+              Text(this.copied ? i18nT('已复制') : i18nT('复制'))
+                .fontFamily('monospace')
+                .fontSize(10)
+                .fontColor(this.copied ? this.pal().success : this.pal().textMuted)
+            }
+            .padding({ left: 6, right: 6, top: 3, bottom: 3 })
+            .borderRadius(6)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+            .onClick(() => {
+              this.copyBody();
+            })
+          }
+          .width('100%')
+          .padding({ left: SP_3, right: SP_2, top: 6, bottom: 6 })
+          .backgroundColor(wellOf(this.pal()))
+          .border({ width: { bottom: STROKE_HAIRLINE }, color: withAlpha(this.pal().border, 0.70) })
+          .alignItems(VerticalAlign.Center)
+
+          Scroll() {
+            Column() {
+              MarkdownView({
+                text: this.body,
+                onToast: this.onToast,
+                fontScale: this.fontScaleV * 0.88,
+                wrapCode: this.wrapCodeV,
+                theme: this.themeId(),
+                mdTheme: this.mdTheme,
+              })
+            }
             .width('100%')
-            // 正文可能含长 URL/长标识符 ⇒ 允许词内断行（docs/ARKTS-GOTCHAS §15）
-            .wordBreak(WordBreak.BREAK_ALL)
+            .alignItems(HorizontalAlign.Start)
+          }
+          .scrollBar(BarState.Auto)
+          .width('100%')
+          .clip(true)
+          .constraintSize({ maxHeight: COMPACT_BODY_MAX_H })
+          .padding(SP_3)
         }
-        .scrollBar(BarState.Auto)
         .width('100%')
-        .clip(true)
-        .constraintSize({ maxHeight: COMPACT_BODY_MAX_H })
-        .padding(SP_3)
         .backgroundColor(this.pal().surfaceAlt)
-        .borderRadius(R_LG)
-        .border({ width: 1, color: this.pal().border })
+        .borderRadius(RADIUS_CARD)
+        .border({ width: 1, color: withAlpha(this.pal().accent, 0.30) })
+        .clip(true)
       }
     }
     .width('100%')
-    .padding({ top: SP_1, bottom: SP_1 })
+    .padding({ top: 6, bottom: 6 })
     .alignItems(HorizontalAlign.Start)
   }
 }

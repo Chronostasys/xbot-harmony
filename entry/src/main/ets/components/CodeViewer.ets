@@ -12,7 +12,8 @@
 import { Palette, paletteOf, surfacesOf } from '../core/theme';
 import { HlSpan, highlightCode } from '../core/highlight';
 import { codeTokenColor } from '../core/mdview';
-import { codeBgOf, DEFAULT_MD_THEME } from '../core/mdtheme';
+import { wellOf } from '../core/design';
+import { DEFAULT_MD_THEME } from '../core/mdtheme';
 
 class CodeLineItem {
   num: number;
@@ -152,12 +153,19 @@ export struct CodeViewer {
     return needed > 360 ? needed : 360;
   }
 
+  private plainSpan(text: string): HlSpan {
+    const sp: HlSpan = new HlSpan();
+    sp.text = text;
+    sp.key = '';
+    return sp;
+  }
+
   private lineSpans(line: string): HlSpan[] {
     if (line.length === 0) {
-      return [new HlSpan(' ', '')];
+      return [this.plainSpan(' ')];
     }
     if (this.language.length === 0) {
-      return [new HlSpan(line, '')];
+      return [this.plainSpan(line)];
     }
     return highlightCode(line, this.language);
   }
@@ -220,7 +228,7 @@ export struct CodeViewer {
       .cachedCount(8)
       .scrollBar(BarState.Auto)
       .edgeEffect(EdgeEffect.Spring)
-      .backgroundColor(codeBgOf(this.mdThemeId(), this.pal()))
+      .backgroundColor(wellOf(this.pal()))
       .borderRadius(10)
       .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
       .clip(true)
@@ -246,7 +254,7 @@ export struct CodeViewer {
       .width('100%')
       .height('100%')
       .align(Alignment.TopStart)
-      .backgroundColor(codeBgOf(this.mdThemeId(), this.pal()))
+      .backgroundColor(wellOf(this.pal()))
       .borderRadius(10)
       .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
       .clip(true)

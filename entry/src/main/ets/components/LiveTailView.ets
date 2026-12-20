@@ -12,7 +12,9 @@
  *     **上屏节奏按文本长度自适应**（≤300 码点每拍；更长每 N 拍，N=ceil(len/300)）。
  */
 import { ToolProgress  } from '../core/types';
-import { advanceVisible, clipRunes, isCJK, isTyping, runeCount, toRunes } from '../core/typewriter';
+import {
+  FADE_SETTLE_MS, GLIDE_TICK_MS, GlideStep, advanceGenChars, advanceGlide, clipRunes, isCJK, isTyping, runeCount, toRunes,
+} from '../core/typewriter';
 import { pillView, resolveByKeys } from '../core/streammerge';
 import { Palette, paletteOf, Effects, effectsOf, shadowRadiusOf } from '../core/theme';
 import { BUBBLE } from '../core/bubble';
@@ -27,8 +29,8 @@ import { MarkdownView } from './MarkdownView';
 import { ThinkingLine } from './ThinkingLine';
 import { AssistantOrb, ORB_MODE_THINKING, ORB_MODE_TOOL, ORB_MODE_SECONDARY } from './AssistantOrb';
 import { ToolPill, statusColorOf } from './ToolVisual';
-import { timelineNodeKind, timelineRailColorOf } from '../core/toolvisual';
-import { extractDiffStats, fileBadgeForTool } from '../core/diffparse';
+import { extractDiffStats } from '../core/diffparse';
+import { extractToolFilePath, formatApplyPatchPillLabel } from '../core/filelang';
 import { SyntheticCard } from './SyntheticCard';
 import { GenuiPanelCard } from './GenuiPanelCard';
 import { genuiCardSubtitle, genuiCardTitle, genuiCode, genuiRenderable } from '../core/genui';
@@ -38,7 +40,7 @@ import { shouldShowThinking } from '../core/pillflow';
 import { looksLikeLlmError } from '../core/llmerror';
 import { reasoningKey } from '../core/reasoningopen';
 import { uiIsScrolling, appIsPaused, tailIsPaused } from '../core/listfollow';
-import { isLiveStatus, isToolInProgress, renderKind, statusChip } from '../core/toolstatus';
+import { ST_GENERATING, isLiveStatus, isToolInProgress, renderKind, statusChip } from '../core/toolstatus';
 import { AnsiSpan, ansiPaletteOf, ansiSpansIfAny } from '../core/ansi';
 import { ToolDetailVM, toolDetailVM, ToolOverflowList, ToolPopoverCard } from './ToolPopover';
 import { t as i18nT } from '../core/i18n';
@@ -66,11 +68,18 @@ const LT_ORB_SEED: number = 7;
  */
 const LT_MAX_CATCHUP: number = 240;
 /**
- * 打字机**长度上限**：live 正文/思考超过该码点数后直接全量显示。
- * 原因：每 50ms 推进一个字并重新解析整段 Markdown，文本越长单帧越贵；一个长回合/休眠
- * 回放后会出现「打字机卡顿、和刚启动完全不一样」，而重启 App 走 committed 历史所以正常。
+ * 打字机**正文长度上限**：仅保护超长单块正文；思考长度与正文**完全解耦**（否则思考 >2000 字
+ * 会直接关停正文打字机与 AGY 淡入 —— P0 回归根因之一）。
  */
-const LT_TYPEWRITER_MAX_RUNES: number = 2000;
+const LT_TYPEWRITER_MAX_RUNES: number = 6000;
+/** 思考打字机上限（折叠态只驱动整数计数，极轻）。 */
+const LT_REASON_TYPEWRITER_MAX_RUNES: number = 20000;
+/**
+ * 首次挂载时的逐字回放阈值：新回合首帧常带 10~80 字符的初始 chunk，≤120 字从 0 起
+ * 逐字淡入；>120 字（如滚动离屏后重新挂载到已生成很长的 live 块）直接显示当前全文、
+ * 仅对后续增量打字机，兼顾首字 AGY 淡入与无感重挂。
+ */
+const LT_MOUNT_ANIMATE_MAX: number = 120;
 
 @Component
 export struct LiveTailView {
@@ -85,7 +94,7 @@ export struct LiveTailView {
    */
   @Prop @Watch('onSource') text: string = '';
   @Prop @Watch('onSource') reasoning: string = '';
-  @Prop tools: ToolProgress[] = [];
+  @Prop @Watch('onToolsChange') tools: ToolProgress[] = [];
   /** 应用是否在后台（官方性能规范 §3：后台必须挂起非必要定时器/动画） */
   @Prop @Watch('onSource') paused: boolean = false;
   /**
@@ -170,9 +179,34 @@ export struct LiveTailView {
 
   @State vis: number = 0;
   @State visReason: number = 0;
+  /** AGY 尾羽溶入进度（0 = 活跃流式羽化；0→1 = 追平后 360ms 丝滑溶入 100% 实墨）。 */
+  @State fadeSettle: number = 1;
+  /** 工具 `generating` 数字滚动帧号（仅当某工具 gen_chars 正在平滑滚动追赶时递增）。 */
+  @State genRollTick: number = 0;
+  private textCarry: number = 0;
+  private reasonCarry: number = 0;
+  private fadeSettleStartMs: number = 0;
+  private genVisMap: Map<string, number> = new Map<string, number>();
+  private genTargetMap: Map<string, number> = new Map<string, number>();
   /** 当前**浮层**对应的 live pill 下标（-1 = 无）—— 对齐 web：点 pill 弹浮层，不内联展开。 */
   @State popIdx: number = -1;
   private popReqGen: number = 0;
+  /** 全局工具浮层互斥键（与 IterBlocksView 同源）。 */
+  @StorageLink('xbotActiveToolPop') @Watch('onGlobalToolPop') activeToolPop: string = '';
+  private myPopToken: string = '';
+
+  private onGlobalToolPop(): void {
+    if (this.activeToolPop !== this.myPopToken) {
+      if (this.popIdx >= 0) {
+        this.popIdx = -1;
+      }
+      if (this.overOpen) {
+        this.overOpen = false;
+        this.overList = [];
+      }
+      this.myPopToken = '';
+    }
+  }
   /** "+N" 溢出浮层开关。 */
   @State overOpen: boolean = false;
   /** 打开「+N」浮层那一刻捕获的 hidden 快照（浮层只渲染它；徽标在打开期间也用它 ⇒ 两者恒等）。 */
@@ -313,9 +347,89 @@ return isLiveStatus(this.kind(t));
 return renderKind(t.status, t.exit_code, true);
   }
 
-  /** 状态 chip 文案（空 = 无 chip；running 带时长 —— **与 pill/committed 块同一组入参**）。 */
+  /** 工具数字滚动唯一键（同一生成中调用跨帧稳定）。 */
+  private toolGenKey(t: ToolProgress): string {
+    const cid: string = t.call_id !== undefined && t.call_id.length > 0 ? t.call_id : t.name;
+    const it: number = t.iteration !== undefined ? t.iteration : 0;
+    return `${cid}#${it}`;
+  }
+
+  /** 生成中工具当前应当显示的平滑滚动字数。 */
+  private shownGenChars(t: ToolProgress): number | undefined {
+    if (this.kind(t) !== ST_GENERATING) {
+      return t.gen_chars;
+    }
+    const target: number = t.gen_chars !== undefined && t.gen_chars > 0 ? t.gen_chars : 0;
+    if (target <= 0) {
+      return t.gen_chars;
+    }
+    const k: string = this.toolGenKey(t);
+    const vis: number | undefined = this.genVisMap.get(k);
+    return vis !== undefined && vis > 0 ? vis : target;
+  }
+
+  /** 是否有任一 generating 工具的字数正在平滑滚动追赶。 */
+  private rollingGenChars(): boolean {
+    let rolling: boolean = false;
+    this.genTargetMap.forEach((target: number, k: string) => {
+      const cur: number = this.genVisMap.get(k) ?? 0;
+      if (target > 0 && cur < target) {
+        rolling = true;
+      }
+    });
+    return rolling;
+  }
+
+  /** 工具列表变化：同步 generating 工具的目标字数并按需启动 30fps 数字滚动追赶。 */
+  onToolsChange(): void {
+    // ⛔ 硬不变量（用户要求：「如果出现了工具，工具前的 content 必须完整」）：
+    //   一旦本迭代出现工具调用，工具前的说明正文必然已经结束，立即全量吐完并实墨定格，
+    //   绝不允许打字机滞后导致工具上方残留半截文字。
+    if (this.tools.length > 0 && this.runes.length > 0) {
+      if (this.vis < this.runes.length) {
+        this.vis = this.runes.length;
+      }
+      this.textCarry = 0;
+      this.fadeSettle = 1;
+      this.fadeSettleStartMs = 0;
+    }
+    const activeKeys: Set<string> = new Set<string>();
+    for (let i = 0; i < this.tools.length; i++) {
+      const t: ToolProgress = this.tools[i];
+      if (this.kind(t) !== ST_GENERATING) {
+        continue;
+      }
+      const k: string = this.toolGenKey(t);
+      activeKeys.add(k);
+      const target: number = t.gen_chars !== undefined && t.gen_chars > 0 ? t.gen_chars : 0;
+      this.genTargetMap.set(k, target);
+      const prevVis: number | undefined = this.genVisMap.get(k);
+      if (prevVis === undefined) {
+        // 首次观测到带字数的 generating 工具：从较小值起步平滑滚上去（视觉连续滚动）
+        this.genVisMap.set(k, target > 12 ? Math.max(1, Math.floor(target * 0.15)) : target);
+      } else if (prevVis > target) {
+        this.genVisMap.set(k, target);
+      }
+    }
+    const stale: string[] = [];
+    this.genTargetMap.forEach((_v: number, k: string) => {
+      if (!activeKeys.has(k)) {
+        stale.push(k);
+      }
+    });
+    for (let i = 0; i < stale.length; i++) {
+      this.genTargetMap.delete(stale[i]);
+      this.genVisMap.delete(stale[i]);
+    }
+    if (this.timer >= 0 && this.lastTickAtMs > 0 && Date.now() - this.lastTickAtMs > 500) {
+      this.stopTimer();
+    }
+    this.syncTimer();
+  }
+
+  /** 状态 chip 文案（空 = 无 chip；generating 使用 30fps 平滑滚动字数；running 带时长）。 */
   private chip(t: ToolProgress): string {
-    return statusChip(this.kind(t), t.exit_code, t.gen_chars, t.elapsed_ms);
+    return statusChip(this.kind(t), t.exit_code, this.shownGenChars(t), t.elapsed_ms);
   }
 
   /** pill 展示文本（名称/标签，**不含**状态 badge —— 状态由 chip 表达）。 */
@@ -333,58 +447,48 @@ return renderKind(t.status, t.exit_code, true);
     return s !== null ? s : [];
   }
 
-  /** live 多步工具是否显示 1px 精密时间线轨道（≥2 枚工具时开启）。 */
-  private liveHasRail(): boolean {
-    return this.shownList().length > 1 || this.badgeN() > 0;
-  }
-
-  /** live 1px 精密时间线节点语义档（钴蓝运行中 / 翡翠成功 / 玫瑰红失败）。 */
-  private liveRailKind(): string {
-    const list: ToolProgress[] = this.shownList();
-    const kinds: string[] = [];
-    for (let i = 0; i < list.length; i++) {
-      kinds.push(this.kind(list[i]));
-    }
-    return timelineNodeKind(kinds);
-  }
-
   /** 编辑类工具 Diff 新增行数（>0 才在胶囊尾部展示 `+N`）。 */
   private toolDiffAdds(t: ToolProgress): number {
-    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary).adds;
+    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary, t.diff_adds, t.diff_dels, t.args).adds;
   }
 
   /** 编辑类工具 Diff 删除行数（>0 才在胶囊尾部展示 `-M`）。 */
   private toolDiffDels(t: ToolProgress): number {
-    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary).dels;
+    return extractDiffStats(t.name, t.tool_hints, t.detail, t.summary, t.diff_adds, t.diff_dels, t.args).dels;
+  }
+
+  /** 文件类工具目标路径（供 ToolPill 渲染文件语言徽标）。 */
+  private toolFilePath(t: ToolProgress): string {
+    return extractToolFilePath(t.name, t.label, t.args, t.summary, t.tool_hints);
   }
 
   aboutToAppear(): void {
     this.onSource();
-    // ── 挂载即**显示当前全文**，只把**此后新增**的部分交给打字机（§21.122bx）───────────
-    // ⛔ 为什么：用户定向「live iter 看不见就不渲染它……**快进入视野的时候再挂载回来**」+
-    //    「重点是流畅 + **用户无感**」。`vis`/`visReason` 初值为 0 ⇒ 旧写法在**每次重新挂载**
-    //    （列表虚拟化把尾部行回收后滚回来、或视图被覆盖后重挂）都会**从零重打**：用户看到整段
-    //    文本"重播"（可感），而且那一刻要一次性追几百字（突发 CPU ⇒ 卡）。
-    // ✅ 与「安全回退：定时器未跑 ⇒ 显示全文」同一原则（⛔ 绝不隐藏内容）：挂载时可见量 = 当前
-    //    全文，后续增长照常逐字追赶 ⇒ 重挂载对用户**零感知**、且**零突发**。
-    this.vis = this.runes.length;
-    this.visReason = this.reasonRunes.length;
+    this.onToolsChange();
+    // ── 若已有工具，工具前正文必须完整实墨；否则首帧小 chunk 从 0 起逐字淡入 ──
+    if (this.tools.length > 0 || this.runes.length > LT_MOUNT_ANIMATE_MAX) {
+      this.vis = this.runes.length;
+      this.fadeSettle = 1;
+    } else if (this.runes.length > 0) {
+      this.vis = 0;
+      this.startedText = true;
+      this.fadeSettle = 0;
+      this.fadeSettleStartMs = 0;
+    }
+    if (this.reasonRunes.length > LT_MOUNT_ANIMATE_MAX) {
+      this.visReason = this.reasonRunes.length;
+    } else if (this.reasonRunes.length > 0) {
+      this.visReason = 0;
+      this.startedReason = true;
+    }
+    this.syncTimer();
   }
 
   aboutToDisappear(): void {
     this.stopTimer();
   }
 
-  /**
-   * 每帧（本组件 rebuild 后）同步源文本 —— 等价于旧实现的 `@Prop @Watch('onSource')`。
-   *
-   * ⛔ 为什么用 `onDidBuild`：`@ObjectLink` 的 `@Watch` 只在**引用**变化时触发，
-   *   而持有者是「同一个对象、属性在变」⇒ 必须在这里按**内容长度**判定（`onSource` 自身
-   *   有不变化的早退 ⇒ 恒等帧零成本）。
-   */
-
-
-  /** 源文本变化：重算码点表 + 按需启动追赶。 */
+  /** 源文本变化：重算码点表 + 按需启动追赶（正文与思考上限**彻底解耦**）。 */
   onSource(): void {
     if (this.text.length !== this.lastTextLen) {
       this.lastTextLen = this.text.length;
@@ -394,31 +498,44 @@ return renderKind(t.status, t.exit_code, true);
       this.lastReasonLen = this.reasoning.length;
       this.reasonRunes = toRunes(this.reasoning);
     }
-    // 休眠回放/长回合：文本超过打字机上限 ⇒ 直接全量显示，避免每 50ms 重解析整段 Markdown。
-    if (this.runes.length > LT_TYPEWRITER_MAX_RUNES || this.reasonRunes.length > LT_TYPEWRITER_MAX_RUNES) {
+    const textOver: boolean = this.runes.length > LT_TYPEWRITER_MAX_RUNES;
+    const reasonOver: boolean = this.reasonRunes.length > LT_REASON_TYPEWRITER_MAX_RUNES;
+    if (this.tools.length > 0 || textOver) {
       this.vis = this.runes.length;
+      this.textCarry = 0;
+      this.startedText = false;
+      this.fadeSettle = 1;
+      this.fadeSettleStartMs = 0;
+    } else {
+      // 新回合文本可能变短；避免 vis 越界。
+      if (this.vis > this.runes.length) {
+        this.vis = this.runes.length;
+      }
+      // 休眠回放的大跳变：快进到末尾附近，避免逐字追几千字卡顿。
+      if (this.runes.length - this.vis > LT_MAX_CATCHUP) {
+        this.vis = this.runes.length - LT_MAX_CATCHUP;
+      }
+      if (this.typingText()) {
+        this.startedText = true;
+        this.fadeSettle = 0;
+        this.fadeSettleStartMs = 0;
+      }
+    }
+    if (reasonOver) {
       this.visReason = this.reasonRunes.length;
-      this.stopTimer();
-      return;
+      this.startedReason = false;
+    } else {
+      if (this.visReason > this.reasonRunes.length) {
+        this.visReason = this.reasonRunes.length;
+      }
+      if (this.reasonRunes.length - this.visReason > LT_MAX_CATCHUP) {
+        this.visReason = this.reasonRunes.length - LT_MAX_CATCHUP;
+      }
+      if (this.typingReason()) {
+        this.startedReason = true;
+      }
     }
-    // 新回合文本可能变短；避免 vis 越界。
-    if (this.vis > this.runes.length) {
-      this.vis = this.runes.length;
-    }
-    if (this.visReason > this.reasonRunes.length) {
-      this.visReason = this.reasonRunes.length;
-    }
-    // 休眠回放的**大跳变**：不要从旧 vis 逐字追（50ms/字 + 每拍重渲染长 Markdown ⇒ 卡顿）。
-    // 快进到末尾附近；正常流式增长通常只有几个码点，不受影响。
-    if (this.runes.length - this.vis > LT_MAX_CATCHUP) {
-      this.vis = this.runes.length - LT_MAX_CATCHUP;
-    }
-    if (this.reasonRunes.length - this.visReason > LT_MAX_CATCHUP) {
-      this.visReason = this.reasonRunes.length - LT_MAX_CATCHUP;
-    }
-    // 新迭代/恢复后：timer 句柄可能仍是系统冻结前的旧值；它不会再 tick，但 syncTimer
-    // 看到 handle>=0 会误判“已在跑”而不重建 ⇒ 更新频率永久变低。用最后 tick 时间
-    // 判定失活，强制换新 timer（新迭代来了必须重置这个条件）。
+    // 新迭代/恢复后：timer 句柄可能仍是系统冻结前的旧值；用最后 tick 时间判定失活，强制换新 timer。
     if (this.timer >= 0 && this.lastTickAtMs > 0 && Date.now() - this.lastTickAtMs > 500) {
       this.stopTimer();
     }
@@ -434,6 +551,9 @@ return renderKind(t.status, t.exit_code, true);
   }
 
   private typingText(): boolean {
+    if (this.tools.length > 0) {
+      return false;
+    }
     return isTyping(this.vis, this.runes.length);
   }
 
@@ -457,30 +577,33 @@ return renderKind(t.status, t.exit_code, true);
 
   private syncTimer(): void {
     // 后台挂起：不推进、不重渲染（回前台时 @Watch 重新拉起）
-    // ⛔ 打字机**绝不能**被"工具是否非终态"门控（原 `liveNow()`）：纯文本/思考回复
-    //   （没有工具，最常见）会让 on=false ⇒ 定时器永不启动 ⇒ shownText() 走"安全回退"
-    //   直接显示全文 ⇒ **没有打字机特效**（真机症状，2026-10-10）。只有"追赶未完成"决定开关。
-    const over: boolean = this.runes.length > LT_TYPEWRITER_MAX_RUNES
-      || this.reasonRunes.length > LT_TYPEWRITER_MAX_RUNES;
-    // 暂停 ⇒ 停表（不推进、也不空转 50ms 定时器）。⛔ 这样"停表"**不会**再导致正文回退：
-    //   `shownText()/shownReason()` 的回退判据是"打字机**从未启动过**"（`startedText/Reason`），
-    //   不是"此刻没有定时器" —— 两处必须同时成立才不跳（fe-render-1 #1 的完整修法）。
-    if (over) {
-      // 超长文本放弃打字机（直接全文）：此时必须让回退分支生效，否则会卡在 vis 处截断。
+    // 正文与思考上限独立判断，且工具 generating 数字滚动也可驱动同一 30fps 定时器（零额外定时器）。
+    const textOver: boolean = this.runes.length > LT_TYPEWRITER_MAX_RUNES;
+    const reasonOver: boolean = this.reasonRunes.length > LT_REASON_TYPEWRITER_MAX_RUNES;
+    if (textOver) {
       this.startedText = false;
+      this.fadeSettle = 1;
+    }
+    if (reasonOver) {
       this.startedReason = false;
     }
-    const on: boolean = !over && !tailIsPaused() && (this.typingText() || this.typingReason());
+    const wantText: boolean = !textOver && (this.typingText() || this.fadeSettle < 1);
+    const wantReason: boolean = !reasonOver && this.typingReason();
+    const wantGenRoll: boolean = this.rollingGenChars();
+    const on: boolean = !tailIsPaused() && (wantText || wantReason || wantGenRoll);
     if (on && this.timer < 0) {
-      if (this.typingText()) {
+      if (!textOver && this.typingText()) {
         this.startedText = true;
+        this.fadeSettle = 0;
+        this.fadeSettleStartMs = 0;
       }
-      if (this.typingReason()) {
+      if (!reasonOver && this.typingReason()) {
         this.startedReason = true;
       }
+      this.lastTickAtMs = Date.now();
       this.timer = setInterval(() => {
         this.tick();
-      }, 33);
+      }, GLIDE_TICK_MS);
       return;
     }
     if (!on && this.timer >= 0) {
@@ -496,37 +619,74 @@ return renderKind(t.status, t.exit_code, true);
   }
 
   private tick(): void {
-    // ⛔ `LazyForEach` 的 item builder 只在新建时执行 ⇒ 页面传进来的 `paused` 对**已有条目**
-    //   不会随 `userScrolling` 更新（2026-10-17 高度抖动根因）。因此额外读模块级滚动标志：
-    //   滚动期间**不推进** vis/visReason（行高不变），滚动结束自动继续（不 stopTimer，
-    //   否则没有事件再拉起它）。
     if (tailIsPaused()) {
+      this.lastTickAtMs = Date.now();
       return;
     }
-    this.lastTickAtMs = Date.now();
-    const skip: boolean = this.skip;
-    this.skip = !this.skip;
-    // 2026-10-17：光标已移除 ⇒ 这里不再有第二个呼吸权重（整组唯一动效是光球）。
-    // 思考：展开时逐字（纯 Text，便宜）
-    if (this.typingReason()) {
-      const rc: number = this.reasonRunes.length > 0
-        ? this.reasonRunes[Math.min(this.visReason, this.reasonRunes.length - 1)].codePointAt(0) as number : 0;
-      this.visReason = advanceVisible(this.visReason, this.reasonRunes.length, skip && isCJK(rc));
-    }
-    // 正文：推进每拍（web 同款 gap/3）；上屏节奏按长度自适应（解析贵）
-    if (this.typingText()) {
-      const tc: number = this.runes.length > 0
-        ? this.runes[Math.min(this.vis, this.runes.length - 1)].codePointAt(0) as number : 0;
-      const next: number = advanceVisible(this.vis, this.runes.length, skip && isCJK(tc));
-      this.advanceTick = this.advanceTick + 1;
-      const renderEvery: number = 1; // 固定 20Hz；旧实现按总字数放大间隔 ⇒ 长文本"打字机变卡顿"
-      if (this.advanceTick >= renderEvery || next >= this.runes.length) {
-        this.advanceTick = 0;
-        this.vis = next;
+    const now: number = Date.now();
+    const dtSec: number = this.lastTickAtMs > 0 ? (now - this.lastTickAtMs) / 1000 : GLIDE_TICK_MS / 1000;
+    this.lastTickAtMs = now;
+
+    // 思考：30fps 连续指数滑行（不跳帧）
+    if (this.runes.length <= LT_TYPEWRITER_MAX_RUNES || this.reasonRunes.length <= LT_REASON_TYPEWRITER_MAX_RUNES) {
+      if (this.reasonRunes.length <= LT_REASON_TYPEWRITER_MAX_RUNES && this.typingReason()) {
+        const rc: number = this.reasonRunes.length > 0
+          ? this.reasonRunes[Math.min(this.visReason, this.reasonRunes.length - 1)].codePointAt(0) as number : 0;
+        const rs: GlideStep = advanceGlide(this.visReason, this.reasonRunes.length, this.reasonCarry, dtSec, isCJK(rc));
+        this.reasonCarry = rs.carry;
+        if (rs.visible !== this.visReason) {
+          this.visReason = rs.visible;
+        }
+      } else {
+        this.reasonCarry = 0;
       }
     }
-    if (!this.typingText() && !this.typingReason()) {
-      // 追平后：把最后一段补全上屏，并停表（无内容可打时不留定时器）
+
+    // 正文：30fps 连续指数滑行 + AGY 液态墨迹尾羽溶入
+    if (this.runes.length <= LT_TYPEWRITER_MAX_RUNES && this.typingText()) {
+      const tc: number = this.runes.length > 0
+        ? this.runes[Math.min(this.vis, this.runes.length - 1)].codePointAt(0) as number : 0;
+      const ts: GlideStep = advanceGlide(this.vis, this.runes.length, this.textCarry, dtSec, isCJK(tc));
+      this.textCarry = ts.carry;
+      if (this.fadeSettle !== 0) {
+        this.fadeSettle = 0;
+      }
+      this.fadeSettleStartMs = 0;
+      if (ts.visible !== this.vis) {
+        this.vis = ts.visible;
+      }
+    } else {
+      this.textCarry = 0;
+      if (this.fadeSettle < 1) {
+        if (this.fadeSettleStartMs === 0) {
+          this.fadeSettleStartMs = now;
+        }
+        const rawT: number = Math.min(1, (now - this.fadeSettleStartMs) / FADE_SETTLE_MS);
+        // 三次缓出（cubic-bezier(0.22, 1, 0.36, 1) 近似）：先快后慢柔滑定格
+        const eased: number = 1 - Math.pow(1 - rawT, 3);
+        this.fadeSettle = rawT >= 1 ? 1 : eased;
+      }
+    }
+
+    // 工具 generating 字数：30fps 平滑数字滚动追赶
+    let genChanged: boolean = false;
+    this.genTargetMap.forEach((target: number, k: string) => {
+      const cur: number = this.genVisMap.get(k) ?? 0;
+      if (target > 0 && cur < target) {
+        const next: number = advanceGenChars(cur, target, dtSec);
+        if (next !== cur) {
+          this.genVisMap.set(k, next);
+          genChanged = true;
+        }
+      }
+    });
+    if (genChanged) {
+      this.genRollTick = this.genRollTick + 1;
+    }
+
+    const doneText: boolean = this.runes.length > LT_TYPEWRITER_MAX_RUNES || (!this.typingText() && this.fadeSettle >= 1);
+    const doneReason: boolean = this.reasonRunes.length > LT_REASON_TYPEWRITER_MAX_RUNES || !this.typingReason();
+    if (doneText && doneReason && !this.rollingGenChars()) {
       if (this.vis < this.runes.length) {
         this.vis = this.runes.length;
       }
@@ -537,9 +697,9 @@ return renderKind(t.status, t.exit_code, true);
     }
   }
 
-  /** 可见正文（安全回退：定时器未跑 ⇒ 全文，绝不让内容不可见）。 */
+  /** 可见正文（安全回退：定时器未跑或已有工具 ⇒ 全文，绝不让内容不可见或残缺）。 */
   private shownText(): string {
-    if (!this.startedText || this.vis >= this.runes.length) {
+    if (this.tools.length > 0 || !this.startedText || this.vis >= this.runes.length) {
       return this.text;
     }
     return clipRunes(this.text, this.vis);
@@ -645,8 +805,8 @@ return renderKind(t.status, t.exit_code, true);
       .fontSize(FS_CAPTION)
       // 可点（点开溢出全量浮层）⇒ 弱档 `textMuted` 在 porcelain 对 chip 仅 2.27:1 < 3 ⇒ 用达标档 `textSecondary`
       .fontColor(this.pal().textSecondary)
-      .padding({ left: SP_2, right: SP_2, top: INSET_PILL_Y, bottom: INSET_PILL_Y })
-      .margin(GAP_PILL)
+      .padding({ left: SP_2, right: SP_2, top: INSET_PILL_Y + 1, bottom: INSET_PILL_Y + 1 })
+      .margin({ top: GAP_PILL, bottom: GAP_PILL, right: GAP_PILL * 2 })
       // 展开态底 = `surface.raised`（RUNG_RAISED）—— ⛔ 原为 `pal().surfaceHi`（RUNG_ACTIVE）：
       // porcelain 下 `textSecondary` 压它仅 **4.337 < AA 4.5**（文字 role，FS_CAPTION=12）。
       // `surface.raised` porcelain = **4.696 ✓**（light/dark/aurora/nebula 均达标）。
@@ -793,7 +953,8 @@ return renderKind(t.status, t.exit_code, true);
               mdTheme: this.mdTheme,
               // 在飞正文 = 流式：未闭合的 `$$`/`$` 尾部要裁掉（web `MarkdownRenderer.tsx:516` 同款）
               streaming: true,
-              typing: this.typingText(),
+              typing: this.tools.length === 0 && (this.typingText() || this.fadeSettle < 1),
+              fadeSettle: this.tools.length > 0 ? 1 : this.fadeSettle,
             })
           }
           // 打字机光标已移除（用户要求：光标单独占一行闪烁→去掉光标，打字机逐字显示即效果）
@@ -809,120 +970,97 @@ return renderKind(t.status, t.exit_code, true);
           }, (t: ToolProgress) => `lt-syn#${t.name}#${t.call_id !== undefined ? t.call_id : ''}`)
           // ── 真工具：每工具一枚 pill；>8 枚时前 7 枚 + "+N"（对齐 web `MergedPills`）──
           if (this.shownList().length > 0 || this.badgeN() > 0) {
-            Stack({ alignContent: Alignment.TopStart }) {
-              Flex({ wrap: FlexWrap.Wrap }) {
-                ForEach(this.shownList(), (t: ToolProgress, i: number) => {
-                  // ── GenUI（`display_html`）⇒ **面板卡**（不是 pill）────────────────
-                  //    面板是 LLM 生成的 TSX，原生不执行它（ArkTS 禁动态求值）；卡片给出
-                  //    "面板存在"的可见性 + 一个入口 ⇒ 点开由 web **自己的** shareRenderer
-                  //    在 ArkWeb 里渲染（依据见 `core/genui.ets` 头注释）。判据只此一处。
-                  if (genuiRenderable(t)) {
-                    GenuiPanelCard({
-                      title: genuiCardTitle(t),
-                      subtitle: genuiCardSubtitle(t),
-                      code: genuiCode(t),
-                      live: this.live(t),
-                      theme: this.themeId(),
-                      onOpen: (code: string, title: string) => {
-                        this.onOpenGenui(code, title);
-                      },
-                      onShare: (code: string, title: string): Promise<string> => {
-                        return this.onShareGenui(code, title);
-                      },
-                    })
-                    .margin(GAP_PILL)
-                  } else {
-                  Stack() {
-                    // 与 committed 块**共用同一套 pill 视觉**（状态标记 + 名称 + 状态 chip）。
-                    // ⛔ 组件（@Prop 值变化通道）—— 带参 @Builder 会冻在第一帧（状态永不更新）。
-                    ToolPill({
-                      label: this.labelText(t),
-                      toolName: t.name,
-                      // live pill 也逐 span 上色（与 committed 侧同款 ⇒ live/committed 视觉一致）
-                      labelSpans: this.toolLabelSpans(t),
-                      kind: this.kind(t),
-                      chip: this.chip(t),
-                      diffAdds: this.toolDiffAdds(t),
-                      diffDels: this.toolDiffDels(t),
-                      fileBadgeTag: fileBadgeForTool(t.name, t.label, t.args).tag,
-                      fileBadgeColor: fileBadgeForTool(t.name, t.label, t.args).color,
-                      live: this.live(t),
-                      selected: this.popIdx === i,
-                      theme: this.themeId(),
-                    })
-                  }
-                  // 硬约束宽度：生成中的 label 是**流式参数**（可能几百字符），
-                  // 不给上限就会撑得比屏幕还长（真机铁证）
-                  // 半宽**固定**（用户 2026-10-28：「一行可以放两个」）；**奇数额外的最后一枚占满
-                  // 整行**，否则最后一行只剩左半枚（用户同日：「又有排版问题」）。
-                  .width(PILL_HALF_W)
-                  .margin(GAP_PILL)
-                  .clip(true)
-                  .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-                  .onClick(() => {
-                    // 点 pill **弹浮层**（对齐 web），再点同枚 = 关闭；先等详情取回再打开。
-                    const opening: boolean = this.popIdx !== i;
-                    this.popReqGen++;
-                    const myGen: number = this.popReqGen;
-                    if (!opening) {
-                      this.popIdx = -1;
-                      return;
-                    }
-                    this.onNeedDetail(this.iteration, t.name, t.iteration);
-                    this.onEnsureToolDetailAsync(this.iteration, t.name, t.iteration)
-                      .catch((): void => {
-                      })
-                      .then((): void => {
-                        if (this.popReqGen !== myGen) {
-                          return;
-                        }
-                        this.popIdx = i;
-                      });
-                  })
-                  .bindPopup(this.popIdx === i, {
-                    builder: this.ToolPopBody,
-                    placement: Placement.Bottom,
-                    enableArrow: false,
-                    mask: false,
-                    // 浮层三件套走设计系统口径（C4 续）：面 = `surface.overlay`；圆角 = 语义档；柔影 = token。
-                    popupColor: surfaceFillOf(this.pal(), 'surface.overlay'),
-                    radius: RADIUS_CARD,
-                    shadow: { radius: shadowRadiusOf(this.pal(), 'overlay'), color: elevationColorOf(this.pal(), ELEV_OVERLAY), offsetX: 0, offsetY: 0 },
-                    width: POPOVER_W_OVERFLOW,
-                    onWillDismiss: (action: DismissPopupAction) => {
-                      this.popIdx = -1;
+            // 方案 A：统一零缩进双列精密胶囊网格，与 committed 块逐像素同源对齐。
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(this.shownList(), (t: ToolProgress, i: number) => {
+                // ── GenUI（`display_html`）⇒ **面板卡**（不是 pill）────────────────
+                if (genuiRenderable(t)) {
+                  GenuiPanelCard({
+                    title: genuiCardTitle(t),
+                    subtitle: genuiCardSubtitle(t),
+                    code: genuiCode(t),
+                    live: this.live(t),
+                    theme: this.themeId(),
+                    onOpen: (code: string, title: string) => {
+                      this.onOpenGenui(code, title);
+                    },
+                    onShare: (code: string, title: string): Promise<string> => {
+                      return this.onShareGenui(code, title);
                     },
                   })
-                  .gesture(LongPressGesture().onAction(() => {
-                    this.onToolLongPress(t.name);
-                  }))
-                  }
-                }, (t: ToolProgress, i: number) => `lt-${i}#${t.name}#${t.call_id !== undefined ? t.call_id : ''}`
-                  // ⛔ key 必须含**会变的可见内容**（`status` + `gen_chars`）：`ForEach` 对同 key
-                  //    条目不重跑 item builder，`ToolPill` 的 `@Prop` 永远停在创建那一刻 ⇒ chip
-                  //    文字冻结（2026-10-16 用户亲报「生成中 x 字不更新」）。
-                  + `#${t.status !== undefined ? t.status : ''}#${t.gen_chars !== undefined ? t.gen_chars : 0}`)
-                  // ⛔ key 必须含 status/gen_chars（否则 ForEach 复用旧节点 ⇒ 状态/字数不更新）
-                if (this.badgeN() > 0) {
-                  this.OverflowBadge()
+                  .margin({ top: GAP_PILL, bottom: GAP_PILL, right: GAP_PILL * 2 })
+                } else {
+                Stack() {
+                  // 与 committed 块**共用同一套 pill 视觉**（状态标记 + 名称 + 状态 chip）。
+                  // ⛔ 组件（@Prop 值变化通道）—— 带参 @Builder 会冻在第一帧（状态永不更新）。
+                  ToolPill({
+                    label: formatApplyPatchPillLabel(t.name, this.labelText(t), t.args, t.summary, t.tool_hints),
+                    toolName: t.name,
+                    filePath: this.toolFilePath(t),
+                    // live pill 也逐 span 上色（与 committed 侧同款 ⇒ live/committed 视觉一致）
+                    labelSpans: this.toolLabelSpans(t),
+                    kind: this.kind(t),
+                    chip: this.chip(t),
+                    diffAdds: this.toolDiffAdds(t),
+                    diffDels: this.toolDiffDels(t),
+                    live: this.live(t),
+                    selected: this.popIdx === i,
+                    theme: this.themeId(),
+                  })
                 }
-              }
-              .width('100%')
-              .padding({ left: this.liveHasRail() ? SPACE_SM : 0 })
-              .margin({ left: this.liveHasRail() ? SPACE_XXS : 0 })
-              .border({
-                width: { left: this.liveHasRail() ? STROKE_HAIRLINE : 0 },
-                color: { left: timelineRailColorOf(this.themeId()) },
-              })
-
-              if (this.liveHasRail()) {
-                Row()
-                  .width(SPACE_XXS + SPACE_HAIR)
-                  .height(SPACE_XXS + SPACE_HAIR)
-                  .borderRadius(RADIUS_FULL)
-                  .backgroundColor(statusColorOf(this.liveRailKind(), this.themeId()))
-                  .margin({ left: SPACE_HAIR, top: SPACE_XS })
-                  .hitTestBehavior(HitTestMode.None)
+                // 统一精密双列半宽网格（PILL_HALF_W），单枚同样保持半宽，绝不撑满整行或居中偏移
+                .width(PILL_HALF_W)
+                .margin({
+                  top: GAP_PILL,
+                  bottom: GAP_PILL,
+                  right: (i % 2 === 1) ? 0 : GAP_PILL * 2,
+                })
+                .clip(true)
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                .onClick(() => {
+                  // 点 pill **弹浮层**（对齐 web），再点同枚 = 关闭；先等详情取回再打开。
+                  const opening: boolean = this.popIdx !== i;
+                  this.popReqGen++;
+                  const myGen: number = this.popReqGen;
+                  if (!opening) {
+                    this.popIdx = -1;
+                    return;
+                  }
+                  this.onNeedDetail(this.iteration, t.name, t.iteration);
+                  this.onEnsureToolDetailAsync(this.iteration, t.name, t.iteration)
+                    .catch((): void => {
+                    })
+                    .then((): void => {
+                      if (this.popReqGen !== myGen) {
+                        return;
+                      }
+                      this.popIdx = i;
+                      this.myPopToken = `lt#${this.turnID}#${this.iteration}#${i}#${myGen}`;
+                      this.activeToolPop = this.myPopToken;
+                    });
+                })
+                .bindPopup(this.popIdx === i, {
+                  builder: this.ToolPopBody,
+                  placement: Placement.Bottom,
+                  enableArrow: false,
+                  mask: false,
+                  // 浮层三件套走设计系统口径（C4 续）：面 = `surface.overlay`；圆角 = 语义档；柔影 = token。
+                  popupColor: surfaceFillOf(this.pal(), 'surface.overlay'),
+                  radius: RADIUS_CARD,
+                  shadow: { radius: shadowRadiusOf(this.pal(), 'overlay'), color: elevationColorOf(this.pal(), ELEV_OVERLAY), offsetX: 0, offsetY: 0 },
+                  width: POPOVER_W_OVERFLOW,
+                  onWillDismiss: (action: DismissPopupAction) => {
+                    this.popIdx = -1;
+                  },
+                })
+                .gesture(LongPressGesture().onAction(() => {
+                  this.onToolLongPress(t.name);
+                }))
+                }
+              }, (t: ToolProgress, i: number) => `lt-${i}#${t.name}#${t.call_id !== undefined ? t.call_id : ''}`
+                + `#${t.status !== undefined ? t.status : ''}#${t.gen_chars !== undefined ? t.gen_chars : 0}#${this.shownGenChars(t) !== undefined ? this.shownGenChars(t) : 0}#${this.genRollTick}`)
+              if (this.badgeN() > 0) {
+                this.OverflowBadge()
               }
             }
             .width('100%')

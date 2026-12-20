@@ -27,7 +27,7 @@ import {
   STROKE_HAIRLINE, SURFACE_CARD, colorOf, hairlineOf, surfaceFillOf, typeOf,
 } from '../core/design';
 import {
-  GENUI_OPEN_LABEL, SHARE_BUSY, SHARE_DONE, SHARE_ERR, SHARE_IDLE, shareLabelOf,
+  GENUI_OPEN_LABEL, SHARE_BUSY, SHARE_DONE, SHARE_ERR, SHARE_IDLE, genuiPanelKey, shareLabelOf,
 } from '../core/genui';
 import { animBase } from './anim';
 import { WebSurface } from './WebSurface';
@@ -121,6 +121,10 @@ export struct GenuiPanelCard {
   @State private inlineUrl: string = '';
   /** 正在建分享（首帧/重建时短促；文案走 `GENUI_PREPARING_LABEL`）。 */
   @State private preparing: boolean = false;
+  /** 组件在挂标志：卸载后异步回包不得写状态或泄漏内联名额。 */
+  private alive: boolean = false;
+  /** 当前 `inlineUrl` 对应的源码键，复用组件换源码时可及时重建。 */
+  private inlineCodeKey: string = '';
 
   /**
    * 组件挂载即**自动**准备面板（不点也展示）。
@@ -128,6 +132,7 @@ export struct GenuiPanelCard {
    *    页面按 `genuiPanelKey(code)` 缓存 ⇒ 反复挂载只建一次分享。
    */
   aboutToAppear(): void {
+    this.alive = true;
     this.ensureInline();
   }
 
@@ -153,6 +158,16 @@ export struct GenuiPanelCard {
   }
 
   private ensureInline(): void {
+    if (!this.alive) {
+      return;
+    }
+    const wantKey: string = this.code.length > 0 ? genuiPanelKey(this.code) : '';
+    if (this.inlineUrl.length > 0 && wantKey.length > 0 && this.inlineCodeKey !== wantKey) {
+      // 复用节点换了新面板源码：归还旧名额并重新建链
+      this.inlineUrl = '';
+      this.inlineCodeKey = '';
+      genuiInlineMounted = genuiInlineMounted > 0 ? genuiInlineMounted - 1 : 0;
+    }
     if (this.live || this.inlineUrl.length > 0 || this.preparing) {
       return;
     }
@@ -166,9 +181,13 @@ export struct GenuiPanelCard {
     this.preparing = true;
     this.requestUrl().then((url: string) => {
       this.preparing = false;
+      if (!this.alive) {
+        return;
+      }
       // 失败（空串）⇒ 保持紧凑卡片，用户仍可点「打开面板」重试（可见失败，不静默）。
-      if (url.length > 0) {
+      if (url.length > 0 && genuiPanelKey(this.code) === wantKey) {
         this.inlineUrl = url;
+        this.inlineCodeKey = wantKey;
         genuiInlineMounted++;
       }
     }).catch(() => {
@@ -178,6 +197,7 @@ export struct GenuiPanelCard {
 
   /** 卸载时归还内联名额（列表回收/切会话）。 */
   aboutToDisappear(): void {
+    this.alive = false;
     if (this.inlineUrl.length > 0) {
       genuiInlineMounted = genuiInlineMounted > 0 ? genuiInlineMounted - 1 : 0;
     }
@@ -290,8 +310,9 @@ export struct GenuiPanelCard {
       }
       // ⛔ 用户 2026-11-18：「希望无论什么时候 display_html 都渲染 inline 面板」。
       //   建链成功说明 URL 可用 ⇒ 紧凑卡就地切成内联（不必再点一次「打开面板」）。
-      if (this.inlineUrl.length === 0 && genuiInlineMounted < GENUI_INLINE_MAX) {
+      if (this.alive && this.inlineUrl.length === 0 && genuiInlineMounted < GENUI_INLINE_MAX) {
         this.inlineUrl = url;
+        this.inlineCodeKey = genuiPanelKey(this.code);
         genuiInlineMounted++;
       }
       this.shareState = SHARE_DONE;

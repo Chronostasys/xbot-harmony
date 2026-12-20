@@ -17,11 +17,11 @@
  *   · 外层 `px-1` + `.virt-row py-1.5` ⇒ 水平 4 / 垂直 6。
  */
 import { Palette, paletteOf } from '../core/theme';
-import { BUBBLE } from '../core/bubble';
+import { BUBBLE, withAlpha } from '../core/bubble';
 import { UserBubbleFace, userBubbleFace } from '../core/bubbleview';
 // 普通用户消息走**与助手同一条** markdown 渲染（web `UserMessage.tsx:4-5`）⇒ 复用同一组件。
 import { MarkdownView } from './MarkdownView';
-import { GAP_ROW_Y, INSET_BUBBLE_X, INSET_BUBBLE_Y, RADIUS_BUBBLE, typeOf } from '../core/design';
+import { GAP_ROW_Y, INSET_BUBBLE_X, INSET_BUBBLE_Y, RADIUS_BUBBLE, STROKE_HAIRLINE, typeOf } from '../core/design';
 import { annotatedMessagePlainText } from '../core/annotations';
 import { MdBlock, MdBlockKind, parseMarkdownCached } from '../core/markdown';
 import { tNotification, t as i18nT } from '../core/i18n';
@@ -164,6 +164,7 @@ export struct UserBubbleView {
           // 底色**唯一来源**：主题 accent @15%（映射表 `core/bubble.ets` / web `bg-accent/15`）。
           // ⛔ 不再叠渐变：web 气泡没有渐变，叠加会变成 web 之外的第二种底色。
           .backgroundColor(this.face().bg)
+          .border({ width: STROKE_HAIRLINE, color: withAlpha(this.pal().accent, 0.22) })
           // 四角 16 = 语义令牌 `RADIUS_BUBBLE`（等值）；右下角单独收小 —— 原 `BUBBLE.userRadiusBR`=2，
           // 令牌 `RADIUS_BUBBLE_TAIL`=4 **值不等** ⇒ 保留原值，见交付的"待裁决"清单。
           .borderRadius({
@@ -216,6 +217,7 @@ export struct UserBubbleView {
             top: INSET_BUBBLE_Y, bottom: INSET_BUBBLE_Y,
           })
           .backgroundColor(this.face().bg)
+          .border({ width: STROKE_HAIRLINE, color: withAlpha(this.pal().accent, 0.22) })
           .borderRadius({
             topLeft: RADIUS_BUBBLE, topRight: RADIUS_BUBBLE,
             bottomLeft: RADIUS_BUBBLE, bottomRight: BUBBLE.userRadiusBR,

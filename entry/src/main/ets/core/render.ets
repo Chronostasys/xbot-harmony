@@ -58,7 +58,8 @@ export const EMPTY_BLOCKS: HistoryIteration[] = [];
  */
 export function syncRowBlocks(row: ChatRow, live: boolean, turnID: number): void {
   if (live) {
-    syncIterBlocks(row, row.completedBlocks, NO_COMPACTIONS, turnID);
+    // ⛔ 实时压缩点（causal live compactions）：进行中 turn 的已完成迭代间同样内联渲染压缩胶囊。
+    syncIterBlocks(row, row.completedBlocks, row.compactions, turnID);
   } else {
     syncIterBlocks(row, completedBlocks(row), row.compactions, turnID);
   }

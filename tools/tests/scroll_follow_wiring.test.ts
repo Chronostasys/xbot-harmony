@@ -72,6 +72,19 @@ ok(`仍消费 markUserScrollFrame(（${markUser} ≥ 1）`, markUser >= 1);
 ok(`仍消费 nextFollowBottom(（${nextFb} ≥ 1）`, nextFb >= 1);
 ok(`仍用 isUserScrollSource(source) 判定用户帧（${isUserSrc} ≥ 1）`, isUserSrc >= 1);
 
+// ── ⑤ 回前台不抢视角：onAppResumed / onPageShow 绝不得强行覆盖 followBottom = true ──
+const appResumedIdx: number = idxSrc.indexOf('private onAppResumed()');
+const pageShowIdx: number = idxSrc.indexOf('onPageShow(): void');
+const pageShowEnd: number = idxSrc.indexOf('private overlayState()', pageShowIdx);
+const appResumedBody: string = appResumedIdx >= 0 && pageShowIdx > appResumedIdx
+  ? idxSrc.slice(appResumedIdx, pageShowIdx) : '';
+const pageShowBody: string = pageShowIdx >= 0 && pageShowEnd > pageShowIdx
+  ? idxSrc.slice(pageShowIdx, pageShowEnd) : '';
+ok('onAppResumed 不强行置 followBottom = true（保留用户上翻视角）',
+  appResumedBody.length > 0 && appResumedBody.indexOf('this.followBottom = true') < 0);
+ok('onPageShow 不强行置 followBottom = true（保留用户上翻视角）',
+  pageShowBody.length > 0 && pageShowBody.indexOf('this.followBottom = true') < 0);
+
 // ── 零扫描判红：链接线调用点合计必须 > 0（扫描器与真源脱节 ⇒ 红）──────────────────
 ok('零扫描判红：滚动跟随接线调用点合计 > 0',
   markUser + recordSrc + gate + recheck + nextFb + isUserSrc > 0);

@@ -31,7 +31,7 @@ import { Effects, effectsOf, Palette, paletteOf, shadowRadiusOf } from '../core/
 import { SP_1 } from '../core/tokens';
 import { withAlpha } from '../core/bubble';
 import {
-  ELEV_OVERLAY, RADIUS_CHIP, HIT_TARGET_MIN, SPACE_XS, SPACE_XL,
+  ELEV_OVERLAY, RADIUS_CHIP, RADIUS_FULL, HIT_TARGET_MIN, SPACE_XS, SPACE_XL,
   colorOf, elevationColorOf, surfaceFillOf,
 } from '../core/design';
 import { fs, lh, fw } from './SettingsRows';
@@ -58,22 +58,11 @@ const ICON: number = 16;
 const PANEL_W: number = 320;
 /** 面板最大高度（web `max-h-[60vh]`；屏 ≈949vp ⇒ 收敛到 420，不遮满屏）。 */
 const PANEL_MAX_H: number = 420;
-/** 按钮常态不透明度（web `opacity-40`；展开/激活时回到 1）。 */
+/** 按钮常态不透明度（静息低存在感，避免压住右侧消息/工具胶囊）。 */
 const BTN_IDLE_ALPHA: number = 0.4;
 /** accent 底纹不透明度（web `bg-accent/10`）—— 展开态与按压态共用同一档底纹。 */
-const ACCENT_TINT: number = 0.1;
-/**
- * 按钮静息底纹不透明度（web `bg-bg-secondary/80`）。
- *
- * ⛔ **本按钮刻意没有边框**（web `MessageUserNav.tsx:157` 有 `border border-border/50`）——
- *    真机像素取证（深色主题 1320×2848，密度 3.0）：
- *      · 背景亮度 11 ／ 底纹亮度 12（Δ1，**肉眼不可见**）；
- *      · 描边亮度 16~17（Δ5~6）——**"突兀的方框"100% 来自这条 1px 描边**（比底纹强 5 倍）。
- *    ⇒ 去掉描边即根除"遗留的 box"观感；底纹（Δ1）与 `backdropBlur` 保留，只为在内容
- *     滚到按钮底下时保住图标的可读性（web 用同一层磨砂，去掉反而会与滚动内容打架）。
- *    强调全部收敛到**瞬时态**：`open` / `pressed` ⇒ accent 底纹 + 满不透明度（见 build）。
- */
-const BTN_BG_ALPHA: number = 0.8;
+const ACCENT_TINT: number = 0.10;
+const BTN_BG_ALPHA: number = 0.80;
 /** 面板内边距（web `p-1.5` = 6px）。⚠️ 报备：无 6 档。 */
 const PANEL_PAD: number = 6;
 /** 条目纵向内边距（web `py-1.5` = 6）。⚠️ 报备：无 6 档（横向走 `SPACE_XS`，缩进走 `SPACE_XL`）。 */
@@ -106,6 +95,8 @@ class NavRow {
   dbId: number = 0;
   turnId: number = 0;
   unloaded: boolean = false;
+  /** 若该条目已在当前窗口内加载，记录其本地 `NavAnchor.seq`（1-based；未加载为 0），供 `applyActive()` O(n)/O(1) 高亮映射。 */
+  localSeq: number = 0;
 }
 
 /**
@@ -256,74 +247,241 @@ export struct MessageNav {
    */
   @State rows: NavRow[] = [];
   /**
-   * 当前高亮行的下标（`activeSeq - 1`；-1 = 无）。
-   * 仅供快路径 `applyActive()` O(1) 翻转用 —— 见 `syncRows` 的性能注释。
+   * 当前高亮行的下标（`-1` = 无）。
+   * 仅供快路径 `applyActive()` 就地翻转高亮用 —— 见 `syncRows` 的性能注释。
    */
   private activeIdx: number = -1;
+  /** 最近一次合并完成的大纲+锚点结构签名（供 `sameStructure()` O(1) 判定，避免大纲存在时每帧重建 rows）。 */
+  private lastMergeSig: string = '';
   /** 面板滚动器（展开时把 active 条目滚到中间 —— web `:129-136`）。 */
   private panelScroller: Scroller = new Scroller();
+  /** 面板展开后用户是否已手动滚动过（手动滚动后停止自动居中重试，绝不与手指对抗）。 */
+  private panelUserScrolled: boolean = false;
+  /** 面板展开自动聚焦的跨 vsync 定时器句柄（关闭/手动滚动时统一取消）。 */
+  private panelScrollTimers: number[] = [];
 
   aboutToAppear(): void {
     // @Prop 初值不触发 @Watch ⇒ 首帧手动同步一次（否则首次打开面板为空）。
     this.syncRows();
   }
 
+  private computeMergeSig(): string {
+    const oLen: number = this.outlineTurns.length;
+    const aLen: number = this.anchors.length;
+    const oFirst: number = oLen > 0 ? (this.outlineTurns[0].db_id ?? this.outlineTurns[0].id ?? 0) : 0;
+    const oLast: number = oLen > 0 ? (this.outlineTurns[oLen - 1].db_id ?? this.outlineTurns[oLen - 1].id ?? 0) : 0;
+    const aFirst: NavAnchor | undefined = aLen > 0 ? this.anchors[0] : undefined;
+    const aLast: NavAnchor | undefined = aLen > 0 ? this.anchors[aLen - 1] : undefined;
+    const afKey: string = aFirst !== undefined
+      ? `${aFirst.rowIndex}:${aFirst.turnID ?? 0}:${aFirst.dbID ?? 0}:${aFirst.userText.length}` : '-';
+    const alKey: string = aLast !== undefined
+      ? `${aLast.rowIndex}:${aLast.turnID ?? 0}:${aLast.dbID ?? 0}:${aLast.userText.length}` : '-';
+    return `${oLen}|${oFirst}|${oLast}|${aLen}|${afKey}|${alKey}`;
+  }
+
   /**
-   * 由 `anchors` + `activeSeq` 同步 `rows`（**就地更新**：按位复用同一 `NavRow` 实例，
-   * 只改字段 ⇒ @ObjectLink 观测到属性变更、ForEach key 不变）。
-   *
-   * ⛔ 不得每次都 `new NavRow()`：对象恒等变 ⇒ @ObjectLink 重绑 + 丢失"就地更新"语义。
+   * 由 `anchors` + `outlineTurns` + `activeSeq` 同步 `rows`（对齐 web `MessageUserNav.tsx:290-346`）：
+   *   - 有远端大纲时：以 `outlineTurns` 为权威时间线，按 `db_id` / `turn_id` 精确对齐当前窗口内已加载的
+   *     本地锚点（无论当前窗口位于开头、中间还是末尾），未加载回合（更早或更新）标记 `unloaded=true`
+   *     供 `around_id`/`around_turn_id` 随机跳转；仅在末尾追加真正更新的实时/乐观锚点。
+   *   - 无远端大纲时：直接使用本地 `anchors`。
    */
   private syncRows(): void {
-    // ⛔ **快路径（性能）**：`anchors` 结构没变（身份/文本逐位相同）⇒ **只翻高亮**，
-    //    绝不重赋 `this.rows`。滚动期页面每帧都会传新的 `anchors`/`activeSeq`
-    //    （@Prop 触发本 @Watch）；若每次都重建数组，`ForEach` 会被迫对全部 n 项重跑 key 函数
-    //    （n = 锚点数 = 用户消息数）。实际只有"那一两个" `active` 会变 ⇒ 就地改字段
-    //    （`@ObjectLink` 通知子组件）即可，不必惊动列表本身。
-    //    代价：`sameStructure()` 仍是 O(n) 比较（无版本号可依赖，只能逐位比），但省掉了
-    //    **O(n) 数组重建 + `ForEach` 全量重跑**（离线微基准：n=800 锚点时 0.49ms → 0.026ms）。
     if (this.sameStructure()) {
       this.applyActive();
       return;
     }
     const list: NavRow[] = [];
-    // 若远端大纲比本地已加载锚点多，把更早的未加载回合放在前面供随机跳转
-    const extraCount: number = this.outlineTurns.length > this.anchors.length
-      ? this.outlineTurns.length - this.anchors.length : 0;
-    for (let i = 0; i < extraCount; i++) {
-      const ot: HistoryTurnOutline = this.outlineTurns[i];
-      const r: NavRow = new NavRow();
-      r.rowIndex = -(i + 1);
-      r.seq = i + 1;
-      r.seqText = seqLabel(i + 1);
-      r.userText = ot.user_text ?? ot.preview ?? '';
-      r.assistantText = ot.assistant_text ?? '';
-      r.active = false;
-      r.dbId = ot.db_id ?? ot.id ?? 0;
-      r.turnId = ot.turn_id ?? 0;
-      r.unloaded = true;
-      list.push(r);
-    }
-    for (let i = 0; i < this.anchors.length; i++) {
-      const a: NavAnchor = this.anchors[i];
-      const seqNum: number = extraCount + a.seq;
-      const r: NavRow = new NavRow();
-      r.rowIndex = a.rowIndex;
-      r.seq = seqNum;
-      r.seqText = seqLabel(seqNum);
-      r.userText = a.userText;
-      r.assistantText = a.assistantText;
-      r.active = a.seq === this.activeSeq;
-      list.push(r);
+    let nextActiveIdx: number = -1;
+    if (this.outlineTurns.length > 0) {
+      const loadedByTurnId: Map<number, NavAnchor> = new Map<number, NavAnchor>();
+      const loadedByDbId: Map<number, NavAnchor> = new Map<number, NavAnchor>();
+      for (let i = 0; i < this.anchors.length; i++) {
+        const a: NavAnchor = this.anchors[i];
+        const tid: number = a.turnID ?? 0;
+        const did: number = a.dbID ?? 0;
+        if (tid > 0) {
+          loadedByTurnId.set(tid, a);
+        }
+        if (did > 0) {
+          loadedByDbId.set(did, a);
+        }
+      }
+      const seenTurnIds: Set<number> = new Set<number>();
+      const seenDbIds: Set<number> = new Set<number>();
+      const seenLocalSeqs: Set<number> = new Set<number>();
+      let maxRemoteTurnId: number = 0;
+      let maxRemoteDbId: number = 0;
+      let maxSeq: number = 0;
+      for (let i = 0; i < this.outlineTurns.length; i++) {
+        const ot: HistoryTurnOutline = this.outlineTurns[i];
+        const otDbId: number = ot.db_id ?? ot.id ?? 0;
+        const otTurnId: number = ot.turn_id ?? 0;
+        if (otTurnId > 0) {
+          seenTurnIds.add(otTurnId);
+          if (otTurnId > maxRemoteTurnId) {
+            maxRemoteTurnId = otTurnId;
+          }
+        }
+        if (otDbId > 0) {
+          seenDbIds.add(otDbId);
+          if (otDbId > maxRemoteDbId) {
+            maxRemoteDbId = otDbId;
+          }
+        }
+        const hitByDb: NavAnchor | undefined = otDbId > 0 ? loadedByDbId.get(otDbId) : undefined;
+        const rawHitByTurn: NavAnchor | undefined = otTurnId > 0 ? loadedByTurnId.get(otTurnId) : undefined;
+        const hitByTurn: NavAnchor | undefined = (rawHitByTurn !== undefined
+          && ((rawHitByTurn.dbID ?? 0) === 0 || otDbId === 0 || (rawHitByTurn.dbID ?? 0) === otDbId))
+          ? rawHitByTurn : undefined;
+        const hit: NavAnchor | undefined = hitByDb !== undefined ? hitByDb : hitByTurn;
+        const seqNum: number = (ot.seq !== undefined && ot.seq > 0) ? ot.seq : (i + 1);
+        if (seqNum > maxSeq) {
+          maxSeq = seqNum;
+        }
+        const otUser: string = ot.user_text ?? ot.preview ?? '';
+        const otAsst: string = ot.assistant_text ?? '';
+        const r: NavRow = new NavRow();
+        r.seq = seqNum;
+        r.seqText = seqLabel(seqNum);
+        r.dbId = otDbId;
+        r.turnId = otTurnId;
+        if (hit !== undefined) {
+          const firstClaim: boolean = !seenLocalSeqs.has(hit.seq);
+          r.rowIndex = hit.rowIndex;
+          r.unloaded = false;
+          r.userText = otUser.length > 0 ? otUser : hit.userText;
+          r.assistantText = otAsst.length > 0 ? otAsst : hit.assistantText;
+          r.localSeq = firstClaim ? hit.seq : 0;
+          r.active = firstClaim && hit.seq === this.activeSeq;
+          seenLocalSeqs.add(hit.seq);
+          if (r.active) {
+            nextActiveIdx = list.length;
+          }
+        } else {
+          r.rowIndex = -(i + 1);
+          r.unloaded = true;
+          r.userText = otUser;
+          r.assistantText = otAsst;
+          r.localSeq = 0;
+          r.active = false;
+        }
+        list.push(r);
+      }
+      // 仅追加真正晚于远端大纲尾部的实时/乐观本地回合（绝不把跳转窗口里的旧回合重复拼到末尾）
+      for (let i = 0; i < this.anchors.length; i++) {
+        const a: NavAnchor = this.anchors[i];
+        if (seenLocalSeqs.has(a.seq)) {
+          continue;
+        }
+        const aTurn: number = a.turnID ?? 0;
+        const aDb: number = a.dbID ?? 0;
+        if (aTurn > 0 && seenTurnIds.has(aTurn)) {
+          continue;
+        }
+        if (aDb > 0 && seenDbIds.has(aDb)) {
+          continue;
+        }
+        const isNewerStructured: boolean = aTurn > 0 && maxRemoteTurnId > 0 && aTurn > maxRemoteTurnId;
+        const isNewerByDb: boolean = aDb > 0 && maxRemoteDbId > 0 && aDb > maxRemoteDbId;
+        const isOptimisticLive: boolean = aTurn === 0 && aDb === 0;
+        if (!isNewerStructured && !isNewerByDb && !isOptimisticLive) {
+          continue;
+        }
+        maxSeq += 1;
+        const r: NavRow = new NavRow();
+        r.rowIndex = a.rowIndex;
+        r.seq = maxSeq;
+        r.seqText = seqLabel(maxSeq);
+        r.userText = a.userText;
+        r.assistantText = a.assistantText;
+        r.dbId = aDb;
+        r.turnId = aTurn;
+        r.unloaded = false;
+        r.localSeq = a.seq;
+        r.active = a.seq === this.activeSeq;
+        if (r.active) {
+          nextActiveIdx = list.length;
+        }
+        list.push(r);
+      }
+    } else {
+      for (let i = 0; i < this.anchors.length; i++) {
+        const a: NavAnchor = this.anchors[i];
+        const r: NavRow = new NavRow();
+        r.rowIndex = a.rowIndex;
+        r.seq = a.seq;
+        r.seqText = seqLabel(a.seq);
+        r.userText = a.userText;
+        r.assistantText = a.assistantText;
+        r.dbId = a.dbID ?? 0;
+        r.turnId = a.turnID ?? 0;
+        r.unloaded = false;
+        r.localSeq = a.seq;
+        r.active = a.seq === this.activeSeq;
+        if (r.active) {
+          nextActiveIdx = list.length;
+        }
+        list.push(r);
+      }
     }
     const prevLen: number = this.rows.length;
+    const prevActiveIdx: number = this.activeIdx;
     this.rows = list;
-    this.activeIdx = this.activeSeq > 0 ? extraCount + this.activeSeq - 1 : -1;
-    // 若面板正打开且远端大纲刚异步回填（在顶部插入了更早回合），重新锚定到当前/最新项，
-    // 防止视角停在最上方（第 1 条最早消息）。
-    if (this.open && list.length !== prevLen) {
+    this.activeIdx = nextActiveIdx;
+    this.lastMergeSig = this.computeMergeSig();
+    // 若面板正打开且远端大纲回填或激活项变化，且用户尚未手动滚动，自动聚焦到当前可见条目
+    if (this.open && !this.panelUserScrolled && (list.length !== prevLen || prevActiveIdx !== nextActiveIdx)) {
       this.scrollPanelToTarget(false);
     }
+  }
+
+  private clearPanelScrollTimers(): void {
+    for (let i = 0; i < this.panelScrollTimers.length; i++) {
+      clearTimeout(this.panelScrollTimers[i]);
+    }
+    this.panelScrollTimers = [];
+  }
+
+  private targetPanelIndex(): number {
+    const headerOffset: number = this.outlineHasMore ? 1 : 0;
+    const maxIdx: number = this.rows.length - 1 + headerOffset;
+    if (maxIdx < 0) {
+      return 0;
+    }
+    let idx: number = this.activeIdx;
+    if (idx < 0 && this.activeSeq > 0) {
+      for (let i = 0; i < this.rows.length; i++) {
+        if (this.rows[i].localSeq === this.activeSeq) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    // 兜底：若当前视口落在比已拉大纲更早/更晚的位置，按 turnId 选大纲里最近条目，确保聚焦不跑飞
+    if (idx < 0 && this.anchors.length > 0 && this.rows.length > 0) {
+      const aIdx: number = this.activeSeq > 0
+        ? Math.min(this.anchors.length - 1, this.activeSeq - 1) : 0;
+      const targetTurn: number = this.anchors[aIdx].turnID ?? 0;
+      if (targetTurn > 0) {
+        let bestI: number = -1;
+        let bestDist: number = 0x7fffffff;
+        for (let i = 0; i < this.rows.length; i++) {
+          if (this.rows[i].turnId > 0) {
+            const d: number = Math.abs(this.rows[i].turnId - targetTurn);
+            if (d < bestDist) {
+              bestDist = d;
+              bestI = i;
+            }
+          }
+        }
+        if (bestI >= 0) {
+          idx = bestI;
+        }
+      }
+    }
+    const rawIdx: number = idx >= 0 ? idx + headerOffset : maxIdx;
+    return Math.min(maxIdx, Math.max(0, rawIdx));
   }
 
   private scrollPanelToTarget(smooth: boolean): void {
@@ -332,27 +490,35 @@ export struct MessageNav {
     if (maxIdx < 0) {
       return;
     }
-    const rawIdx: number = this.activeIdx >= 0
-      ? this.activeIdx + headerOffset
-      : (this.activeSeq > 0 ? this.activeSeq - 1 + headerOffset : maxIdx);
-    const targetIdx: number = Math.min(maxIdx, Math.max(0, rawIdx));
+    this.clearPanelScrollTimers();
+    const targetIdx: number = this.targetPanelIndex();
     const align: ScrollAlign = targetIdx >= maxIdx ? ScrollAlign.END : ScrollAlign.CENTER;
-    setTimeout(() => {
-      if (!this.open) {
-        return;
-      }
-      try {
-        this.panelScroller.scrollToIndex(targetIdx, smooth, align);
-      } catch {
-        // popup 已关闭或 scroller 未绑定时忽略
-      }
-    }, 32);
+    const retries: number[] = [0, 32, 96, 180];
+    for (let i = 0; i < retries.length; i++) {
+      const id: number = setTimeout(() => {
+        if (!this.open || this.panelUserScrolled) {
+          return;
+        }
+        try {
+          const curMax: number = this.rows.length - 1 + (this.outlineHasMore ? 1 : 0);
+          const curTarget: number = this.targetPanelIndex();
+          const curAlign: ScrollAlign = curTarget >= curMax ? ScrollAlign.END : ScrollAlign.CENTER;
+          this.panelScroller.scrollToIndex(curTarget, smooth, curAlign);
+        } catch {
+          // popup 已关闭或 scroller 未绑定时忽略
+        }
+      }, retries[i]);
+      this.panelScrollTimers.push(id);
+    }
   }
 
-  /** `anchors` 与现有 `rows` 是否**结构一致**（同长 + 逐位 rowIndex/seq/文本相同）。 */
+  /** `anchors` + `outlineTurns` 与现有 `rows` 是否**结构一致**（一致时走 `applyActive()` 就地翻高亮）。 */
   private sameStructure(): boolean {
-    if (this.outlineTurns.length > this.anchors.length) {
+    if (this.rows.length === 0 && (this.anchors.length > 0 || this.outlineTurns.length > 0)) {
       return false;
+    }
+    if (this.outlineTurns.length > 0) {
+      return this.lastMergeSig.length > 0 && this.lastMergeSig === this.computeMergeSig();
     }
     if (this.anchors.length !== this.rows.length) {
       return false;
@@ -369,12 +535,25 @@ export struct MessageNav {
   }
 
   /**
-   * 只更新"当前高亮"（**O(1)**）：`rows[i].seq === i + 1`（`buildAnchors` 保序、1-based）
-   * ⇒ `activeSeq` 对应下标恒为 `activeSeq - 1`，无需扫全表。改 `NavRow.active`（`@Observed`）
-   * 即通知对应 `NavItemView`（`@ObjectLink`）重渲染 —— **不重赋 `rows`、不换 key**。
+   * 只更新"当前高亮"（就地改 `NavRow.active` ⇒ `@ObjectLink` 精准通知，不重赋 `rows`、不换 key）。
    */
   private applyActive(): void {
-    const next: number = this.activeSeq - 1;
+    let next: number = -1;
+    if (this.activeSeq > 0) {
+      if (this.outlineTurns.length === 0) {
+        const candidate: number = this.activeSeq - 1;
+        if (candidate >= 0 && candidate < this.rows.length) {
+          next = candidate;
+        }
+      } else {
+        for (let i = 0; i < this.rows.length; i++) {
+          if (this.rows[i].localSeq === this.activeSeq) {
+            next = i;
+            break;
+          }
+        }
+      }
+    }
     if (next === this.activeIdx) {
       return;
     }
@@ -396,8 +575,8 @@ export struct MessageNav {
   }
 
   build() {
-    // ⛔ 唯一显示判据（web `:138`）：< 2 个锚点 ⇒ 不产出任何节点（无占位、无空行）。
-    if (shouldShowNav(this.anchors.length)) {
+    // ⛔ 唯一显示判据（web `:138`）：全会话 < 2 个锚点 ⇒ 不产出任何节点（跳转窗口仅 1 条时仍保留目录入口）。
+    if (shouldShowNav(Math.max(this.anchors.length, this.outlineTurns.length))) {
       // ⛔ 命中区 44×44（视觉仍 32）：真机实测 `responseRegion` 负偏移外扩**无效**（见 `AGENTS.md` GOTCHAS）
       //    ⇒ 用**真实 44×44 外层布局盒**包裹 32 视觉盒；`onClick`/`bindPopup`/静息不透明度落在**外层盒**
       //    （热区 = 布局盒本身）。图标视觉尺寸不变（仍 `ICON`=16，盒内居中）。
@@ -411,16 +590,17 @@ export struct MessageNav {
         }
         .width(BTN)
         .height(BTN)
-        // web `flex items-center justify-center` ⇒ Stack 用 alignContent（Stack 无 justifyContent）
         .alignContent(Alignment.Center)
-        .borderRadius(RADIUS_CHIP)                 // web `rounded-md` = 6
-        // ⛔ **无边框**（web `:157` 有 `border-border/50`，此处刻意去掉）：真机像素取证证明
-        //    方框观感 100% 来自那条 1px 描边（描边 Δ5~6 vs 底纹 Δ1）—— 消息流是"无边框 +
-        //    背景层次"的语言，这个控件必须同语言（用户口令：极简 / 苹果感）。详见常量注释。
+        .borderRadius(RADIUS_FULL)
         .backgroundColor(this.open
-          ? withAlpha(this.pal().accent, ACCENT_TINT)          // web `bg-accent/10`
-          : withAlpha(this.pal().surface, BTN_BG_ALPHA))        // web `bg-bg-secondary/80`
-        .backdropBlur(this.eff().glassBlur)                    // web `backdrop-blur`（内容滚到按钮底下时的可读性）
+          ? withAlpha(this.pal().accent, ACCENT_TINT)
+          : withAlpha(surfaceFillOf(this.pal(), 'surface.overlay'), BTN_BG_ALPHA))
+        .backdropBlur(this.eff().glassBlur)
+        .shadow({
+          radius: shadowRadiusOf(this.pal(), 'pill'),
+          color: elevationColorOf(this.pal(), ELEV_OVERLAY),
+          offsetX: 0, offsetY: 2,
+        })
       }
       .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
       .alignContent(Alignment.Center)
@@ -450,9 +630,17 @@ export struct MessageNav {
           return;
         }
         const nextOpen: boolean = !this.open;
+        if (nextOpen) {
+          // 先同步主列表当前视口对应的 activeSeq，再打开浮层并聚焦，确保首帧即命中对应条目
+          this.panelUserScrolled = false;
+          this.onOpenOutline();
+          this.syncRows();
+        } else {
+          this.clearPanelScrollTimers();
+        }
         this.open = nextOpen;
         if (nextOpen) {
-          this.onOpenOutline();
+          this.scrollPanelToTarget(false);
         }
       })
       .bindPopup(this.open, {
@@ -467,12 +655,16 @@ export struct MessageNav {
         width: PANEL_W,
         onWillDismiss: (action: DismissPopupAction) => {
           this.lastDismissMs = Date.now();
+          this.clearPanelScrollTimers();
           this.open = false;
           action.dismiss();
         },
         onStateChange: (e) => {
-          if (!e.isVisible && this.open) {
+          if (e.isVisible && this.open && !this.panelUserScrolled) {
+            this.scrollPanelToTarget(false);
+          } else if (!e.isVisible && this.open) {
             this.lastDismissMs = Date.now();
+            this.clearPanelScrollTimers();
             this.open = false;
           }
         },
@@ -496,7 +688,7 @@ export struct MessageNav {
           this.onSearch(v);
         })
       if (isEmptyQuery(this.query)) {
-        List({ scroller: this.panelScroller }) {
+        List({ scroller: this.panelScroller, initialIndex: this.targetPanelIndex() }) {
           if (this.outlineHasMore) {
             ListItem() {
               Row() {
@@ -510,6 +702,9 @@ export struct MessageNav {
               .alignItems(VerticalAlign.Center)
               .stateStyles({ pressed: { .opacity(0.7) } })
               .onClick(() => {
+                // 用户主动加载顶部更早目录后，不把浮层视角强行拉回 active 项
+                this.panelUserScrolled = true;
+                this.clearPanelScrollTimers();
                 this.onLoadOlderOutline();
               })
             }
@@ -540,9 +735,19 @@ export struct MessageNav {
     .constraintSize({ maxHeight: PANEL_MAX_H })   // web `max-h-[60vh]`
     .scrollBar(BarState.Auto)                     // web `overflow-y-auto`
     .padding(PANEL_PAD)                           // web `p-1.5`
+    .onWillScroll((_offset: number, _state: ScrollState, source: ScrollSource) => {
+      if (source === ScrollSource.DRAG || source === ScrollSource.FLING
+        || source === ScrollSource.OTHER_USER_INPUT
+        || source === ScrollSource.SCROLL_BAR || source === ScrollSource.SCROLL_BAR_FLING) {
+        this.panelUserScrolled = true;
+        this.clearPanelScrollTimers();
+      }
+    })
     .onAppear(() => {
-      // 展开时把当前条目滚到中间，若尚无 activeSeq 则滚到列表最底部（最新消息）。
-      this.scrollPanelToTarget(false);
+      // 展开时把当前条目滚到中间，确保打开即落在用户可视区内
+      if (!this.panelUserScrolled) {
+        this.scrollPanelToTarget(false);
+      }
     })
       } else {
         // ── 搜索结果模式：全行命中列表（core/rowsearch 纯函数产物，页面回填 hits）。──

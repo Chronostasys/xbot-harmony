@@ -853,8 +853,8 @@ export struct ToolPopoverCard {
       }
     }
     .width('100%').alignItems(HorizontalAlign.Start)
-    // ⛔ 卡片内边距：没有它内容会贴死边框（真机反馈"一点 padding 没有"）。
-    .padding(SP_3)
+    // ⛔ 卡片内边距：底部额外留白防止浮层末行输出贴边截断。
+    .padding({ left: SP_3, right: SP_3, top: SP_3, bottom: SP_3 + SP_3 })
   }
 
   build() {

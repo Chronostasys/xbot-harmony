@@ -169,13 +169,19 @@ export struct SettingsTools {
           .width('100%')
 
         Scroll() {
-          Column({ space: GAP }) {
-            ForEach(this.entries(), (e: ToolsEntry) => {
-              this.EntryRow(e)
+          Column({ space: 0 }) {
+            ForEach(this.entries(), (e: ToolsEntry, idx: number) => {
+              Column() {
+                this.EntryRow(e)
+                if (idx < this.entries().length - 1) {
+                  Divider().strokeWidth(1).color(this.pal().border)
+                }
+              }
+              .width('100%')
             }, (e: ToolsEntry) => toolsEntryKey(e))
           }
           .width('100%')
-          .padding(SP_4)
+          .padding({ left: SP_4, right: SP_4, top: SP_2, bottom: SP_2 })
           .backgroundColor(this.pal().surface)
           .borderRadius(R_XL)
           .border({ width: 1, color: this.pal().border })
@@ -183,13 +189,13 @@ export struct SettingsTools {
         .width('100%')
         .layoutWeight(1)
         .edgeEffect(EdgeEffect.Spring)
-        .scrollBar(BarState.Auto)
+        .scrollBar(BarState.Off)
         .align(Alignment.Top)
       }
     }
     .width('100%')
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Start)
-    .padding({ left: SP_5, right: SP_5, top: SP_4, bottom: SP_4 })
+    .padding({ left: SP_4, right: SP_4, top: SP_2, bottom: SP_4 })
   }
 }

@@ -13,7 +13,7 @@ import {
   normalizeWebTools,
 } from './progress_types'
 import type { HistProgress } from './progress_types'
-import type { WebIteration, WebToolProgress, ProgressSnapshot, TodoItem, GoalInfo } from './chattypes'
+import type { WebCompaction, WebIteration, WebToolProgress, ProgressSnapshot, TodoItem, GoalInfo } from './chattypes'
 import { EMPTY_PROGRESS_SNAPSHOT } from './chattypes'
 import type { IterationSnapshot, IterationTool, ToolProgress } from './progress_types'
 
@@ -76,6 +76,29 @@ export function normalizeWebIteration(raw: unknown): WebIteration | null {
     // 归一化产物形状稳定 ⇒ 幂等比较/引用复用不会因「有的迭代带该键、有的不带」抖动。
     toolsFolded: r.tools_folded === true,
   }
+}
+
+/** Coerce raw history/progress compactions into WebCompaction[]（逐字对齐 web `agent/normalize.ts`）. */
+export function normalizeWebCompactions(raw: unknown): WebCompaction[] {
+  if (!Array.isArray(raw)) return []
+  const out: WebCompaction[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const c = item as Record<string, unknown>
+    if (typeof c.after_iteration !== 'number' || !Number.isFinite(c.after_iteration)) continue
+    let ts: string | undefined = undefined
+    if (typeof c.timestamp === 'string' && c.timestamp.length > 0) {
+      ts = c.timestamp
+    } else if (typeof c.timestamp === 'number' && Number.isFinite(c.timestamp) && c.timestamp > 0) {
+      ts = new Date(c.timestamp < 1e12 ? c.timestamp * 1000 : c.timestamp).toISOString()
+    }
+    out.push({
+      afterIteration: c.after_iteration,
+      content: typeof c.content === 'string' ? c.content : undefined,
+      timestamp: ts,
+    })
+  }
+  return out
 }
 
 /** Parse a `detail`/`progress_history` JSON string into WebIteration[]. */
@@ -164,7 +187,8 @@ export function historyProgressToLive(p: HistProgress | null): ProgressSnapshot 
     // Even for done/idle sessions, restore todos so they survive session switch.
     const todos = (p?.todos ?? []) as TodoItem[]
     const goal = (p?.goal ?? null) as GoalInfo | null
-    return { ...EMPTY_PROGRESS_SNAPSHOT, todos, goal }
+    const compactions = normalizeWebCompactions(p?.compactions)
+    return { ...EMPTY_PROGRESS_SNAPSHOT, todos, goal, compactions }
   }
   const active = normalizeWebTools(p.active_tools)
   let completed = normalizeWebTools(p.completed_tools)
@@ -250,6 +274,7 @@ export function historyProgressToLive(p: HistProgress | null): ProgressSnapshot 
     activeTools: active,
     completedTools: completed,
     iterationHistory: iterHistory,
+    compactions: normalizeWebCompactions(p.compactions),
     streamingTools: [],
     genuiContent: '',
     lastIter: 0, // 0 = uninitialized; iterations are 1-based

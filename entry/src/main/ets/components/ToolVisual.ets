@@ -24,18 +24,20 @@
  *    排队态的符号缩放呼吸是批次22 已定稿的**纯附加**，本波不动（要动先问）。
  */
 import {
-  ICON_SM, INSET_CHIP_X, INSET_CHIP_Y, INSET_PILL_X, INSET_PILL_Y, MARKER_GLYPH, MARKER_GLYPH_DASHED,
+  INSET_CHIP_X, INSET_CHIP_Y, INSET_PILL_X, INSET_PILL_Y, MARKER_GLYPH, MARKER_GLYPH_DASHED,
   MARKER_SPINNER, RADIUS_CHIP, RADIUS_PILL, SPACE_HAIR, SPACE_XXS, STROKE_HAIRLINE, TYPE_CHIP,
-  colorOf, insetHairlineOf, surfaceFillOf, typeOf,
+  colorOf, specularRimOf, typeOf,
 } from '../core/design';
+import { withAlpha } from '../core/bubble';
 import { ST_DONE, ST_ERROR } from '../core/toolstatus';
 import { AnsiSpan, ansiBgOf, ansiFgOf } from '../core/ansi';
 import { paletteOf } from '../core/theme';
+import { FileLangMeta, extractToolFilePath, getFileLangMeta, shortFileParamForPill } from '../core/filelang';
 import {
   PILL_MARKER_SLOT, PILL_LIVE_GLOW_RADIUS,
   SHAPE_CHECK, SHAPE_CROSS, SHAPE_MINUS, SHAPE_RING,
-  TOOL_CAT_AGENT, TOOL_CAT_EDIT, TOOL_CAT_READ, TOOL_CAT_SEARCH, TOOL_CAT_SHELL,
-  chipBgOf, glowColorOf, markerShape, pillBgOf, toolCategoryOf,
+  ToolPillLabelParts,
+  chipBgOf, glowColorOf, markerShape, pillBgOf, pillBorderColorOf, pillSurfaceBgOf, splitToolPillLabel,
   pillTextColorOf as corePillTextColorOf, statusColorOf as coreStatusColorOf,
 } from '../core/toolvisual';
 
@@ -58,6 +60,8 @@ export struct ToolPill {
   @Prop label: string = '';
   /** 工具原名（用于渲染类别语义图标，如 Shell / ApplyPatch / Read / Grep）。 */
   @Prop toolName: string = '';
+  /** 目标文件路径（由调用方结合 args/label 抽取，空时从 label 回退解析，用于渲染文件语言徽标）。 */
+  @Prop filePath: string = '';
   /** 语义状态档：done / error / running / pending / killed（**由后端 status 判定**）。 */
   @Prop kind: string = ST_DONE;
   /** 状态 chip 文案（空 = 不渲染 —— 成功态安静）。 */
@@ -66,9 +70,6 @@ export struct ToolPill {
   @Prop diffAdds: number = 0;
   /** Diff 删除行数（>0 时在胶囊尾部以玫瑰红 `-M` 紧凑展示）。 */
   @Prop diffDels: number = 0;
-  /** 文件语言微徽标（如 PY / RS / GO / TS / ETS / CU；非空时替代通用文档图标）。 */
-  @Prop fileBadgeTag: string = '';
-  @Prop fileBadgeColor: string = '';
   /** 是否"在飞"（运行/生成中）—— 决定扫光/柔影（**由调用方用 `isInFlight` 判好**）。 */
   @Prop live: boolean = false;
   /** 是否是当前打开浮层的那一枚（提亮一档）。 */
@@ -97,82 +98,74 @@ export struct ToolPill {
    */
   @Prop labelSpans: AnsiSpan[] = [];
 
-  build() {
-    Flex({ direction: FlexDirection.Row, alignItems: ItemAlign.Center }) {
-      // ── 状态标记：**恒定 14px 槽、不可收缩** ────────────────────────────────
-      // 恒定槽宽是"所有 pill 的图标/名字左对齐"的前提（web 实测要求）。
-      Stack() {
-        if (markerShape(this.kind) === SHAPE_CHECK) {
-          // 成功：**描边绿勾**（安静，不喧哗）
-          SymbolGlyph($r('sys.symbol.checkmark_circle'))
-            .fontSize(MARKER_GLYPH).fontColor([coreStatusColorOf(this.kind, this.themeId())])
-        } else if (markerShape(this.kind) === SHAPE_CROSS) {
-          SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
-            .fontSize(MARKER_GLYPH).fontColor([coreStatusColorOf(this.kind, this.themeId())])
-        } else if (markerShape(this.kind) === SHAPE_MINUS) {
-          SymbolGlyph($r('sys.symbol.minus_circle'))
-            .fontSize(MARKER_GLYPH).fontColor([coreStatusColorOf(this.kind, this.themeId())])
-        } else if (markerShape(this.kind) === SHAPE_RING) {
-          // 排队态：**静态**虚线空心圆（形态档 `SHAPE_RING`）。
-          // ⛔ 批次23 裁决：**删除**原先的循环符号效果 `ScaleSymbolEffect`（用户重做指令
-          //   「极简、苹果科技感、干净」+ `docs/DESIGN-SYSTEM.md §8.1` 节奏契约 —— 在飞组的
-          //   呼吸/脉冲必须是**主呼吸刻度的整数分数或倍数**，而系统符号动效自带节奏 ⇒ 不在刻度上
-          //   = 私造时长；且 §8.2「同一时刻只允许一个主高亮源」——挂在语义最安静的档会造成
-          //   "排队比执行中更抓眼"的**层级倒置**）。
-          // ⚠️ 不触碰"执行中/生成中"的 `LoadingProgress`（真机已定稿：执行中必须是**会动的原生
-          //   指示器**，静态字符被用户明确否掉 ⇒ 不拿可能静默的符号动效去替换它）。
-          // ⚠️ 静态标记的**最终形态**归 `design-lead` 的设计系统（`docs/REDESIGN-INPUT-PILL.md §C3`）；
-          //   有机器门禁守护：`tools/lint/inflight-single-source.sh`（A 类循环动效准白名单）。
-          SymbolGlyph($r('sys.symbol.circle_dashed'))
-            .fontSize(MARKER_GLYPH_DASHED).fontColor([coreStatusColorOf(this.kind, this.themeId())])
-        } else {
-          // 运行/生成中（SHAPE_SPINNER）：**会动的**原生指示器（静态字符是 TUI 观感，用户明确否掉）
-          LoadingProgress().width(MARKER_SPINNER).height(MARKER_SPINNER).color(coreStatusColorOf(this.kind, this.themeId()))
-        }
+  private labelParts(): ToolPillLabelParts {
+    const parts: ToolPillLabelParts = splitToolPillLabel(this.label, this.toolName);
+    if (parts.param.length > 0) {
+      const compact: string = shortFileParamForPill(this.toolName, parts.param);
+      if (compact !== parts.param) {
+        return new ToolPillLabelParts(parts.title, compact);
       }
-      .width(PILL_MARKER_SLOT + 4).height(PILL_MARKER_SLOT + 4)
-      .borderRadius(RADIUS_CHIP)
-      .backgroundColor(surfaceFillOf(paletteOf(this.themeId()), 'surface.well'))
-      .flexShrink(0)
+    }
+    return parts;
+  }
 
-      if (this.fileBadgeTag.length > 0) {
-        Text(this.fileBadgeTag)
-          .fontSize(9)
-          .fontWeight(FontWeight.Bold)
-          .fontFamily('monospace')
-          .fontColor(this.fileBadgeColor.length > 0
-            ? this.fileBadgeColor
-            : coreStatusColorOf(this.kind, this.themeId()))
-          .backgroundColor(surfaceFillOf(paletteOf(this.themeId()), 'surface.well'))
-          .padding({ left: 4, right: 4, top: 1, bottom: 1 })
-          .borderRadius(4)
-          .margin({ left: SPACE_XXS })
-          .flexShrink(0)
-      } else if (toolCategoryOf(this.toolName).length > 0) {
-        SymbolGlyph(
-          toolCategoryOf(this.toolName) === TOOL_CAT_SHELL
-            ? $r('sys.symbol.chevron_right')
-            : (toolCategoryOf(this.toolName) === TOOL_CAT_EDIT
-              ? $r('sys.symbol.square_and_pencil')
-              : (toolCategoryOf(this.toolName) === TOOL_CAT_READ
-                ? $r('sys.symbol.doc_text')
-                : (toolCategoryOf(this.toolName) === TOOL_CAT_SEARCH
-                  ? $r('sys.symbol.magnifyingglass')
-                  : $r('sys.symbol.person_2'))))
-        )
-          .fontSize(ICON_SM)
-          .fontColor([this.selected
-            ? coreStatusColorOf(this.kind, this.themeId())
-            : colorOf(paletteOf(this.themeId()), 'iconMuted')])
-          .margin({ left: SPACE_XXS })
-          .flexShrink(0)
+  private fileLangMeta(): FileLangMeta | null {
+    if (this.kind !== ST_DONE) {
+      return null;
+    }
+    const path: string = this.filePath.length > 0
+      ? this.filePath
+      : extractToolFilePath(this.toolName, this.label);
+    if (path.length === 0) {
+      return null;
+    }
+    return getFileLangMeta(path, this.themeId());
+  }
+
+  build() {
+    // ⛔ 必须用 Flex(NoWrap) + flexShrink：Row 下长文本在窄胶囊里会把尾部的「生成中 N 字」/「执行中」
+    //   chip 挤出裁剪区（P0 回归实证）。Flex(NoWrap) + 标签 flexGrow(1)/flexShrink(1) + 状态图标与
+    //   chip flexShrink(0) 保证 chip 与 +N -M 徽标永不被挤掉。
+    Flex({ direction: FlexDirection.Row, wrap: FlexWrap.NoWrap, alignItems: ItemAlign.Center }) {
+      // ── 前导槽：完成态文件类工具展示 Antigravity 语言微徽标（MD/TS/PY/GO/ETS…），其余展示清晰状态字形 ──
+      if (this.fileLangMeta() !== null) {
+        Stack() {
+          Text(this.fileLangMeta()!.tag)
+            .fontSize(this.fileLangMeta()!.tag.length >= 3 ? 7.5 : 8.5)
+            .fontWeight(FontWeight.Bold)
+            .fontFamily('monospace')
+            .fontColor(this.fileLangMeta()!.fg)
+            .maxLines(1)
+        }
+        .width(18).height(18)
+        .borderRadius(5)
+        .backgroundColor(this.fileLangMeta()!.bg)
+        .alignContent(Alignment.Center)
+        .flexShrink(0)
+      } else {
+        Stack() {
+          if (markerShape(this.kind) === SHAPE_CHECK) {
+            SymbolGlyph($r('sys.symbol.checkmark'))
+              .fontSize(12).fontWeight(FontWeight.Bold).fontColor([coreStatusColorOf(this.kind, this.themeId())])
+          } else if (markerShape(this.kind) === SHAPE_CROSS) {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(11).fontWeight(FontWeight.Bold).fontColor([coreStatusColorOf(this.kind, this.themeId())])
+          } else if (markerShape(this.kind) === SHAPE_MINUS) {
+            SymbolGlyph($r('sys.symbol.minus_circle'))
+              .fontSize(12).fontColor([coreStatusColorOf(this.kind, this.themeId())])
+          } else if (markerShape(this.kind) === SHAPE_RING) {
+            SymbolGlyph($r('sys.symbol.circle_dashed'))
+              .fontSize(12).fontColor([coreStatusColorOf(this.kind, this.themeId())])
+          } else {
+            LoadingProgress().width(13).height(13).color(coreStatusColorOf(this.kind, this.themeId()))
+          }
+        }
+        .width(16).height(16)
+        .alignContent(Alignment.Center)
+        .flexShrink(0)
       }
 
       if (this.labelSpans.length > 0) {
-        // ANSI 逐 span 上色（对齐 web `AnsiText.tsx:205` 的消费点；判据与渲染同源 = `core/ansi`）。
-        // ⛔ 颜色零字面量：前景走 `ansiFgOf`（未定色时继承 pill 文本色 `corePillTextColorOf`），
-        //    背景走 `ansiBgOf`（未定色时继承 pill 真实底色 `pillBgOf` —— ⛔ 别传 `transparent`：
-        //    反色（SGR 7）会把它当作"字色" ⇒ 文字透明不可见）。
         Text() {
           ForEach(this.labelSpans, (sp: AnsiSpan, si: number) => {
             Span(sp.text)
@@ -196,17 +189,30 @@ export struct ToolPill {
         .fontSize(typeOf('type.caption').size)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .margin({ left: SPACE_XXS })
+        .margin({ left: SPACE_XXS + SPACE_HAIR })
+        .flexGrow(1)
         .flexShrink(1)
       } else {
-        Text(this.label)
-          .fontSize(typeOf('type.caption').size)
-          .fontColor(corePillTextColorOf(this.kind, this.themeId()))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .margin({ left: SPACE_XXS })
-          // 名称**可收缩**（长参数截断出省略号），状态标记/chip 不可收缩 ⇒ chip 永不被挤掉
-          .flexShrink(1)
+        Text() {
+          Span(this.labelParts().title)
+            .fontSize(typeOf('type.caption').size)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(corePillTextColorOf(this.kind, this.themeId()))
+          if (this.labelParts().param.length > 0) {
+            Span(` ${this.labelParts().param}`)
+              .fontSize(typeOf('type.caption').size)
+              .fontWeight(FontWeight.Normal)
+              .fontColor(this.kind === ST_ERROR
+                ? corePillTextColorOf(this.kind, this.themeId())
+                : paletteOf(this.themeId()).textSecondary)
+          }
+        }
+        .fontSize(typeOf('type.caption').size)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .margin({ left: SPACE_XXS + SPACE_HAIR })
+        .flexGrow(1)
+        .flexShrink(1)
       }
 
       // ⛔ 预取详情期间显示转圈（与 `+N` 徽标同口径）：点击后到浮层打开之间给一个明确的"在取"信号。
@@ -222,29 +228,30 @@ export struct ToolPill {
       if (this.diffAdds > 0) {
         Text(`+${this.diffAdds}`)
           .fontSize(typeOf(TYPE_CHIP).size)
-          .fontWeight(FontWeight.Medium)
+          .fontWeight(FontWeight.Bold)
           .fontFamily('monospace')
           .fontColor(colorOf(paletteOf(this.themeId()), 'successText'))
-          .backgroundColor(chipBgOf(this.kind, this.selected, this.themeId()))
-          .padding({ left: INSET_CHIP_X, right: INSET_CHIP_X, top: INSET_CHIP_Y, bottom: INSET_CHIP_Y })
-          .borderRadius(RADIUS_CHIP)
           .margin({ left: SPACE_XXS })
           .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .flexShrink(0)
       }
       if (this.diffDels > 0) {
         Text(`-${this.diffDels}`)
           .fontSize(typeOf(TYPE_CHIP).size)
-          .fontWeight(FontWeight.Medium)
+          .fontWeight(FontWeight.Bold)
           .fontFamily('monospace')
           .fontColor(colorOf(paletteOf(this.themeId()), 'dangerText'))
-          .backgroundColor(chipBgOf(this.kind, this.selected, this.themeId()))
-          .padding({ left: INSET_CHIP_X, right: INSET_CHIP_X, top: INSET_CHIP_Y, bottom: INSET_CHIP_Y })
-          .borderRadius(RADIUS_CHIP)
-          .margin({ left: SPACE_HAIR })
+          .margin({ left: this.diffAdds > 0 ? 3 : SPACE_XXS })
           .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(0)
+      }
+
+      if (this.kind === ST_DONE && this.fileLangMeta() !== null && this.chip.length === 0) {
+        SymbolGlyph($r('sys.symbol.checkmark'))
+          .fontSize(10)
+          .fontWeight(FontWeight.Bold)
+          .fontColor([coreStatusColorOf(this.kind, this.themeId())])
+          .margin({ left: SPACE_XXS })
           .flexShrink(0)
       }
 
@@ -262,14 +269,18 @@ export struct ToolPill {
           .flexShrink(0)
       }
     }
-    .padding({ left: INSET_PILL_X, right: INSET_PILL_X, top: INSET_PILL_Y, bottom: INSET_PILL_Y })
-    .backgroundColor(pillBgOf(this.kind, this.selected, this.themeId()))
+    .width('100%')
+    // ⛔ 恒定高度 + 恒定 border 宽度：无论选中 / pending 转圈 / diff 徽标增减，
+    //   胶囊的几何盒严格锁定（0px 横向/纵向抖动），非高亮态仅将描边色置为透明。
+    .height(32)
+    .padding({ left: INSET_PILL_X + 1, right: INSET_PILL_X + 2 })
+    .backgroundColor(pillSurfaceBgOf(this.kind, this.selected, this.themeId()))
     .borderRadius(RADIUS_PILL)
     .border({
       width: STROKE_HAIRLINE,
-      color: this.selected || this.kind === ST_ERROR
-        ? coreStatusColorOf(this.kind, this.themeId())
-        : insetHairlineOf(paletteOf(this.themeId())),
+      color: (this.selected || this.live || this.kind === ST_ERROR)
+        ? pillBorderColorOf(this.kind, this.selected, this.live, this.themeId())
+        : Color.Transparent,
     })
     .clip(true)
     .shadow({

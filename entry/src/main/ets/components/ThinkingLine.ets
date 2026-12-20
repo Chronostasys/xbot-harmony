@@ -33,8 +33,11 @@
  *   **图标只是提示符，不承载状态**（光球关闭时才出现）。
  */
 import { paletteOf, surfacesOf, thinkingBodyColor } from '../core/theme';
-import { FS_CAPTION, R_LG, SP_1, SP_5, THINK_ROW_H } from '../core/tokens';
-import { PRESS_OPACITY, RADIUS_PILL, SPACE_HAIR, STROKE_RAIL, colorOf, } from '../core/design';
+import { FS_CAPTION, R_LG, SP_1, SP_2, SP_5, THINK_ROW_H } from '../core/tokens';
+import {
+  PRESS_OPACITY, RADIUS_CARD, RADIUS_FULL, RADIUS_PILL, SPACE_HAIR, STROKE_HAIRLINE, STROKE_RAIL,
+  colorOf, insetHairlineOf, surfaceFillOf,
+} from '../core/design';
 import { getReasoningOpen, setReasoningOpen } from '../core/reasoningopen';
 import { AssistantOrb, ORB_MODE_THINKING } from './AssistantOrb';
 import { fadeTransition, animBase } from './anim';
@@ -164,51 +167,46 @@ export struct ThinkingLine {
 
   build() {
     Column({ space: 0 }) {
-      // 头部：`w-fit` ⇒ 不设 width('100%')（点击热区只覆盖图标+文字，与 web 的 `w-fit` 一致）
-      Row({ space: SP_1 }) {
-        if (this.orb) {
-          // 旗舰光球 = 本行的**前导图元**（web 里在飞指示本就是思考行自身：其 label 微光；
-          // 原生把整个光球并进这一行 ⇒ 一眼读作"这一行在飞"，且同屏**唯一**动效）。
-          // ⛔ 真 `@Component` + `@Prop`（带参 @Builder 会冻在首帧）。
-          AssistantOrb({
-            theme: this.themeId(),
-            orbSize: ORB_LEAD_SIZE,
-            active: true,
-            paused: this.paused,
-            seed: ORB_LEAD_SEED,
-            orbMode: this.orbMode,
-            orbBeat: this.orbBeat,
-            reduceMotion: this.reduceMotion,
-          })
-        } else {
-          // 光球关闭（设置项）⇒ 回落灯泡提示符；committed 迭代恒走这条。
-          SymbolGlyph($r('sys.symbol.lightbulb'))
-            .fontSize(FS_CAPTION)
-            // ⚡ 2026-10-20 丝滑动画：live 状态切换时图标颜色缓动
-            .animation(animBase())
-            .fontColor([this.live ? paletteOf(this.themeId()).accentSoft : colorOf(paletteOf(this.themeId()), 'iconMuted')])
-        }
-        // ⛔ 点击挂**容器**而非 `Text`（a11y 门禁 `hit_target_pad`：可点 `Text` 视觉高 <44 判 A 类；
-        //   容器高由子节点撑 ⇒ 归 §C「待人工核实 ⇒ 不判红」）。**热区语义逐字不变**：外层 Row 与原
-        //   `Text` 同一个 `layoutWeight(1)`（2026-10-17 用户定向「不要点那一行就展开」照旧成立）。
-        Row() {
+      // V6 极简编辑风思考行（对标 Claude iOS）：无外框、无紫色描边；恒高 THINK_ROW_H 零抖动
+      Row() {
+        Row({ space: 5 }) {
+          if (this.orb) {
+            AssistantOrb({
+              theme: this.themeId(),
+              orbSize: ORB_LEAD_SIZE,
+              active: true,
+              paused: this.paused,
+              seed: ORB_LEAD_SEED,
+              orbMode: this.orbMode,
+              orbBeat: this.orbBeat,
+              reduceMotion: this.reduceMotion,
+            })
+          } else {
+            SymbolGlyph($r('sys.symbol.lightbulb'))
+              .fontSize(13)
+              .animation(animBase())
+              .fontColor([this.live ? paletteOf(this.themeId()).accentSoft : colorOf(paletteOf(this.themeId()), 'iconMuted')])
+          }
           Text(this.label)
             .fontSize(FS_CAPTION)
-            // ⚡ 2026-10-20 丝滑动画：live 状态切换时文字颜色缓动
+            .fontWeight(FontWeight.Normal)
             .animation(animBase())
             .fontColor(this.live ? paletteOf(this.themeId()).accentSoft : paletteOf(this.themeId()).textMuted)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            // ⛔ **水平溢出**：与左侧图标同一 Row，标签长度不可控 ⇒ 必须能收缩（否则顶出屏宽）。
-            .layoutWeight(1)
+            .constraintSize({ maxWidth: '86%' })
+          if (this.body.length > 0) {
+            SymbolGlyph(this.open ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
+              .fontSize(10)
+              .fontColor([colorOf(paletteOf(this.themeId()), 'iconMuted')])
+          }
         }
-        .layoutWeight(1)
+        .padding({ left: 2, right: 6 })
+        .alignItems(VerticalAlign.Center)
         .borderRadius(RADIUS_PILL)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
         .onClick(() => {
-          // 本地 @State 驱动本次重绘（"点一下立刻响应"）；store 承接 remount 后的恢复。
           const next: boolean = !this.open;
-          // 用户交互 ⇒ 此后开合**一律**播过渡（挂载时若已是展开态则此前为禁止，见 `animReady`）。
           this.animReady = true;
           this.open = next;
           if (this.stateKey.length > 0) {
@@ -217,44 +215,28 @@ export struct ThinkingLine {
           this.onToggle();
         })
       }
-      // ⛔ 本行**静态**（不写任何随时间的 `.opacity()`）：同一时刻只有一个"在飞"动效 = 光球。
-      //    仅以颜色（`accentSoft`）表达"此刻它在领读"，不引入第二个脉动源。
-      // ⛔ 与「思考中…」占位行**同高**（`THINK_ROW_H`）⇒ 交接/字数变化都不改高度
-      //    （用户 2026-10-17：「本质是历史高度抖动，不能有任何抖动」）。
       .height(THINK_ROW_H)
       .alignItems(VerticalAlign.Center)
-      .padding({ left: SP_1, right: SP_1 })
-      .borderRadius(RADIUS_PILL)
 
       if (this.open && this.body.length > 0) {
-        Text(this.body)
-          .fontSize(FS_CAPTION)
-          .fontColor(this.bodyColor())
-          .width('100%')
-          .wordBreak(WordBreak.BREAK_WORD)
-          // 对齐 web `ThinkingLine.tsx:72`：展开体 = `mt-1`(4) 上间距 + `pl-2.5`(10) 左缩进。
-          .margin({ top: SP_1 })
-          .padding({ left: 10, right: 0, top: 0, bottom: 0 })
-          // 左栅栏是**结构性边界**（承载"这是思考展开体"的信息）⇒ 走 `hairline`
-          // （浅色/极简白下比 `border` 明显更清楚；深色族 `hairline ≡ border` 逐字节零变化）。
-          .border({ width: { left: STROKE_RAIL }, color: surfacesOf(paletteOf(this.themeId())).hairline })
-          .copyOption(CopyOptions.LocalDevice)
-          // ── 展开/收起 = **出现过渡**（对齐 web `AnimatedCollapse`：`opacity 180ms ease-out`）────
-          // ⛔ 为什么用 `.transition()` 而不是"状态位 + onAppear 的 animateTo"：`if` 门控的内容
-          //    **静息态就是它自己的属性（可见）**，过渡只挂"插入/移除那一下" ⇒ 过渡没跑/被打断
-          //    仍停在可见（fail-safe；门禁 ⑨ `tools/lint/anim-opacity-gate.sh` 的正向形态）。
-          //    ⚠️ 反面教材见 `docs/ARKTS-GOTCHAS.md`（旧实现把静息态写成 `.opacity(0)` ⇒ 正文压到 13%）。
-          // ⚠️ **诚实记账（不假称与 web 一致）**：web 的 `fold-container` 是 CSS `grid-template-rows
-          //    0fr→1fr`（**高度补间**）+ opacity；ArkUI 的 `TransitionEffect` **没有任何尺寸档**
-          //    （SDK 实证：仅 IDENTITY/OPACITY/SLIDE/SLIDE_SWITCH/translate/rotate/scale/move/asymmetric
-          //    —— `component/common.d.ts:5329-5476`）⇒ 原生这边**高度不补间**，只做了 opacity 那一半
-          //    （用现有具名工厂 `fadeTransition()`，语义本就是"内容出现/消失"，⛔ 不新造工厂/时长）。
-          //    ⛔ 也不为此把结构改成"Scroll 视口量高 + 动画 height"：那是**为动画改结构**（且给每行
-          //    挂一个 Scroll ⇒ 性能预算与手势嵌套双重风险），收益不抵代价。
-          // ── 过渡**只给用户点击的开合**（挂载那一帧 `animReady=false` ⇒ IDENTITY = 无过渡）──────
-          // ⛔ 挂载即播 = 用户亲报的「展开的思考区时不时闪烁」（commit 交接时新实例以 `open=true`
-          //    挂载）。见 `animReady` 的完整取证与论证。
-          .transition(this.animReady ? fadeTransition() : TransitionEffect.IDENTITY)
+        // 无外框、无弯角伪影：极简 2px 直线左轨 + 柔和呼吸排版
+        Column() {
+          Text(this.body)
+            .fontSize(FS_CAPTION)
+            .lineHeight(FS_CAPTION * 1.6)
+            .fontColor(this.bodyColor())
+            .width('100%')
+            .wordBreak(WordBreak.BREAK_WORD)
+            .copyOption(CopyOptions.LocalDevice)
+        }
+        .width('100%')
+        .margin({ top: 4, bottom: 10 })
+        .padding({ left: 11, right: 4, top: 2, bottom: 2 })
+        .border({
+          width: { left: STROKE_RAIL },
+          color: surfacesOf(paletteOf(this.themeId())).hairline,
+        })
+        .transition(this.animReady ? fadeTransition() : TransitionEffect.IDENTITY)
       }
     }
     .width('100%').alignItems(HorizontalAlign.Start)
