@@ -10,7 +10,7 @@
 import { Palette, paletteOf, surfacesOf } from '../core/theme';
 import { withAlpha } from '../core/bubble';
 import { FS_CAPTION, FS_META, R_LG, R_MD, R_XL, SP_1, SP_2, SP_3 } from '../core/tokens';
-import { PRESS_OPACITY, surfaceFillOf } from '../core/design';
+import { PRESS_OPACITY, STROKE_HAIRLINE, surfaceFillOf } from '../core/design';
 import { animPhysicsSpring } from './anim';
 import { DiffFile, DiffLine, parseUnifiedDiff } from '../core/diffparse';
 import {
@@ -259,11 +259,15 @@ struct ReviewFileCard {
     async (turnID: number, path: string): Promise<TurnFileContext> => {
       return { available: false };
     };
+  onRevertFile: (turnID: number, path: string) => Promise<boolean> =
+    async (): Promise<boolean> => false;
 
   @State expanded: boolean = true;
   @State ctxLoaded: boolean = false;
   @State hunks: ParsedHunk[] = [];
   @State afterReady: boolean = false;
+  @State reverting: boolean = false;
+  @State reverted: boolean = false;
 
   /** 普通成员存完整文件行，不走 @State/@Prop 深拷贝。 */
   private afterLines: string[] = [];
@@ -375,6 +379,34 @@ struct ReviewFileCard {
           .fontSize(11)
           .fontFamily('monospace')
           .fontColor(this.pal().dangerText)
+        if (this.turnID > 0 && !this.reverted) {
+          Text(this.reverting ? '回滚中' : '回滚')
+            .fontSize(11)
+            .fontColor(this.pal().dangerText)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+            .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
+            .onClick(() => {
+              if (this.reverting) {
+                return;
+              }
+              this.reverting = true;
+              this.onRevertFile(this.turnID, this.file.path)
+                .then((ok: boolean) => {
+                  this.reverting = false;
+                  if (ok) {
+                    this.reverted = true;
+                  }
+                })
+                .catch(() => {
+                  this.reverting = false;
+                });
+            })
+        } else if (this.reverted) {
+          Text('已回滚')
+            .fontSize(11)
+            .fontColor(this.pal().textMuted)
+        }
       }
       .width('100%')
       .padding({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_2 })
@@ -477,12 +509,21 @@ export struct ReviewSheet {
     async (turnID: number, path: string): Promise<TurnFileContext> => {
       return { available: false };
     };
+  onRevertFile: (turnID: number, path: string) => Promise<boolean> =
+    async (): Promise<boolean> => false;
+  onAddCodeComment: (turnID: number, filePath: string, body: string) => Promise<void> =
+    async (): Promise<void> => {};
+  onSubmitCodeComments: (turnID: number) => Promise<void> =
+    async (): Promise<void> => {};
+  @Prop draftCommentCount: number = 0;
   onThresholdBuzz: () => void = () => {};
   onClose: () => void = () => {};
 
   @State sheetOffsetY: number = 640;
   @State backdropOpacity: number = 0;
   @State dragY: number = 0;
+  @State commentDraft: string = '';
+  @State commentStatus: string = '';
   private closing: boolean = false;
   private thresholdCrossed: boolean = false;
 
@@ -634,6 +675,87 @@ export struct ReviewSheet {
         .border({ width: { bottom: 0.5 }, color: surfacesOf(this.pal()).hairline })
         .alignItems(VerticalAlign.Center)
 
+        // 代码 Review 批注快捷输入条 + 批量发送按钮（与 Web ReviewPanel 同源）
+        if (this.turnID > 0) {
+          Row({ space: SP_2 }) {
+            TextInput({ text: this.commentDraft, placeholder: '添加代码 Review 批注…' })
+              .layoutWeight(1)
+              .height(34)
+              .fontSize(FS_CAPTION)
+              .fontColor(this.pal().textPrimary)
+              .placeholderColor(this.pal().textMuted)
+              .backgroundColor(surfaceFillOf(this.pal(), 'surface.input'))
+              .border({ width: STROKE_HAIRLINE, color: surfacesOf(this.pal()).hairline })
+              .borderRadius(R_MD)
+              .padding({ left: SP_2, right: SP_2 })
+              .onChange((v: string) => {
+                this.commentDraft = v;
+              })
+            Row() {
+              Text('批注')
+                .fontSize(FS_CAPTION)
+                .fontColor(this.pal().accent)
+            }
+            .height(34)
+            .padding({ left: SP_2, right: SP_2 })
+            .borderRadius(R_MD)
+            .border({ width: STROKE_HAIRLINE, color: this.pal().accent })
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+            .onClick(() => {
+              const body: string = this.commentDraft.trim();
+              if (body.length === 0) {
+                return;
+              }
+              const targetPath: string = this.focusPath.length > 0
+                ? this.focusPath
+                : (this.files.length > 0 ? this.files[0].path : '');
+              this.onAddCodeComment(this.turnID, targetPath, body)
+                .then(() => {
+                  this.commentDraft = '';
+                  this.commentStatus = '已添加批注草稿';
+                })
+                .catch(() => {
+                  this.commentStatus = '添加批注失败';
+                });
+            })
+            if (this.draftCommentCount > 0) {
+              Row() {
+                Text(`发送 (${this.draftCommentCount})`)
+                  .fontSize(FS_CAPTION)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.pal().successText)
+              }
+              .height(34)
+              .padding({ left: SP_2, right: SP_2 })
+              .borderRadius(R_MD)
+              .border({ width: STROKE_HAIRLINE, color: this.pal().successText })
+              .alignItems(VerticalAlign.Center)
+              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+              .onClick(() => {
+                this.onSubmitCodeComments(this.turnID)
+                  .then(() => {
+                    this.commentStatus = '已发送全部 Review 批注';
+                  })
+                  .catch(() => {
+                    this.commentStatus = '发送批注失败';
+                  });
+              })
+            }
+          }
+          .width('100%')
+          .padding({ left: SP_3, right: SP_3, top: SP_1, bottom: SP_1 })
+          .border({ width: { bottom: 0.5 }, color: surfacesOf(this.pal()).hairline })
+          .alignItems(VerticalAlign.Center)
+        }
+        if (this.commentStatus.length > 0) {
+          Text(this.commentStatus)
+            .fontSize(11)
+            .fontColor(this.pal().accent)
+            .width('100%')
+            .padding({ left: SP_3, right: SP_3, top: 2, bottom: 2 })
+        }
+
         // 可滚动的文件 Diff 列表
         Scroll() {
           Column({ space: SP_3 }) {
@@ -644,6 +766,7 @@ export struct ReviewSheet {
                 initialExpanded: this.focusPath.length === 0 || this.focusPath === file.path,
                 theme: this.themeId(),
                 onFetchContext: this.onFetchContext,
+                onRevertFile: this.onRevertFile,
               })
             }, (file: TurnChangedFile) => file.path)
           }

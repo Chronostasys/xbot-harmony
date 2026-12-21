@@ -70,6 +70,7 @@ export interface UsageByModelWire {
   turns?: number;
   avg_ttft_ms?: number;
   avg_tpot_ms?: number;
+  estimated_cost_usd?: number;
 }
 
 /** `get_session_usage_stats` 响应（`rpc.ts:315-334 TenantUsageStats`）。 */
@@ -90,6 +91,7 @@ export interface SessionUsageWire {
   current_model?: string;
   session_created_at?: string;
   session_last_active?: string;
+  estimated_cost_usd?: number;
   by_model?: UsageByModelWire[];
   recent_iterations?: UsageIterationWire[] | null;
 }
@@ -133,6 +135,7 @@ export class UsageByModel {
   turns: number = 0;
   avgTtftMs: number = 0;
   avgTpotMs: number = 0;
+  estimatedCostUsd: number = 0;
 }
 
 /** 归一化后的会话用量（组件消费）。 */
@@ -150,6 +153,7 @@ export class SessionUsage {
   lastCompletionTokens: number = 0;
   currentModel: string = '';
   sessionCreatedAt: string = '';
+  estimatedCostUsd: number = 0;
   byModel: UsageByModel[] = [];
   recentIterations: UsageIteration[] = [];
 }
@@ -173,6 +177,7 @@ export function parseSessionUsage(raw: SessionUsageWire | undefined): SessionUsa
   u.lastCompletionTokens = toNum(raw.last_completion_tokens);
   u.currentModel = str(raw.current_model);
   u.sessionCreatedAt = str(raw.session_created_at);
+  u.estimatedCostUsd = toNum(raw.estimated_cost_usd);
   const bm: UsageByModelWire[] = raw.by_model !== undefined && raw.by_model !== null ? raw.by_model : [];
   for (let i = 0; i < bm.length; i++) {
     const w: UsageByModelWire = bm[i];
@@ -185,6 +190,7 @@ export function parseSessionUsage(raw: SessionUsageWire | undefined): SessionUsa
     m.turns = toNum(w.turns);
     m.avgTtftMs = toNum(w.avg_ttft_ms);
     m.avgTpotMs = toNum(w.avg_tpot_ms);
+    m.estimatedCostUsd = toNum(w.estimated_cost_usd);
     u.byModel.push(m);
   }
   const ri: UsageIterationWire[] = raw.recent_iterations !== undefined && raw.recent_iterations !== null
@@ -333,16 +339,29 @@ export class StatCell {
   }
 }
 
-/** 用量四联卡（输入 / 输出 / 缓存命中 / LLM 时长）。 */
+/** 格式化美元估算费用（<=0 ⇒ 空串）。 */
+export function formatCostUsd(usd: number): string {
+  const v: number = toNum(usd);
+  if (v <= 0) {
+    return '';
+  }
+  return `$${v.toFixed(4)}`;
+}
+
+/** 用量四联卡（输入 / 输出 / 缓存命中 / LLM 时长；含美元估算费用副标）。 */
 export function overviewCells(u: SessionUsage): StatCell[] {
   const rate: number | undefined = cacheRatio(u);
+  const costLabel: string = formatCostUsd(u.estimatedCostUsd);
+  const durationSub: string = costLabel.length > 0
+    ? `${u.iterationCount} 迭代 · ${u.turnCount} 轮次 · ${costLabel}`
+    : `${u.iterationCount} 迭代 · ${u.turnCount} 轮次`;
   return [
     new StatCell(t('输入'), formatTokenCount(u.inputTokens), ''),
     new StatCell(t('输出'), formatTokenCount(u.outputTokens), ''),
     // ⚠️ 有意优于 web：web 传了 `{rate}` 但 i18n 表无占位符 ⇒ 死文案；原生渲染实际命中率。
     new StatCell(t('缓存命中'), formatTokenCount(u.cachedTokens), `命中率 ${formatRatio(rate, 1)}`),
     // ⚠️ 有意优于 web：同上（web 的副标题是死文案）。
-    new StatCell(t('LLM 时长'), statMs(u.llmTotalMs), `${u.iterationCount} 迭代 · ${u.turnCount} 轮次`),
+    new StatCell(t('LLM 时长'), statMs(u.llmTotalMs), durationSub),
   ];
 }
 

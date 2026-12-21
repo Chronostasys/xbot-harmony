@@ -185,6 +185,17 @@ import { MarkdownView } from '../components/MarkdownView';
 import { WebSurface } from '../components/WebSurface';
 import { ContextRing } from '../components/ContextRing';
 import { ReviewSheet } from '../components/ReviewSheet';
+import { V6HubSheet } from '../components/V6HubSheet';
+import { MemorySheet } from '../components/MemorySheet';
+import {
+  V6Artifact,
+  V6AskCard,
+  V6LineageBranch,
+  V6MemoryItem,
+  V6ReviewComment,
+  draftCommentsForTarget,
+  pendingAsksForSession,
+} from '../core/interactions';
 import { TurnChangedFile, TurnDiffSummary, TurnFileContext } from '../core/turnreview';
 import { SettingsPanel, SETTINGS_TAB_ACCOUNT, SETTINGS_TAB_AGENT, SETTINGS_TAB_APPEARANCE, SETTINGS_TAB_ABOUT, SETTINGS_TAB_CHANNELS, SETTINGS_TAB_DEVELOPER, SETTINGS_TAB_LLM, SETTINGS_TAB_NOTIFY, SETTINGS_TAB_PLUGINS, SETTINGS_TAB_STORAGE, SETTINGS_TAB_TOOLS, SETTINGS_TAB_WEBUSERS } from '../components/SettingsPanel';
 import {
@@ -963,6 +974,19 @@ struct Index {
   @State reviewTotalAdded: number = 0;
   @State reviewTotalRemoved: number = 0;
   @State reviewFocusPath: string = '';
+  @State showV6Hub: boolean = false;
+  @State v6HubTab: number = 0;
+  @State v6HubLoading: boolean = false;
+  @State v6HubHint: string = '';
+  @State v6Asks: V6AskCard[] = [];
+  @State v6Artifacts: V6Artifact[] = [];
+  @State v6Comments: V6ReviewComment[] = [];
+  @State v6Branches: V6LineageBranch[] = [];
+  @State v6SideSessions: V6LineageBranch[] = [];
+  @State sessionMode: string = 'normal';
+  @State showMemory: boolean = false;
+  @State memoryLoading: boolean = false;
+  @State v6Memories: V6MemoryItem[] = [];
   /** LLM 选择栏（订阅/模型/上下文上限；服务端权威值） */
   @State showModel: boolean = false;
   @State llmCfg: LlmConfig | undefined = undefined;
@@ -2270,7 +2294,7 @@ struct Index {
   private anyModalOpen(): boolean {
     return this.showDrawer || this.showNewSession || this.showQueue || this.showPlugins
       || this.showFiles || this.showSkills || this.showSessionStats || this.showSelfCheck
-      || this.showStatus || this.showReview || this.showModel || this.showPanels || this.showTaskDetail
+      || this.showStatus || this.showReview || this.showV6Hub || this.showMemory || this.showModel || this.showPanels || this.showTaskDetail
       || this.showCronDetail || this.showGit || this.showSsh || this.showTerminal || this.showSettingsPanel
       || this.showLog
       || this.showPluginHost || this.sessMenuId.length > 0 || this.showSearchHits
@@ -2330,6 +2354,14 @@ struct Index {
     // 远程机器面板（顶层浮层，web 内置插件 `xbot.ssh-runner`）
     if (this.showSsh) {
       this.showSsh = false;
+      return true;
+    }
+    if (this.showMemory) {
+      this.showMemory = false;
+      return true;
+    }
+    if (this.showV6Hub) {
+      this.showV6Hub = false;
       return true;
     }
     if (this.showReview) {
@@ -2817,6 +2849,26 @@ struct Index {
     }
     // 自愈：not busy 却残留空 live 行（迟到事件造的）⇒ 先删掉再投影，避免 busy 被钉死
     store.pruneEmptyLiveRowIfIdle();
+    // v6 实时交互同步（仅在变化时写 @State，零流式重绘开销）
+    const nextPendingAsks: V6AskCard[] = pendingAsksForSession(store.v6Asks, '');
+    if (nextPendingAsks.length !== this.v6Asks.length) {
+      this.v6Asks = nextPendingAsks;
+    }
+    if (store.v6Artifacts.length !== this.v6Artifacts.length) {
+      this.v6Artifacts = store.v6Artifacts.slice();
+    }
+    if (store.v6Comments.length !== this.v6Comments.length) {
+      this.v6Comments = store.v6Comments.slice();
+    }
+    if (store.v6Branches.length !== this.v6Branches.length) {
+      this.v6Branches = store.v6Branches.slice();
+    }
+    if (store.v6SideSessions.length !== this.v6SideSessions.length) {
+      this.v6SideSessions = store.v6SideSessions.slice();
+    }
+    if (store.sessionMode !== this.sessionMode) {
+      this.sessionMode = store.sessionMode;
+    }
     // ── ⛔ 真机严重事故（"所有会话都渲染了第一个打开的会话的迭代"）的顺序契约 ──
     // ① **会话身份必须最先落定**：下面行指纹 / 行键 / live 尾 全部以 `this.currentChat` 为准，
     //    它排在后面会让行键仍用**旧会话 id**（跨会话键仍碰撞 = 复用旧条目）。
@@ -6496,6 +6548,67 @@ struct Index {
    *
    * 浮层互斥：从能力面板/抽屉进入 ⇒ 先收它们（同一时刻只允许一个半屏/全屏浮层）。
    */
+  private openV6Hub(tab: number = 0): void {
+    this.closeDrawer();
+    this.showPlugins = false;
+    this.v6HubTab = tab;
+    this.v6HubHint = '';
+    this.showV6Hub = true;
+    this.refreshV6Hub();
+  }
+
+  private openMemorySheet(): void {
+    this.closeDrawer();
+    this.showPlugins = false;
+    this.showMemory = true;
+    this.refreshMemories();
+  }
+
+  private refreshMemories(): void {
+    const store: ChatStore | null = this.store;
+    if (store === null) {
+      return;
+    }
+    this.memoryLoading = true;
+    store.fetchMemories('all')
+      .then((items: V6MemoryItem[]) => {
+        this.v6Memories = items;
+        this.memoryLoading = false;
+      })
+      .catch(() => {
+        this.memoryLoading = false;
+      });
+  }
+
+  private refreshV6Hub(): void {
+    const store: ChatStore | null = this.store;
+    if (store === null) {
+      return;
+    }
+    this.v6HubLoading = true;
+    Promise.all([
+      store.fetchV6Asks(true),
+      store.fetchV6Artifacts(),
+      store.fetchV6ReviewComments(),
+      store.fetchSessionLineage(),
+      store.fetchSessionMode(),
+    ])
+      .then(() => {
+        if (this.store !== null) {
+          this.v6Asks = pendingAsksForSession(this.store.v6Asks, '');
+          this.v6Artifacts = this.store.v6Artifacts.slice();
+          this.v6Comments = this.store.v6Comments.slice();
+          this.v6Branches = this.store.v6Branches.slice();
+          this.v6SideSessions = this.store.v6SideSessions.slice();
+          this.sessionMode = this.store.sessionMode;
+        }
+        this.v6HubLoading = false;
+      })
+      .catch(() => {
+        this.v6HubLoading = false;
+      });
+  }
+
   private openSessionStats(): void {
     this.closeDrawer();
     this.showPlugins = false;
@@ -6846,6 +6959,12 @@ struct Index {
             onOpenGit: () => {
               this.openGitPanel();
             },
+            onOpenV6Hub: () => {
+              this.openV6Hub(0);
+            },
+            onOpenMemory: () => {
+              this.openMemorySheet();
+            },
             onOpenPlugin: (p: PluginCatalogItem) => {
               this.showPlugins = false;
               // ⛔ 内嵌 webview 打开**服务端页面**前必须注入会话 cookie，否则 401 落登录页
@@ -7105,17 +7224,182 @@ struct Index {
           totalRemoved: this.reviewTotalRemoved,
           focusPath: this.reviewFocusPath,
           theme: this.themeName,
+          draftCommentCount: draftCommentsForTarget(
+            this.v6Comments,
+            this.reviewTurnID > 0 ? `turn:${this.reviewTurnID}` : '',
+          ).length,
           onFetchContext: (turnID: number, path: string): Promise<TurnFileContext> => {
             if (this.store === null) {
               return Promise.resolve({ available: false } as TurnFileContext);
             }
             return this.store.fetchTurnFileContext(turnID, path);
           },
+          onRevertFile: (turnID: number, path: string): Promise<boolean> => {
+            if (this.store === null) {
+              return Promise.resolve(false);
+            }
+            return this.store.revertTurnFile(turnID, path).then((ok: boolean) => {
+              this.toast(ok ? `已回滚 ${path}` : `回滚失败：${path}`);
+              return ok;
+            });
+          },
+          onAddCodeComment: async (turnID: number, filePath: string, body: string): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            const tid: string = turnID > 0 ? `turn:${turnID}` : 'turn:0';
+            const prefix: string = filePath.length > 0 ? `[${filePath}] ` : '';
+            await this.store.createV6ReviewComment('code_diff', tid, filePath, 0, 0, `${prefix}${body}`);
+            this.v6Comments = this.store.v6Comments.slice();
+            this.toast('已暂存代码批注');
+          },
+          onSubmitCodeComments: async (turnID: number): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            const tid: string = turnID > 0 ? `turn:${turnID}` : 'turn:0';
+            await this.store.submitV6ReviewComments('code_diff', tid);
+            this.v6Comments = this.store.v6Comments.slice();
+            this.toast('代码批注已发给 Agent');
+          },
           onThresholdBuzz: () => {
             this.buzz(HAPTIC_EVENT_CONFIRM);
           },
           onClose: () => {
             this.showReview = false;
+          },
+        })
+      }
+      if (this.showV6Hub) {
+        V6HubSheet({
+          theme: this.themeName,
+          initialTab: this.v6HubTab,
+          sessionMode: this.sessionMode,
+          loading: this.v6HubLoading,
+          statusHint: this.v6HubHint,
+          asks: this.v6Asks,
+          artifacts: this.v6Artifacts,
+          comments: this.v6Comments,
+          branches: this.v6Branches,
+          sideSessions: this.v6SideSessions,
+          currentChatId: this.currentChat,
+          onRespondAsk: async (askId: string, action: string, selectedIds: string[], freeText: string): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            const res = await this.store.respondV6Ask(askId, action, selectedIds, freeText);
+            if (res.dispatchError.length > 0) {
+              this.v6HubHint = `回流提示：${res.dispatchError}`;
+            }
+            this.refreshV6Hub();
+          },
+          onJumpToSession: (channel: string, chatId: string): void => {
+            this.showV6Hub = false;
+            void this.switchSession(chatId, channel.length > 0 ? channel : 'web');
+          },
+          onLoadArtifactDetail: async (artifactId: string): Promise<V6Artifact | null> => {
+            if (this.store === null) {
+              return null;
+            }
+            return this.store.fetchV6ArtifactDetail(artifactId);
+          },
+          onProceedArtifact: async (artifactId: string): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            await this.store.proceedV6Artifact(artifactId);
+            this.refreshV6Hub();
+          },
+          onAddArtifactComment: async (artifactId: string, body: string): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            await this.store.createV6ReviewComment('artifact', artifactId, '', 0, 0, body);
+            this.refreshV6Hub();
+          },
+          onSubmitArtifactComments: async (artifactId: string): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            await this.store.submitV6ReviewComments('artifact', artifactId);
+            this.refreshV6Hub();
+          },
+          onSwitchBranch: async (tenantId: number): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            await this.store.switchRewindBranch(tenantId);
+            this.showV6Hub = false;
+            this.retryLoad();
+          },
+          onCreateSideQuestion: async (question: string): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            const label: string = question.length > 24 ? question.substring(0, 24) : question;
+            const created = await this.store.createSideQuestion(label);
+            if (created.chatId.length > 0) {
+              this.showV6Hub = false;
+              await this.switchSession(created.chatId, created.channel.length > 0 ? created.channel : 'web');
+              if (this.store !== null && question.trim().length > 0) {
+                await this.store.send(question.trim());
+              }
+            } else {
+              this.v6HubHint = '旁白会话创建失败';
+            }
+          },
+          onPromoteSideQuestion: async (chatId: string, label: string): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            const ok: boolean = await this.store.promoteSideQuestion(chatId, label);
+            this.toast(ok ? '已提升为侧边栏会话' : '提升失败');
+            this.refreshV6Hub();
+          },
+          onTogglePlanMode: async (): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            const next: string = this.sessionMode === 'plan' ? 'normal' : 'plan';
+            this.sessionMode = await this.store.setSessionMode(next);
+            this.toast(this.sessionMode === 'plan' ? '已开启 Plan Mode（只读规划）' : '已退出 Plan Mode');
+          },
+          onRefresh: () => {
+            this.refreshV6Hub();
+          },
+          onClose: () => {
+            this.showV6Hub = false;
+          },
+        })
+      }
+      if (this.showMemory) {
+        MemorySheet({
+          theme: this.themeName,
+          loading: this.memoryLoading,
+          items: this.v6Memories,
+          onRefresh: () => {
+            this.refreshMemories();
+          },
+          onUpdate: async (id: number, content: string, keywords: string, tags: string, importance: number): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            const ok: boolean = await this.store.updateMemory(id, content, keywords, tags, importance);
+            if (ok) {
+              this.refreshMemories();
+            }
+          },
+          onDelete: async (id: number): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            const ok: boolean = await this.store.deleteMemory(id);
+            if (ok) {
+              this.v6Memories = this.store.v6Memories.slice();
+            }
+          },
+          onClose: () => {
+            this.showMemory = false;
           },
         })
       }
@@ -7126,6 +7410,7 @@ struct Index {
           }.width('100%').height('100%').onClick(() => {
             this.showStatus = false;
     this.showReview = false;
+    this.showV6Hub = false;
           })
           // 会话状态面板（P1 抽出为组件：`components/StatusSheet.ets`）——判据仍在页面算，
           // 组件只吃算好的字符串 + 两个回调（弹层开关所有权留在页面，见 core/overlays.topOverlay）。
@@ -7147,6 +7432,7 @@ struct Index {
             onClose: () => {
               this.showStatus = false;
     this.showReview = false;
+    this.showV6Hub = false;
             },
             onOpenModel: () => {
               this.anim(() => {
@@ -8147,6 +8433,104 @@ struct Index {
       .borderWidth({ bottom: STROKE_HAIRLINE }).borderColor(this.barTint('rule'))
       .id('xbot-header')
 
+      // v6 极简状态条：子代理返回父会话 / 待决策 Ask / 产物 / Plan Mode 一键直达
+      if (this.isSubAgentChat() || this.v6Asks.length > 0 || this.v6Artifacts.length > 0 || this.sessionMode === 'plan') {
+        Row({ space: SPACE_XS }) {
+          if (this.isSubAgentChat()) {
+            Row({ space: 2 }) {
+              SymbolGlyph($r('sys.symbol.chevron_left'))
+                .fontSize(11)
+                .fontColor([this.barTint('accent')])
+              Text('返回父会话')
+                .fontSize(typeOf('type.micro').size)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.barTint('accent'))
+            }
+            .height(26)
+            .padding({ left: SPACE_XS, right: SPACE_XS })
+            .borderRadius(RADIUS_PILL)
+            .border({ width: STROKE_HAIRLINE, color: this.barTint('rule') })
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+            .onClick(() => {
+              const parsed: ParsedAgentChatID | undefined = parseAgentChatID(this.currentChat);
+              if (parsed !== undefined && parsed.parentChatId.length > 0) {
+                this.switchSession(parsed.parentChatId, parsed.parentChannel.length > 0 ? parsed.parentChannel : 'web');
+              }
+            })
+          }
+          if (this.sessionMode === 'plan') {
+            Row() {
+              Text('Plan Mode')
+                .fontSize(typeOf('type.micro').size)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.barTint('accent'))
+            }
+            .height(26)
+            .padding({ left: SPACE_XS, right: SPACE_XS })
+            .borderRadius(RADIUS_PILL)
+            .border({ width: STROKE_HAIRLINE, color: this.barTint('accent') })
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+            .onClick(() => {
+              this.openV6Hub(0);
+            })
+          }
+          if (this.v6Asks.length > 0) {
+            Row() {
+              Text(`${this.v6Asks.length} 待决策`)
+                .fontSize(typeOf('type.micro').size)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.barTint('accent'))
+            }
+            .height(26)
+            .padding({ left: SPACE_XS, right: SPACE_XS })
+            .borderRadius(RADIUS_PILL)
+            .border({ width: STROKE_HAIRLINE, color: this.barTint('accent') })
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+            .onClick(() => {
+              this.openV6Hub(0);
+            })
+          }
+          if (this.v6Artifacts.length > 0) {
+            Row() {
+              Text(`${this.v6Artifacts.length} 产物`)
+                .fontSize(typeOf('type.micro').size)
+                .fontColor(this.barTint('secondary'))
+            }
+            .height(26)
+            .padding({ left: SPACE_XS, right: SPACE_XS })
+            .borderRadius(RADIUS_PILL)
+            .border({ width: STROKE_HAIRLINE, color: this.barTint('rule') })
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+            .onClick(() => {
+              this.openV6Hub(1);
+            })
+          }
+          Blank().layoutWeight(1)
+          Row() {
+            Text('工作台')
+              .fontSize(typeOf('type.micro').size)
+              .fontColor(this.barTint('secondary'))
+          }
+          .height(26)
+          .padding({ left: SPACE_XS, right: SPACE_XS })
+          .borderRadius(RADIUS_PILL)
+          .border({ width: STROKE_HAIRLINE, color: this.barTint('rule') })
+          .alignItems(VerticalAlign.Center)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .onClick(() => {
+            this.openV6Hub(0);
+          })
+        }
+        .width('100%')
+        .padding({ left: SPACE_SM, right: SPACE_SM, top: 4, bottom: 4 })
+        .border({ width: { bottom: STROKE_HAIRLINE }, color: this.barTint('rule') })
+        .alignItems(VerticalAlign.Center)
+      }
+
       // 加载失败且列表为空 ⇒ 明确提示 + 重试（网络/代理故障时界面必须自解释）
       if (this.rows.length === 0 && this.loadErr.length > 0) {
         Column({ space: 8 }) {
@@ -8981,6 +9365,38 @@ struct Index {
           }, (it: AttachItem, i: number) => `${it.uid}#${it.status}`)
         }
         .width('100%').padding({ left: 10, right: SPACE_XXS, top: 6 })
+      }
+
+      // ── v6 Inline AskDock 横幅（紧贴输入区上方，待决策 Ask 一键直达）───────────
+      if (this.v6Asks.length > 0 && !this.switchSplash) {
+        Row({ space: SPACE_XS }) {
+          SymbolGlyph($r('sys.symbol.info_circle'))
+            .fontSize(15)
+            .fontColor([this.barTint('accent')])
+          Text(`${this.v6Asks.length} 条待拍板：${this.v6Asks[0].title}`)
+            .fontSize(typeOf('type.caption').size)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.pal().textPrimary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          Text('去处理')
+            .fontSize(typeOf('type.micro').size)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.barTint('accent'))
+        }
+        .width('100%')
+        .constraintSize({ minHeight: 38 })
+        .padding({ left: SPACE_MD, right: SPACE_MD, top: 6, bottom: 6 })
+        .margin({ bottom: SPACE_XXS })
+        .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+        .borderRadius(RADIUS_CARD)
+        .border({ width: STROKE_HAIRLINE, color: this.barTint('accent') })
+        .alignItems(VerticalAlign.Center)
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+        .onClick(() => {
+          this.openV6Hub(0);
+        })
       }
 
       // ── 待发队列托盘（web `workspace/panels/AgentPanel.tsx:1094` 的 `<StagingTray>` 排在
@@ -11343,6 +11759,8 @@ struct Index {
     this.showSelfCheck = false;
     this.showStatus = false;
     this.showReview = false;
+    this.showV6Hub = false;
+    this.showMemory = false;
     this.showModel = false;
     this.showSettingsPanel = false;
     this.closePanels();

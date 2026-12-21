@@ -46,7 +46,47 @@ import {
   SessionProjectStat, SessionSearchHit, SessionsListCursorData, SessionsListData,
   SessionsSearchData, SessionStatus, TodoItem, TokenUsage, UploadResult,
 } from './types';
-import { TurnFileContext } from './turnreview';
+import { TurnFileContext, TurnRevertRequest } from './turnreview';
+import {
+  V6Artifact,
+  V6ArtifactListEnvelopeWire,
+  V6ArtifactSseEnvelopeWire,
+  V6AskCard,
+  V6AskListEnvelopeWire,
+  V6AskRespondBody,
+  V6AskRespondResult,
+  V6AskRespondWire,
+  V6AskSseEnvelopeWire,
+  V6CreateCommentRequest,
+  V6LineageBranch,
+  V6MemoryDeleteRequest,
+  V6MemoryItem,
+  V6MemoryListEnvelopeWire,
+  V6MemoryUpdateRequest,
+  V6ModeRequest,
+  V6PromoteBranchRequest,
+  V6ReviewComment,
+  V6ReviewCommentListEnvelopeWire,
+  V6SessionLineage,
+  V6SessionLineageWire,
+  V6SessionSelectorBody,
+  V6SideForkRequest,
+  V6SideForkResponseWire,
+  V6SubmitCommentsRequest,
+  V6SwitchBranchRequest,
+  normalizeSessionMode,
+  parseArtifact,
+  parseArtifactListEnvelope,
+  parseAskCard,
+  parseAskListEnvelope,
+  parseAskSseEnvelope,
+  parseMemoryListEnvelope,
+  parseReviewCommentListEnvelope,
+  parseSessionLineage,
+  removeArtifactById,
+  upsertArtifact,
+  upsertAskCard,
+} from './interactions';
 import { FeedbackRatingsResp, FeedbackSaveResp, FeedbackSubmitReq, toggleFeedbackRating } from './msgfeedback';
 import { liveProbeVerdict, probePhaseActive, PROBE_STALL } from './liveprobe';
 import { normalizeLocale, setLocale, t as i18nT } from './i18n';
@@ -500,6 +540,15 @@ export class ChatStore {
   private history: ChatMessage[] = [];
 
   currentChatId: string = '';
+
+  // ── Unified v6 Interaction State (AskCard / Artifact / ReviewComments / Lineage / Side / Memory / PlanMode) ──
+  v6Asks: V6AskCard[] = [];
+  v6Artifacts: V6Artifact[] = [];
+  v6Comments: V6ReviewComment[] = [];
+  v6Branches: V6LineageBranch[] = [];
+  v6SideSessions: V6LineageBranch[] = [];
+  v6Memories: V6MemoryItem[] = [];
+  sessionMode: string = 'normal';
 
   /** 当前会话的 live 进度快照（对齐 web `liveProgressFromState`）。页面 live 尾块读它。 */
   /**
@@ -2493,6 +2542,10 @@ export class ChatStore {
     this.loadSessionSubscription().catch(() => {
       // 订阅查询非关键路径
     });
+    // v6 统一交互状态（待决策提问 / 产物 / 批注 / 分支与旁白 / Plan Mode）：打开会话时后台自动拉取。
+    this.loadV6SessionState().catch(() => {
+      // v6 状态非关键路径（旧后端缺路由时静默回退空集）
+    });
   }
 
   /**
@@ -4185,6 +4238,302 @@ export class ChatStore {
     return res;
   }
 
+  /** 回滚某轮次单个文件的改动（`POST /api/turn-diff/revert`）。 */
+  async revertTurnFile(turnID: number, filePath: string): Promise<boolean> {
+    if (this.currentChatId.length === 0 || turnID <= 0 || filePath.length === 0) {
+      return false;
+    }
+    try {
+      await this.http.post('/api/turn-diff/revert',
+        new TurnRevertRequest(this.channel, this.wireChatId(), turnID, filePath));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 后台拉取当前会话全量 v6 交互状态（打开/切换会话时自动调用）。 */
+  async loadV6SessionState(): Promise<void> {
+    if (this.currentChatId.length === 0) {
+      return;
+    }
+    await Promise.all([
+      this.fetchV6Asks(true),
+      this.fetchV6Artifacts(),
+      this.fetchV6ReviewComments(),
+      this.fetchSessionLineage(),
+      this.fetchSessionMode(),
+    ]);
+  }
+
+  /** 拉取 v6 待决策提问列表（`GET /api/asks` → `{ ok, items, global_pending }`）。 */
+  async fetchV6Asks(allSessions: boolean = true): Promise<V6AskCard[]> {
+    try {
+      const q: string = allSessions
+        ? '/api/asks?status=pending'
+        : `/api/asks?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}&status=pending`;
+      const env: V6AskListEnvelopeWire = await this.http.getAs<V6AskListEnvelopeWire>(q);
+      this.v6Asks = parseAskListEnvelope(env);
+      this.onUpdate();
+      return this.v6Asks;
+    } catch {
+      return this.v6Asks;
+    }
+  }
+
+  /** 回复 v6 AskCard（`POST /api/asks/{id}/respond`）。 */
+  async respondV6Ask(askId: string, action: string, selectedIds: string[], freeText: string): Promise<V6AskRespondResult> {
+    const res: V6AskRespondResult = new V6AskRespondResult();
+    const wire: V6AskRespondWire = await this.http.postAs<V6AskRespondWire>(
+      `/api/asks/${encodeURIComponent(askId)}/respond`,
+      new V6AskRespondBody(action, selectedIds, freeText),
+    );
+    if (wire.ask !== undefined) {
+      res.ask = parseAskCard(wire.ask);
+      this.v6Asks = upsertAskCard(this.v6Asks, res.ask);
+    }
+    res.dispatched = wire.dispatched === true;
+    res.dispatchError = wire.dispatch_error !== undefined ? wire.dispatch_error : '';
+    this.onUpdate();
+    return res;
+  }
+
+  /** 拉取当前会话的 v6 产物列表（`GET /api/artifacts` → `{ ok, items }`）。 */
+  async fetchV6Artifacts(): Promise<V6Artifact[]> {
+    if (this.currentChatId.length === 0) {
+      return [];
+    }
+    try {
+      const q: string = `/api/artifacts?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}`;
+      const env: V6ArtifactListEnvelopeWire = await this.http.getAs<V6ArtifactListEnvelopeWire>(q);
+      this.v6Artifacts = parseArtifactListEnvelope(env);
+      this.onUpdate();
+      return this.v6Artifacts;
+    } catch {
+      return this.v6Artifacts;
+    }
+  }
+
+  /** 按 ID 拉取单个 v6 产物完整文本正文（`GET /api/artifacts/{id}/content`）。 */
+  async fetchV6ArtifactDetail(artifactId: string): Promise<V6Artifact | null> {
+    try {
+      const content: string = await this.http.get(
+        `/api/artifacts/${encodeURIComponent(artifactId)}/content`,
+      );
+      let matched: V6Artifact | null = null;
+      for (let i = 0; i < this.v6Artifacts.length; i++) {
+        if (this.v6Artifacts[i].id === artifactId) {
+          matched = this.v6Artifacts[i];
+          break;
+        }
+      }
+      if (matched !== null) {
+        matched.content = content;
+        this.v6Artifacts = upsertArtifact(this.v6Artifacts, matched);
+        this.onUpdate();
+        return matched;
+      }
+      const fresh: V6Artifact = new V6Artifact();
+      fresh.id = artifactId;
+      fresh.content = content;
+      return fresh;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 批准产物并通知 Agent 继续执行（`POST /api/artifacts/{id}/proceed`）。 */
+  async proceedV6Artifact(artifactId: string): Promise<void> {
+    await this.http.post(`/api/artifacts/${encodeURIComponent(artifactId)}/proceed`, new Object());
+    await this.fetchV6Artifacts();
+  }
+
+  /** 拉取当前会话批注列表（`GET /api/review-comments` → `{ ok, items }`）。 */
+  async fetchV6ReviewComments(): Promise<V6ReviewComment[]> {
+    if (this.currentChatId.length === 0) {
+      return [];
+    }
+    try {
+      const q: string = `/api/review-comments?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}`;
+      const env: V6ReviewCommentListEnvelopeWire = await this.http.getAs<V6ReviewCommentListEnvelopeWire>(q);
+      this.v6Comments = parseReviewCommentListEnvelope(env);
+      this.onUpdate();
+      return this.v6Comments;
+    } catch {
+      return this.v6Comments;
+    }
+  }
+
+  /** 新建一条批注草稿（`POST /api/review-comments`）。 */
+  async createV6ReviewComment(
+    targetType: string,
+    targetId: string,
+    filePath: string,
+    lineStart: number,
+    lineEnd: number,
+    body: string,
+  ): Promise<void> {
+    if (this.currentChatId.length === 0 || body.trim().length === 0) {
+      return;
+    }
+    await this.http.post(
+      '/api/review-comments',
+      new V6CreateCommentRequest(this.channel, this.wireChatId(), targetType, targetId, filePath, lineStart, lineEnd, body),
+    );
+    await this.fetchV6ReviewComments();
+  }
+
+  /** 批量提交批注给 Agent（`POST /api/review-comments/submit`）。 */
+  async submitV6ReviewComments(targetType: string, targetId: string): Promise<void> {
+    if (this.currentChatId.length === 0) {
+      return;
+    }
+    await this.http.post(
+      '/api/review-comments/submit',
+      new V6SubmitCommentsRequest(this.channel, this.wireChatId(), targetType, targetId),
+    );
+    await this.fetchV6ReviewComments();
+  }
+
+  /** 拉取 Rewind 分支树与旁白会话谱系（`POST /api/chats/lineage`）。 */
+  async fetchSessionLineage(): Promise<V6LineageBranch[]> {
+    if (this.currentChatId.length === 0) {
+      return [];
+    }
+    try {
+      const raw: V6SessionLineageWire = await this.http.postAs<V6SessionLineageWire>(
+        '/api/chats/lineage',
+        new V6SessionSelectorBody(this.channel, this.wireChatId()),
+      );
+      const lin: V6SessionLineage = parseSessionLineage(raw);
+      this.v6Branches = lin.branches;
+      this.v6SideSessions = lin.sideSessions;
+      this.onUpdate();
+      return this.v6Branches;
+    } catch {
+      return this.v6Branches;
+    }
+  }
+
+  /** 开启一条基于当前上下文指针分叉的旁白提问会话（`/btw`，`POST /api/chats/fork` mode=side）。 */
+  async createSideQuestion(label: string): Promise<string> {
+    if (this.currentChatId.length === 0) {
+      return '';
+    }
+    const resp: V6SideForkResponseWire = await this.http.postAs<V6SideForkResponseWire>(
+      '/api/chats/fork',
+      new V6SideForkRequest(this.channel, this.wireChatId(), label.trim()),
+    );
+    await this.fetchSessionLineage();
+    return resp.chat_id !== undefined ? resp.chat_id : '';
+  }
+
+  /** 将旁白会话提升为侧栏可见的独立主会话（`POST /api/chats/promote`）。 */
+  async promoteSideQuestion(chatId: string, label: string = ''): Promise<void> {
+    if (chatId.length === 0) {
+      return;
+    }
+    await this.http.post('/api/chats/promote', new V6PromoteBranchRequest(this.channel, chatId, label));
+    await this.fetchSessionLineage();
+    await this.loadSessions();
+  }
+
+  /** 拉取长期记忆列表（`GET /api/memory?type=<t>&limit=100`）。 */
+  async fetchMemories(memType: string = 'all'): Promise<V6MemoryItem[]> {
+    try {
+      const q: string = `/api/memory?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}&type=${encodeURIComponent(memType)}&limit=100`;
+      const env: V6MemoryListEnvelopeWire = await this.http.getAs<V6MemoryListEnvelopeWire>(q);
+      this.v6Memories = parseMemoryListEnvelope(env);
+      this.onUpdate();
+      return this.v6Memories;
+    } catch {
+      return this.v6Memories;
+    }
+  }
+
+  /** 编辑一条长期记忆（`POST /api/memory/update`）。 */
+  async updateMemory(id: number, content: string, keywords: string, tags: string, importance: number): Promise<void> {
+    if (id <= 0 || content.trim().length === 0) {
+      return;
+    }
+    await this.http.post(
+      '/api/memory/update',
+      new V6MemoryUpdateRequest(this.channel, this.wireChatId(), id, content.trim(), keywords, tags, importance),
+    );
+    await this.fetchMemories('all');
+  }
+
+  /** 删除一条长期记忆（`POST /api/memory/delete`）。 */
+  async deleteMemory(id: number): Promise<void> {
+    if (id <= 0) {
+      return;
+    }
+    await this.http.post(
+      '/api/memory/delete',
+      new V6MemoryDeleteRequest(this.channel, this.wireChatId(), id),
+    );
+    await this.fetchMemories('all');
+  }
+
+  /** 切换当前会话到指定 Rewind 分支（`POST /api/chats/switch-branch`）。 */
+  async switchRewindBranch(targetTenantId: number): Promise<void> {
+    if (this.currentChatId.length === 0 || targetTenantId <= 0) {
+      return;
+    }
+    await this.http.post(
+      '/api/chats/switch-branch',
+      new V6SwitchBranchRequest(this.channel, this.wireChatId(), targetTenantId),
+    );
+    await this.fetchSessionLineage();
+  }
+
+  /** 读取当前会话执行模式（`GET /api/session/mode`）。 */
+  async fetchSessionMode(): Promise<string> {
+    if (this.currentChatId.length === 0) {
+      return this.sessionMode;
+    }
+    try {
+      const q: string = `/api/session/mode?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}`;
+      const raw: Record<string, Object> = await this.http.getAs<Record<string, Object>>(q);
+      const m: Object | undefined = raw['mode'];
+      this.sessionMode = normalizeSessionMode(typeof m === 'string' ? m : 'normal');
+      this.onUpdate();
+      return this.sessionMode;
+    } catch {
+      return this.sessionMode;
+    }
+  }
+
+  /** 切换当前会话执行模式（`POST /api/session/mode`：`normal` | `plan` | `autonomous`）。 */
+  async setSessionMode(mode: string): Promise<string> {
+    const target: string = normalizeSessionMode(mode);
+    if (this.currentChatId.length === 0) {
+      return this.sessionMode;
+    }
+    await this.http.post('/api/session/mode', new V6ModeRequest(this.channel, this.wireChatId(), target));
+    this.sessionMode = target;
+    this.onUpdate();
+    return this.sessionMode;
+  }
+
+  /** 拉取分页后台任务日志（`GET /api/tasks/log`）。 */
+  async fetchBgTaskLogPage(taskId: string, tail: number = 32768, beforeOffset: number = 0): Promise<string> {
+    if (taskId.length === 0) {
+      return '';
+    }
+    try {
+      let q: string = `/api/tasks/log?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}&task_id=${encodeURIComponent(taskId)}&tail=${tail}`;
+      if (beforeOffset > 0) {
+        q = `${q}&before_offset=${beforeOffset}`;
+      }
+      const raw: Record<string, Object> = await this.http.getAs<Record<string, Object>>(q);
+      const out: Object | undefined = raw['output'];
+      return typeof out === 'string' ? out : '';
+    } catch {
+      return '';
+    }
+  }
+
   /** 共享的 `get_active_progress` 快照（1s TTL + 按会话缓存；失败也缓存，避免风暴）。 */
   private async activeSnapshotCached(): Promise<ProgressEvent | null> {
     const key: string = this.wireChatId();
@@ -5225,6 +5574,52 @@ export class ChatStore {
       this.lastBgOutput = data;
       this.lastBgOutputSeq += 1;
       this.onUpdate();
+      return;
+    }
+    // ── v6 统一交互实时事件（ask_updated / artifact_updated / review_comments_updated）──
+    if (event === 'ask_updated') {
+      try {
+        const askEnv: V6AskSseEnvelopeWire = JSON.parse(data) as V6AskSseEnvelopeWire;
+        const parsed: V6AskCard = parseAskSseEnvelope(askEnv);
+        if (parsed.id.length > 0) {
+          this.v6Asks = upsertAskCard(this.v6Asks, parsed);
+          this.onUpdate();
+        }
+      } catch {
+        // ignore malformed frame
+      }
+      return;
+    }
+    if (event === 'artifact_updated') {
+      if (this.rawChatMatches(data)) {
+        try {
+          const artEnv: V6ArtifactSseEnvelopeWire = JSON.parse(data) as V6ArtifactSseEnvelopeWire;
+          if (artEnv.artifact_deleted_id !== undefined && artEnv.artifact_deleted_id.length > 0) {
+            this.v6Artifacts = removeArtifactById(this.v6Artifacts, artEnv.artifact_deleted_id);
+            this.onUpdate();
+          } else if (artEnv.artifact !== undefined && artEnv.artifact !== null) {
+            const parsed: V6Artifact = parseArtifact(artEnv.artifact);
+            if (parsed.id.length > 0) {
+              this.v6Artifacts = upsertArtifact(this.v6Artifacts, parsed);
+              this.onUpdate();
+            }
+          } else {
+            const fallback: V6Artifact = parseArtifact(artEnv as V6ArtifactSseEnvelopeWire);
+            if (fallback.id.length > 0) {
+              this.v6Artifacts = upsertArtifact(this.v6Artifacts, fallback);
+              this.onUpdate();
+            }
+          }
+        } catch {
+          // ignore malformed frame
+        }
+      }
+      return;
+    }
+    if (event === 'review_comments_updated') {
+      if (this.rawChatMatches(data)) {
+        this.fetchV6ReviewComments().catch(() => {});
+      }
       return;
     }
     let raw: Record<string, Object>;

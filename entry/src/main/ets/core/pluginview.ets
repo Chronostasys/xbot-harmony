@@ -424,7 +424,7 @@ export function pluginMetaText(version: string, state: string): string {
  *   **权威入口** —— 实测反证原生目录必然漏：`xbot.genui` 显示「0 个视图」⇒ 连「打开」都没有。
  *   ⛔ 与上面 4 → 5 同理：这里改了**必须**同批改 `components/PluginsSheet.ets` 的真实行数。
  */
-export const PANEL_FIXED_ENTRY_ROWS: number = 6;
+export const PANEL_FIXED_ENTRY_ROWS: number = 8;
 /**
  * ArkUI `Text` 的**默认行盒 / 字号**（本 SDK 实测，见文件头 ⑤ 实测表）：
  * `callout`(fs 14) → 16.5vp、`caption`(fs 12) → 14.1vp、`micro`(fs 10) → 12.0vp。

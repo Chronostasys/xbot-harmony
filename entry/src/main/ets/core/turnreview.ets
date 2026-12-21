@@ -339,3 +339,18 @@ export function formatRelativeTime(iso: string, nowMs: number): string {
   const d: Date = new Date(parsed);
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
+
+/** `/api/turn-diff/revert` 请求体（单文件或单块回滚）。 */
+export class TurnRevertRequest {
+  channel: string;
+  chat_id: string;
+  turn_id: number;
+  path: string;
+
+  constructor(channel: string, chatId: string, turnId: number, path: string) {
+    this.channel = channel;
+    this.chat_id = chatId;
+    this.turn_id = turnId;
+    this.path = path;
+  }
+}

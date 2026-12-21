@@ -96,6 +96,12 @@ export struct PluginsSheet {
    */
   onOpenGit: () => void = () => {
   };
+  /** 打开**工作台 v6**（提问 / 产物 / 分支与旁白 / Plan Mode）。 */
+  onOpenV6Hub: () => void = () => {
+  };
+  /** 打开**长期记忆管理面板**（`/api/memory`）。 */
+  onOpenMemory: () => void = () => {
+  };
   /** 打开某个插件面板（页面置 `panelUrl = p.url`）。 */
   onOpenPlugin: (p: PluginCatalogItem) => void = () => {
   };
@@ -210,6 +216,16 @@ export struct PluginsSheet {
         //    标签（「…（原生）」/「完整 Web UI」）已自带这一信息 ⇒ 删掉即少两行 chrome。
 
         List() {
+          ListItem() {
+            this.EntryRow('工作台 v6（提问 / 产物 / 分支）', $r('sys.symbol.info_circle'), (): void => {
+              this.onOpenV6Hub();
+            })
+          }
+          ListItem() {
+            this.EntryRow('长期记忆', $r('sys.symbol.doc_text'), (): void => {
+              this.onOpenMemory();
+            })
+          }
           // ── §21.122（用户 2026-10-14 定向）**权威入口**：web 插件管理面板 ────────────────
           // 全部插件/视图贡献点 + 启停/重载由 web 用插件自己声明的 contributes 渲染（原生零猜测，
           // 未来插件自动可用）。为什么放第一行：它是「支持 web 所有插件」的唯一不漏的入口
