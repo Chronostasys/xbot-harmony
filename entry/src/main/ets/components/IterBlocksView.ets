@@ -33,6 +33,10 @@ import {
 import {
   anchorsAt, COMPACTED_LABEL, compactionAnchorTitle, compactionAnchors, compactionCoordBadge,
   formatCompactionDensity, formatCompactionTime, splitMarker,
+  HANDOFF_KIND_RUNTIME, HANDOFF_SHEET_BODY_KEY, HANDOFF_SHEET_ITER_KEY,
+  HANDOFF_SHEET_OPEN_KEY, HANDOFF_SHEET_TS_KEY,
+  HandoffBullet, HandoffSection, ParsedHandoff,
+  handoffCapsuleStats, handoffTagDisplay, parseHandoffDocument,
 } from '../core/compaction';
 import { t as i18nT } from '../core/i18n';
 import { MarkdownView } from './MarkdownView';
@@ -1069,6 +1073,8 @@ struct CompactionDividerRow {
   }
   /** 展开态（真 @State ⇒ 点击可切换、子树重建）。 */
   @State open: boolean = false;
+  /** Handoff 视图模式：`structured` | `raw`。 */
+  @State handoffMode: string = 'structured';
   /** 复制反馈态（1.5s 后恢复）。 */
   @State copied: boolean = false;
   private copyTimer: number = -1;
@@ -1082,6 +1088,54 @@ struct CompactionDividerRow {
 
   private pal(): Palette {
     return paletteOf(this.themeId());
+  }
+
+  private parsedDoc(): ParsedHandoff {
+    return parseHandoffDocument(this.body);
+  }
+
+  private openFullSheet(): void {
+    if (this.body.length === 0) {
+      return;
+    }
+    AppStorage.setOrCreate<string>(HANDOFF_SHEET_BODY_KEY, this.body);
+    AppStorage.setOrCreate<number>(HANDOFF_SHEET_ITER_KEY, this.afterIteration);
+    AppStorage.setOrCreate<string>(HANDOFF_SHEET_TS_KEY, this.timestamp);
+    AppStorage.setOrCreate<boolean>(HANDOFF_SHEET_OPEN_KEY, true);
+  }
+
+  private tagFgColor(tag: string): string {
+    const p: Palette = this.pal();
+    if (tag === 'done/verified') {
+      return p.successText;
+    }
+    if (tag === 'done/unverified' || tag === 'modified') {
+      return p.warn;
+    }
+    if (tag === 'blocked') {
+      return p.dangerText;
+    }
+    if (tag === 'in-progress' || tag === 'read' || tag === 'searched') {
+      return p.accentText;
+    }
+    return p.textMuted;
+  }
+
+  private tagBgColor(tag: string): string {
+    const p: Palette = this.pal();
+    if (tag === 'done/verified') {
+      return withAlpha(p.success, 0.14);
+    }
+    if (tag === 'done/unverified' || tag === 'modified') {
+      return withAlpha(p.warn, 0.14);
+    }
+    if (tag === 'blocked') {
+      return withAlpha(p.dangerText, 0.14);
+    }
+    if (tag === 'in-progress' || tag === 'read' || tag === 'searched') {
+      return withAlpha(p.accent, 0.12);
+    }
+    return wellOf(p);
   }
 
   private copyBody(): void {
@@ -1121,9 +1175,9 @@ struct CompactionDividerRow {
             ],
           })
 
-        // 精密虚线遥测胶囊（对齐 web `CompactionDivider.tsx`：`Archive + 上下文已压缩 + ITER #N + Σ 6.2k + 00:32:45 + ⌄`）
+        // 精密虚线遥测胶囊（支持 Compaction v3 `# Session Handoff` 徽标与状态遥测）
         Row({ space: 5 }) {
-          SymbolGlyph($r('sys.symbol.archivebox'))
+          SymbolGlyph(this.parsedDoc().isHandoff ? $r('sys.symbol.doc_text') : $r('sys.symbol.archivebox'))
             .fontSize(12)
             .fontColor([withAlpha(this.pal().accent, 0.85)])
           Text(i18nT(COMPACTED_LABEL))
@@ -1131,6 +1185,17 @@ struct CompactionDividerRow {
             .fontWeight(FontWeight.Medium)
             .fontColor(this.open ? this.pal().textPrimary : this.pal().textSecondary)
             .maxLines(1)
+          if (this.parsedDoc().isHandoff) {
+            Text('HANDOFF')
+              .fontFamily('monospace')
+              .fontSize(8.5)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.pal().accentText)
+              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+              .backgroundColor(withAlpha(this.pal().accent, 0.14))
+              .borderRadius(RADIUS_FULL)
+              .maxLines(1)
+          }
           Text(compactionCoordBadge(this.afterIteration))
             .fontFamily('monospace')
             .fontSize(9.5)
@@ -1140,7 +1205,13 @@ struct CompactionDividerRow {
             .backgroundColor(wellOf(this.pal()))
             .borderRadius(4)
             .maxLines(1)
-          if (formatCompactionDensity(this.body.length).length > 0) {
+          if (handoffCapsuleStats(this.parsedDoc()).length > 0) {
+            Text(handoffCapsuleStats(this.parsedDoc()))
+              .fontFamily('monospace')
+              .fontSize(9.5)
+              .fontColor(this.parsedDoc().blockedCount > 0 ? this.pal().dangerText : this.pal().successText)
+              .maxLines(1)
+          } else if (formatCompactionDensity(this.body.length).length > 0) {
             Text(formatCompactionDensity(this.body.length))
               .fontFamily('monospace')
               .fontSize(9.5)
@@ -1172,13 +1243,12 @@ struct CompactionDividerRow {
         })
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .onClick(() => {
-          // 无正文 ⇒ 点击无操作（web：按钮存在但 `open && body` 才展开）
           if (this.body.length > 0) {
             this.open = !this.open;
           }
         })
 
-        // 右渐变发丝线（对齐 web `bg-gradient-to-l from-transparent via-border to-accent/35`）
+        // 右渐变发丝线
         Row()
           .height(1)
           .layoutWeight(1)
@@ -1194,15 +1264,17 @@ struct CompactionDividerRow {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      // 展开的 Memory Crystal 卡片（对齐 web `CompactionDivider.tsx:111-134`：顶栏 CAUSAL ANCHOR + Copy + Markdown 正文）
+      // 展开的 Handoff / Memory Crystal 卡片（支持结构化视图、原文切换、全屏阅读与复制）
       if (this.open && this.body.length > 0) {
         Column() {
           Row({ space: 6 }) {
             Row({ space: 5 }) {
-              SymbolGlyph($r('sys.symbol.star_fill'))
+              SymbolGlyph(this.parsedDoc().isHandoff ? $r('sys.symbol.doc_text') : $r('sys.symbol.star_fill'))
                 .fontSize(11)
                 .fontColor([this.pal().accentText])
-              Text(compactionAnchorTitle(this.afterIteration))
+              Text(this.parsedDoc().isHandoff
+                ? `SESSION HANDOFF · ${compactionCoordBadge(this.afterIteration)}`
+                : compactionAnchorTitle(this.afterIteration))
                 .fontFamily('monospace')
                 .fontSize(10)
                 .fontWeight(FontWeight.Medium)
@@ -1214,6 +1286,30 @@ struct CompactionDividerRow {
             }
             .layoutWeight(1)
             .alignItems(VerticalAlign.Center)
+
+            if (this.parsedDoc().isHandoff) {
+              Text(this.handoffMode === 'structured' ? '原文' : '结构化')
+                .fontFamily('monospace')
+                .fontSize(10)
+                .fontColor(this.pal().textSecondary)
+                .padding({ left: 6, right: 6, top: 3, bottom: 3 })
+                .backgroundColor(this.pal().surface)
+                .borderRadius(6)
+                .onClick(() => {
+                  this.handoffMode = this.handoffMode === 'structured' ? 'raw' : 'structured';
+                })
+            }
+
+            Text('全屏')
+              .fontFamily('monospace')
+              .fontSize(10)
+              .fontColor(this.pal().accentText)
+              .padding({ left: 6, right: 6, top: 3, bottom: 3 })
+              .backgroundColor(withAlpha(this.pal().accent, 0.12))
+              .borderRadius(6)
+              .onClick(() => {
+                this.openFullSheet();
+              })
 
             Row({ space: 4 }) {
               SymbolGlyph(this.copied ? $r('sys.symbol.checkmark') : $r('sys.symbol.rectangle_on_rectangle'))
@@ -1237,16 +1333,108 @@ struct CompactionDividerRow {
           .border({ width: { bottom: STROKE_HAIRLINE }, color: withAlpha(this.pal().border, 0.70) })
           .alignItems(VerticalAlign.Center)
 
+          // 文件路径元信息条（有实体 Handoff 文件时展示）
+          if (this.parsedDoc().isHandoff && this.parsedDoc().fileName.length > 0) {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.folder'))
+                .fontSize(11)
+                .fontColor([this.pal().accentText])
+              Text(this.parsedDoc().fileName)
+                .fontFamily('monospace')
+                .fontSize(10)
+                .fontColor(this.pal().textSecondary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+              if (this.parsedDoc().offloadCount > 0) {
+                Text(`📂 ${this.parsedDoc().offloadCount}`)
+                  .fontFamily('monospace')
+                  .fontSize(9.5)
+                  .fontColor(this.pal().textMuted)
+              }
+            }
+            .width('100%')
+            .padding({ left: SP_3, right: SP_3, top: 5, bottom: 5 })
+            .backgroundColor(this.pal().surface)
+            .border({ width: { bottom: STROKE_HAIRLINE }, color: withAlpha(this.pal().border, 0.55) })
+            .alignItems(VerticalAlign.Center)
+          }
+
           Scroll() {
-            Column() {
-              MarkdownView({
-                text: this.body,
-                onToast: this.onToast,
-                fontScale: this.fontScaleV * 0.88,
-                wrapCode: this.wrapCodeV,
-                theme: this.themeId(),
-                mdTheme: this.mdTheme,
-              })
+            Column({ space: 8 }) {
+              if (this.parsedDoc().isHandoff && this.handoffMode === 'structured') {
+                ForEach(this.parsedDoc().sections, (sec: HandoffSection) => {
+                  Column({ space: 4 }) {
+                    Row({ space: 6 }) {
+                      Text(sec.heading)
+                        .fontSize(FS_META)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(this.pal().textPrimary)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+                      if (sec.kind === HANDOFF_KIND_RUNTIME) {
+                        Text('HOST-VERIFIED')
+                          .fontFamily('monospace')
+                          .fontSize(8.5)
+                          .fontColor(this.pal().successText)
+                          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                          .backgroundColor(withAlpha(this.pal().success, 0.14))
+                          .borderRadius(RADIUS_FULL)
+                      }
+                    }
+                    .width('100%')
+                    .alignItems(VerticalAlign.Center)
+
+                    ForEach(sec.items, (item: HandoffBullet, idx: number) => {
+                      Row({ space: 5 }) {
+                        if (item.tag.length > 0) {
+                          Text(handoffTagDisplay(item.tag))
+                            .fontFamily('monospace')
+                            .fontSize(9)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(this.tagFgColor(item.tag))
+                            .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+                            .backgroundColor(this.tagBgColor(item.tag))
+                            .borderRadius(4)
+                            .maxLines(1)
+                            .flexShrink(0)
+                        } else {
+                          Text('•')
+                            .fontSize(FS_CAPTION)
+                            .fontColor(this.pal().textMuted)
+                            .flexShrink(0)
+                        }
+                        Text(item.text)
+                          .fontSize(FS_CAPTION * this.fontScaleV * 0.92)
+                          .lineHeight(FS_CAPTION * this.fontScaleV * 1.38)
+                          .fontColor(this.pal().textSecondary)
+                          .wordBreak(WordBreak.BREAK_WORD)
+                          .layoutWeight(1)
+                          .copyOption(CopyOptions.LocalDevice)
+                      }
+                      .width('100%')
+                      .padding({ left: item.indent * 10 })
+                      .alignItems(VerticalAlign.Top)
+                    }, (item: HandoffBullet, idx: number) => `${sec.id}#${idx}#${item.tag}#${item.text.length}`)
+                  }
+                  .width('100%')
+                  .padding(8)
+                  .backgroundColor(this.pal().surface)
+                  .borderRadius(R_MD)
+                  .border({ width: STROKE_HAIRLINE, color: withAlpha(this.pal().border, 0.65) })
+                  .alignItems(HorizontalAlign.Start)
+                }, (sec: HandoffSection) => `${sec.id}#${sec.heading}#${sec.items.length}`)
+              } else {
+                MarkdownView({
+                  text: this.body,
+                  onToast: this.onToast,
+                  fontScale: this.fontScaleV * 0.88,
+                  wrapCode: this.wrapCodeV,
+                  theme: this.themeId(),
+                  mdTheme: this.mdTheme,
+                })
+              }
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)

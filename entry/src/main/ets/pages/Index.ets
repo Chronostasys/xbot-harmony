@@ -187,7 +187,14 @@ import { WebSurface } from '../components/WebSurface';
 import { ContextRing } from '../components/ContextRing';
 import { ReviewSheet } from '../components/ReviewSheet';
 import { V6HubSheet } from '../components/V6HubSheet';
+import { HandoffSheet } from '../components/HandoffSheet';
 import { MemorySheet } from '../components/MemorySheet';
+import {
+  HANDOFF_SHEET_BODY_KEY,
+  HANDOFF_SHEET_ITER_KEY,
+  HANDOFF_SHEET_OPEN_KEY,
+  HANDOFF_SHEET_TS_KEY,
+} from '../core/compaction';
 import {
   V6Artifact,
   V6AskCard,
@@ -976,6 +983,10 @@ struct Index {
   @State reviewTotalRemoved: number = 0;
   @State reviewFocusPath: string = '';
   @State showV6Hub: boolean = false;
+  @StorageLink(HANDOFF_SHEET_OPEN_KEY) showHandoffSheet: boolean = false;
+  @StorageLink(HANDOFF_SHEET_BODY_KEY) handoffSheetBody: string = '';
+  @StorageLink(HANDOFF_SHEET_ITER_KEY) handoffSheetIter: number = 0;
+  @StorageLink(HANDOFF_SHEET_TS_KEY) handoffSheetTs: string = '';
   @State v6HubTab: number = 0;
   @State v6HubLoading: boolean = false;
   @State v6HubHint: string = '';
@@ -2359,6 +2370,10 @@ struct Index {
     }
     if (this.showMemory) {
       this.showMemory = false;
+      return true;
+    }
+    if (this.showHandoffSheet) {
+      this.showHandoffSheet = false;
       return true;
     }
     if (this.showV6Hub) {
@@ -7271,7 +7286,11 @@ struct Index {
           },
         })
       }
-      if (this.showV6Hub) {
+      if (this.showHandoffSheet) {
+      this.showHandoffSheet = false;
+      return true;
+    }
+    if (this.showV6Hub) {
         V6HubSheet({
           theme: this.themeName,
           initialTab: this.v6HubTab,
@@ -7375,6 +7394,23 @@ struct Index {
           },
           onClose: () => {
             this.showV6Hub = false;
+          },
+        })
+      }
+      if (this.showHandoffSheet) {
+        HandoffSheet({
+          body: this.handoffSheetBody,
+          afterIteration: this.handoffSheetIter,
+          timestamp: this.handoffSheetTs,
+          theme: this.themeName,
+          mdTheme: this.mdTheme,
+          fontScaleV: this.fontScaleV,
+          wrapCodeV: this.wrapCodeV,
+          onToast: (msg: string): void => {
+            this.toast(msg);
+          },
+          onClose: (): void => {
+            this.showHandoffSheet = false;
           },
         })
       }

@@ -244,3 +244,324 @@ export function toHistoryCompactions(raw: HistoryCompaction[] | null | undefined
   }
   return out;
 }
+
+// ── Compaction v3 `# Session Handoff` 结构化解析器（纯 TS/ArkTS，零 @ohos 依赖）────
+
+export const HANDOFF_SHEET_OPEN_KEY: string = 'handoffSheetOpen';
+export const HANDOFF_SHEET_BODY_KEY: string = 'handoffSheetBody';
+export const HANDOFF_SHEET_ITER_KEY: string = 'handoffSheetIter';
+export const HANDOFF_SHEET_TS_KEY: string = 'handoffSheetTs';
+
+export const HANDOFF_KIND_GOAL: string = 'goal';
+export const HANDOFF_KIND_CONSTRAINTS: string = 'constraints';
+export const HANDOFF_KIND_PROGRESS: string = 'progress';
+export const HANDOFF_KIND_FILES: string = 'files';
+export const HANDOFF_KIND_NEXT: string = 'next';
+export const HANDOFF_KIND_RUNTIME: string = 'runtime';
+export const HANDOFF_KIND_OTHER: string = 'other';
+
+const KNOWN_HANDOFF_TAGS: string[] = [
+  'done/verified',
+  'done/unverified',
+  'in-progress',
+  'blocked',
+  'paused',
+  'pending',
+  'modified',
+  'read',
+  'searched',
+];
+
+export class HandoffBullet {
+  tag: string = '';
+  text: string = '';
+  indent: number = 0;
+}
+
+export class HandoffSection {
+  id: string = '';
+  heading: string = '';
+  kind: string = HANDOFF_KIND_OTHER;
+  body: string = '';
+  items: HandoffBullet[] = [];
+}
+
+export class ParsedHandoff {
+  isHandoff: boolean = false;
+  rawBody: string = '';
+  filePath: string = '';
+  fileName: string = '';
+  sessionId: string = '';
+  createdAt: string = '';
+  selfContained: boolean = false;
+  sections: HandoffSection[] = [];
+  verifiedCount: number = 0;
+  unverifiedCount: number = 0;
+  inProgressCount: number = 0;
+  blockedCount: number = 0;
+  modifiedCount: number = 0;
+  offloadCount: number = 0;
+}
+
+function classifyHandoffSectionKind(heading: string): string {
+  const lower: string = heading.trim().toLowerCase();
+  if (lower.indexOf('goal') >= 0 && lower.indexOf('request') >= 0) {
+    return HANDOFF_KIND_GOAL;
+  }
+  if (lower.indexOf('constraint') >= 0 || lower.indexOf('decision') >= 0) {
+    return HANDOFF_KIND_CONSTRAINTS;
+  }
+  if (lower.indexOf('progress') >= 0 || lower.indexOf('status') >= 0) {
+    return HANDOFF_KIND_PROGRESS;
+  }
+  if (lower.indexOf('file') >= 0 || lower.indexOf('codebase') >= 0) {
+    return HANDOFF_KIND_FILES;
+  }
+  if (lower.indexOf('next action') >= 0 || lower.indexOf('next step') >= 0) {
+    return HANDOFF_KIND_NEXT;
+  }
+  if (lower.indexOf('live runtime state') >= 0 || lower.indexOf('host-verified') >= 0) {
+    return HANDOFF_KIND_RUNTIME;
+  }
+  return HANDOFF_KIND_OTHER;
+}
+
+function extractHandoffBaseName(filePath: string): string {
+  const trimmed: string = filePath.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  const slash: number = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  return slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
+}
+
+function isKnownHandoffTag(tag: string): boolean {
+  for (let i = 0; i < KNOWN_HANDOFF_TAGS.length; i++) {
+    if (KNOWN_HANDOFF_TAGS[i] === tag) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseHandoffBullet(rawLine: string, indent: number): HandoffBullet | null {
+  let text: string = rawLine.trim();
+  if (text.length === 0 || text === '(none)') {
+    return null;
+  }
+  // 去掉可选包裹反引号 `` `[done/verified]` ``
+  if (text.startsWith('`[')) {
+    const endTick: number = text.indexOf(']`');
+    if (endTick > 2) {
+      text = `[${text.substring(2, endTick)}] ${text.substring(endTick + 2).trim()}`;
+    }
+  }
+  const item: HandoffBullet = new HandoffBullet();
+  item.indent = indent;
+  if (text.startsWith('[')) {
+    const closeIdx: number = text.indexOf(']');
+    if (closeIdx > 1) {
+      const cand: string = text.substring(1, closeIdx).trim().toLowerCase();
+      if (isKnownHandoffTag(cand)) {
+        item.tag = cand;
+        item.text = text.substring(closeIdx + 1).trim();
+        return item;
+      }
+    }
+  }
+  item.text = text;
+  return item;
+}
+
+function countDistinctOffloads(text: string): number {
+  const seen: Set<string> = new Set();
+  const re: RegExp = /offload:(ol_[a-f0-9]+)/g;
+  let m: RegExpExecArray | null = re.exec(text);
+  while (m !== null) {
+    if (m.length > 1 && m[1].length > 0) {
+      seen.add(m[1]);
+    }
+    m = re.exec(text);
+  }
+  return seen.size;
+}
+
+function parseHandoffSectionItems(body: string): HandoffBullet[] {
+  const lines: string[] = body.split('\n');
+  const items: HandoffBullet[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    const trimmed: string = line.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    let leadSpaces: number = 0;
+    while (leadSpaces < line.length && line.charAt(leadSpaces) === ' ') {
+      leadSpaces++;
+    }
+    let rest: string = trimmed;
+    let isBullet: boolean = false;
+    if (trimmed.startsWith('- ') || trimmed.startsWith('* ') || trimmed.startsWith('+ ')) {
+      isBullet = true;
+      rest = trimmed.substring(2);
+    } else {
+      // 有序列表 `1. xxx`
+      let d: number = 0;
+      while (d < trimmed.length && trimmed.charAt(d) >= '0' && trimmed.charAt(d) <= '9') {
+        d++;
+      }
+      if (d > 0 && d + 1 < trimmed.length && trimmed.charAt(d) === '.' && trimmed.charAt(d + 1) === ' ') {
+        isBullet = true;
+        rest = trimmed.substring(d + 2);
+      }
+    }
+    if (isBullet) {
+      const indent: number = Math.min(2, Math.floor(leadSpaces / 2));
+      const parsed: HandoffBullet | null = parseHandoffBullet(rest, indent);
+      if (parsed !== null) {
+        items.push(parsed);
+      }
+    } else if (items.length > 0 && leadSpaces >= 2) {
+      const prev: HandoffBullet = items[items.length - 1];
+      prev.text = `${prev.text}\n${trimmed}`;
+    } else if (trimmed !== '(none)') {
+      const plain: HandoffBullet = new HandoffBullet();
+      plain.text = trimmed;
+      items.push(plain);
+    }
+  }
+  return items;
+}
+
+/**
+ * 解析 Compaction v3 `# Session Handoff` 文档（兼容带/不带 `[Compacted context]` 首行，
+ * 以及旧版非 Handoff 摘要）。
+ */
+export function parseHandoffDocument(content: string | undefined): ParsedHandoff {
+  const out: ParsedHandoff = new ParsedHandoff();
+  const c: string = content !== undefined && content !== null ? content : '';
+  const trimmed: string = c.trimStart();
+  let rawBody: string = trimmed;
+  if (trimmed.startsWith('[Compacted context]')) {
+    const nl: number = trimmed.indexOf('\n');
+    rawBody = nl === -1 ? '' : trimmed.substring(nl + 1).trim();
+  }
+  out.rawBody = rawBody;
+  if (rawBody.length === 0) {
+    return out;
+  }
+
+  const lines: string[] = rawBody.split('\n');
+  let hasTitle: boolean = false;
+  let inCodeFence: boolean = false;
+  let currentHeading: string = '';
+  let currentLines: string[] = [];
+
+  const flush = (): void => {
+    if (currentHeading.length === 0) {
+      return;
+    }
+    const sec: HandoffSection = new HandoffSection();
+    sec.id = `sec_${out.sections.length}`;
+    sec.heading = currentHeading;
+    sec.kind = classifyHandoffSectionKind(currentHeading);
+    sec.body = currentLines.join('\n').trim();
+    sec.items = parseHandoffSectionItems(sec.body);
+    out.sections.push(sec);
+    currentHeading = '';
+    currentLines = [];
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line: string = lines[i];
+    const t: string = line.trim();
+    if (t.startsWith('```')) {
+      inCodeFence = !inCodeFence;
+    }
+    if (!inCodeFence && currentHeading.length === 0) {
+      if (t === '# Session Handoff' || t.startsWith('# Session Handoff ')) {
+        hasTitle = true;
+        continue;
+      }
+      if (t.startsWith('>')) {
+        const meta: string = t.substring(1).trim();
+        if (meta.startsWith('Handoff file:')) {
+          out.filePath = meta.substring('Handoff file:'.length).trim();
+          out.fileName = extractHandoffBaseName(out.filePath);
+          continue;
+        }
+        if (meta.startsWith('Session:')) {
+          out.sessionId = meta.substring('Session:'.length).trim();
+          continue;
+        }
+        if (meta.startsWith('Created:')) {
+          out.createdAt = meta.substring('Created:'.length).trim();
+          continue;
+        }
+        if (meta.toLowerCase().startsWith('self-contained:')) {
+          out.selfContained = true;
+          continue;
+        }
+      }
+    }
+    if (!inCodeFence && t.startsWith('## ')) {
+      flush();
+      currentHeading = t.substring(3).trim();
+      continue;
+    }
+    if (currentHeading.length > 0) {
+      currentLines.push(line);
+    }
+  }
+  flush();
+
+  out.isHandoff = hasTitle && out.sections.length > 0;
+  out.offloadCount = countDistinctOffloads(rawBody);
+  for (let i = 0; i < out.sections.length; i++) {
+    const items: HandoffBullet[] = out.sections[i].items;
+    for (let j = 0; j < items.length; j++) {
+      const tag: string = items[j].tag;
+      if (tag === 'done/verified') {
+        out.verifiedCount++;
+      } else if (tag === 'done/unverified') {
+        out.unverifiedCount++;
+      } else if (tag === 'in-progress') {
+        out.inProgressCount++;
+      } else if (tag === 'blocked') {
+        out.blockedCount++;
+      } else if (tag === 'modified') {
+        out.modifiedCount++;
+      }
+    }
+  }
+  return out;
+}
+
+/** 胶囊上精炼展示的 Handoff 状态短标（如 `✓3 · ✕1`）。 */
+export function handoffCapsuleStats(doc: ParsedHandoff): string {
+  if (!doc.isHandoff) {
+    return '';
+  }
+  const parts: string[] = [];
+  if (doc.verifiedCount > 0) {
+    parts.push(`✓${doc.verifiedCount}`);
+  }
+  if (doc.blockedCount > 0) {
+    parts.push(`✕${doc.blockedCount}`);
+  }
+  if (parts.length === 0 && doc.sections.length > 0) {
+    parts.push(`${doc.sections.length}段`);
+  }
+  return parts.join(' ');
+}
+
+/** 认知/代码库标签短文案。 */
+export function handoffTagDisplay(tag: string): string {
+  if (tag === 'done/verified') {
+    return 'verified';
+  }
+  if (tag === 'done/unverified') {
+    return 'unverified';
+  }
+  return tag;
+}
