@@ -7338,10 +7338,11 @@ struct Index {
               return;
             }
             const label: string = question.length > 24 ? question.substring(0, 24) : question;
-            const created = await this.store.createSideQuestion(label);
-            if (created.chatId.length > 0) {
+            const createdChatId: string = await this.store.createSideQuestion(label);
+            if (createdChatId.length > 0) {
               this.showV6Hub = false;
-              await this.switchSession(created.chatId, created.channel.length > 0 ? created.channel : 'web');
+              const ch: string = this.store.channel.length > 0 ? this.store.channel : 'web';
+              await this.switchSession(createdChatId, ch);
               if (this.store !== null && question.trim().length > 0) {
                 await this.store.send(question.trim());
               }
@@ -7353,8 +7354,12 @@ struct Index {
             if (this.store === null) {
               return;
             }
-            const ok: boolean = await this.store.promoteSideQuestion(chatId, label);
-            this.toast(ok ? '已提升为侧边栏会话' : '提升失败');
+            try {
+              await this.store.promoteSideQuestion(chatId, label);
+              this.toast('已提升为侧边栏会话');
+            } catch {
+              this.toast('提升失败');
+            }
             this.refreshV6Hub();
           },
           onTogglePlanMode: async (): Promise<void> => {
@@ -7385,18 +7390,22 @@ struct Index {
             if (this.store === null) {
               return;
             }
-            const ok: boolean = await this.store.updateMemory(id, content, keywords, tags, importance);
-            if (ok) {
-              this.refreshMemories();
+            try {
+              await this.store.updateMemory(id, content, keywords, tags, importance);
+              this.v6Memories = this.store.v6Memories.slice();
+            } catch {
+              this.toast('更新记忆失败');
             }
           },
           onDelete: async (id: number): Promise<void> => {
             if (this.store === null) {
               return;
             }
-            const ok: boolean = await this.store.deleteMemory(id);
-            if (ok) {
+            try {
+              await this.store.deleteMemory(id);
               this.v6Memories = this.store.v6Memories.slice();
+            } catch {
+              this.toast('删除记忆失败');
             }
           },
           onClose: () => {
@@ -8455,8 +8464,8 @@ struct Index {
             .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
             .onClick(() => {
               const parsed: ParsedAgentChatID | undefined = parseAgentChatID(this.currentChat);
-              if (parsed !== undefined && parsed.parentChatId.length > 0) {
-                this.switchSession(parsed.parentChatId, parsed.parentChannel.length > 0 ? parsed.parentChannel : 'web');
+              if (parsed !== undefined && parsed.parentChatID.length > 0) {
+                this.switchSession(parsed.parentChatID, parsed.parentChannel.length > 0 ? parsed.parentChannel : 'web');
               }
             })
           }
@@ -13466,7 +13475,7 @@ struct Index {
           envelope: row.notification,
           fallbackContent: row.content,
           inline: false,
-          theme: this.themeId(),
+          theme: this.themeName,
           mdTheme: this.mdThemeId(),
           fontScaleV: this.fontScale(),
           wrapCodeV: this.wrapCode(),
@@ -13477,7 +13486,7 @@ struct Index {
             return this.loadImageBytes(src);
           },
           onToast: (msg: string) => {
-            this.showToast(msg);
+            this.toast(msg);
           },
           onCopy: (text: string, what: string) => {
             this.copyText(text, what);

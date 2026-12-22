@@ -99,14 +99,10 @@ export interface V6ArtifactListEnvelopeWire {
   items?: V6ArtifactWire[];
 }
 
-export interface V6ArtifactSseEnvelopeWire {
+export interface V6ArtifactSseEnvelopeWire extends V6ArtifactWire {
   type?: string;
-  channel?: string;
-  chat_id?: string;
   artifact?: V6ArtifactWire;
   artifact_deleted_id?: string;
-  // fallback if bare Artifact
-  id?: string;
 }
 
 export interface V6ReviewCommentAnchorWire {
