@@ -5,6 +5,8 @@
  * 这样原生端的渲染/状态行为与 web 由**代码同一性**保证一致，而不是靠我"照着理解再写"。
  */
 
+import type { NotificationEnvelope } from './notification'
+
 /** Goal info (mirrors Go protocol.GoalInfo). */
 export interface GoalInfo {
   objective: string
@@ -96,6 +98,8 @@ export interface WebIteration {
   /** 该迭代 spawn 的 SubAgent 树（迭代边界冻结）。后台 SubAgent 的进度
    * 归属到原迭代渲染，不漂移到最新迭代。 */
   subAgents?: WebSubAgentProgress[]
+  /** 该迭代边界注入的系统通知（bg_task / subagent / cron / interrupt / cancel 等）。 */
+  notifications?: NotificationEnvelope[]
   /**
    * 该迭代的**工具详情**（summary/args/detail/tool_hints）未随历史载荷下发
    * （后端 `tools_folded`；缺省 false = 完整）。
@@ -254,6 +258,7 @@ export interface ChatMessage {
   sending?: boolean;
   queued?: boolean;
   isNotification?: boolean;
+  notification?: NotificationEnvelope;
   eventSeq?: number;
   standalone?: boolean;
   anchorTurnID?: number;

@@ -9,6 +9,7 @@
  * 适配层形状：输入是**结构**接口（不 import `.ets`），由调用方（store）传 `ChatMessage[]`。
  */
 import type { Block, Compaction, LegacyLine, LiveIter, State, SubAgentNode, ToolRec, TurnRec, UserLine } from './model_types';
+import type { NotificationEnvelope } from './notification';
 import { newTurn, toolStatusOf } from './model_types';
 import { mergeModelCompactions, mergeToolLists } from './model_step';
 
@@ -21,6 +22,7 @@ export interface WireHistoryMessage {
   readonly dbID?: number;
   readonly timestamp?: string;
   readonly isNotification?: boolean;
+  readonly notification?: NotificationEnvelope;
   readonly iterations?: readonly WireHistoryIteration[];
   readonly regionsBefore?: number;
   readonly droppedBefore?: number;
@@ -53,6 +55,7 @@ export interface WireHistoryIteration {
   readonly reasoning?: string;
   readonly tools?: readonly WireHistoryTool[];
   readonly genui?: string;
+  readonly notifications?: readonly NotificationEnvelope[];
   readonly subAgents?: readonly WireSubAgent[];
 }
 
@@ -145,6 +148,7 @@ function wireIterToBlock(w: WireHistoryIteration): Block {
     reasoning: w.reasoning !== undefined ? w.reasoning : '',
     tools,
     subAgents: toSubAgentNodes(w.subAgents),
+    notifications: w.notifications !== undefined && w.notifications.length > 0 ? w.notifications : undefined,
     genui: w.genui !== undefined ? w.genui : '',
     cancelled: false,
   };
@@ -175,7 +179,8 @@ function toUserLine(m: WireHistoryMessage): UserLine {
     id: m.id,
     content: m.content,
     timestamp: m.timestamp !== undefined ? m.timestamp : '',
-    isNotification: m.isNotification === true,
+    isNotification: m.isNotification === true || m.notification !== undefined,
+    notification: m.notification,
     queued: false,
     sending: false,
     requestID: null,

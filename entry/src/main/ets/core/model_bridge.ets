@@ -114,6 +114,9 @@ export function toHistoryIteration(b: Block, live: boolean = false): HistoryIter
     }
     out.subAgents = subs;
   }
+  if (b.notifications !== undefined && b.notifications.length > 0) {
+    out.notifications = [...b.notifications];
+  }
   blockByBlock.set(b as Object, out);
   return out;
 }
@@ -140,6 +143,7 @@ function wireIters(its: readonly WebIteration[]): WireHistoryIteration[] {
       tools: its[i].tools,
       // ⛔ 子代理树必须一起水合：历史重载后卡片不能凭空消失（逐迭代冻结，与 web 同源）。
       subAgents: its[i].subAgents,
+      notifications: its[i].notifications,
     });
   }
   return out;
@@ -172,6 +176,7 @@ export function historyEventToWire(ev: DomainEvent): WireHistoryMessage[] {
       out.push({
         id: `turn-${t.id}-user`, role: 'user', content: t.user.content, turnID: t.id,
         timestamp: t.user.timestamp, isNotification: t.user.isNotification,
+        notification: t.user.notification,
       });
     }
     const its: readonly WebIteration[] = t.phase.kind === 'committed'
@@ -361,7 +366,7 @@ export function stepEvent(st: State, ev: DomainEvent, chat: string, cancelTurn?:
   //   （见 `endingTurnOf` 的长注释）——否则该轮永不 `final`，行恒 `isLive`。
   const fallbackTurn: number = needsEndingTurn(ev)
     ? endingTurnOf(st)
-    : (ev.type === 'turn_compacted' && (ev.turnID === null || ev.turnID === undefined) ? endingTurnOf(st) : 0);
+    : ((ev.type === 'turn_compacted' || ev.type === 'notification_injected') && (ev.turnID === null || ev.turnID === undefined) ? endingTurnOf(st) : 0);
   // ⛔ **取消的归属**（2026-10-24 用户点名的竞态）：turn-less 的 cancel ack 只能收尾
   //   "用户按下取消时正在跑的那一轮" —— 那个轮号**客户端自己知道**（`store.performCancel`
   //   记的 `cancelTurn`），不需要猜。
@@ -401,6 +406,7 @@ function fillUser(row: ChatRow, r: PUserRow): void {
   row.completedBlocks = [];
   row.isLive = false;
   row.isNotification = r.isNotification;
+  row.notification = r.notification !== undefined ? r.notification : null;
   row.sending = r.sending;
   row.queued = r.queued;
   row.regionsBefore = 0;
@@ -433,6 +439,7 @@ function fillAssistant(row: ChatRow, r: PAssistantRow, isLive: boolean): void {
   row.completedBlocks = committed;
   row.isLive = isLive;
   row.isNotification = false;
+  row.notification = null;
   row.sending = false;
   row.queued = false;
   row.regionsBefore = r.regionsBefore;

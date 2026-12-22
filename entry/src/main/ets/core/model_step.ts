@@ -16,10 +16,12 @@
  */
 import type {
   AckIntent, Block, ChatID, Compaction, CompactionFrame, DetailInput, DoneFrame, Effect, FailIntent, FinalFrame, Frame, IterNum, KeepaliveFrame,
-  LiveIter, OpenFrame, SendIntent, SessionFrame, State, StepResult, TickFrame, ToolMeta, ToolRec, ToolStatus,
+  LiveIter, NotificationFrame, OpenFrame, SendIntent, SessionFrame, State, StepResult, TickFrame, ToolMeta, ToolRec, ToolStatus,
   Seq, ToolTick, TurnID, TurnRec, UserLine, TextPatch,
 } from './model_types';
 import { newTurn } from './model_types';
+import { notificationSignature } from './notification';
+import type { NotificationEnvelope } from './notification';
 import { rememberToolDetail } from './toollayer';
 
 // ─── 小工具（纯函数）─────────────────────────────────────────
@@ -740,6 +742,52 @@ function onCompaction(s: State, f: CompactionFrame): StepResult {
   return { state: { ...s, seq: seqAfter(s, f), turns }, effects: [] };
 }
 
+function appendBlockNotification(
+  blocks: readonly Block[],
+  iteration: IterNum,
+  env: NotificationEnvelope,
+): readonly Block[] {
+  const sig: string = notificationSignature(env);
+  const idx: number = blocks.findIndex((b: Block) => b.iteration === iteration);
+  if (idx >= 0) {
+    const existing: Block = blocks[idx];
+    const prev: readonly NotificationEnvelope[] = existing.notifications !== undefined ? existing.notifications : [];
+    for (let i = 0; i < prev.length; i++) {
+      if (notificationSignature(prev[i]) === sig) {
+        return blocks;
+      }
+    }
+    const next: Block[] = blocks.slice();
+    next[idx] = { ...existing, notifications: [...prev, env] };
+    return next;
+  }
+  const created: Block = {
+    iteration,
+    content: '',
+    reasoning: '',
+    tools: EMPTY_TOOLS,
+    subAgents: [],
+    notifications: [env],
+    genui: '',
+    cancelled: false,
+  };
+  return [...blocks, created].sort((a: Block, b: Block) => a.iteration - b.iteration);
+}
+
+function onNotification(s: State, f: NotificationFrame): StepResult {
+  const t: TurnRec | undefined = s.turns.get(f.turn);
+  if (t === undefined) {
+    return { state: { ...s, seq: seqAfter(s, f) }, effects: [] };
+  }
+  const nextBlocks: readonly Block[] = appendBlockNotification(t.blocks, f.iteration, f.notification);
+  if (nextBlocks === t.blocks) {
+    return { state: { ...s, seq: seqAfter(s, f) }, effects: [] };
+  }
+  const turns = new Map<TurnID, TurnRec>(s.turns);
+  turns.set(f.turn, { ...t, blocks: nextBlocks });
+  return { state: { ...s, seq: seqAfter(s, f), turns }, effects: [] };
+}
+
 
 /** 块是否**空壳**（无正文/思考/工具/子代理且未取消）——"在飞快照"的占位形态。 */
 function isShellBlock(b: Block): boolean {
@@ -1177,7 +1225,7 @@ function onFail(s: State, f: FailIntent): StepResult {
 
 function isFrame(x: Frame | { kind: string }): x is Frame {
   const k = (x as { kind: string }).kind;
-  return k === 'open' || k === 'tick' || k === 'done' || k === 'final' || k === 'session' || k === 'keepalive' || k === 'compaction';
+  return k === 'open' || k === 'tick' || k === 'done' || k === 'final' || k === 'session' || k === 'keepalive' || k === 'compaction' || k === 'notification';
 }
 
 /**
@@ -1286,6 +1334,7 @@ export function step(s: State, input: Frame | SendIntent | AckIntent | FailInten
       case 'session': return onSession(s, fr);
       case 'keepalive': return onKeepalive(s, fr);
       case 'compaction': return onCompaction(s, fr);
+      case 'notification': return onNotification(s, fr);
       default: return { state: s, effects: [] };
     }
   }

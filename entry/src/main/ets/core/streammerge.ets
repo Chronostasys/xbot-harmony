@@ -481,6 +481,9 @@ export function rowVisibleChars(row: ChatRow): number {
     if (it.tools !== undefined && it.tools.length > 0) {
       n += 1;
     }
+    if (it.notifications !== undefined && it.notifications.length > 0) {
+      n += 1;
+    }
   }
   return n;
 }

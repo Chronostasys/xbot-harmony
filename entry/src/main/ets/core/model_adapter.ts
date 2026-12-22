@@ -16,9 +16,10 @@
  *
  * ⛔ 适配层**只做搬运**：不合并、不去重、不比较内容 —— 所有判据都在 `step.ts` 一处。
  */
-import type { AckIntent, Block, CompactionFrame, DetailInput, DoneFrame, FailIntent, FinalFrame, Frame, IterNum, OpenFrame,
+import type { AckIntent, Block, CompactionFrame, DetailInput, DoneFrame, FailIntent, FinalFrame, Frame, IterNum, NotificationFrame, OpenFrame,
   SendIntent, SessionFrame, State, SubAgentNode, TextPatch, TickFrame, ToolMeta, ToolRec, ToolStatus, ToolTick,
   TurnID, TurnRec, UserLine, LegacyLine, Compaction } from './model_types';
+import type { NotificationEnvelope } from './notification';
 import { newTurn, toolStatusOf } from './model_types';
 
 // ─── 老 wire 的最小结构面（结构化类型；避免 import 旧类型文件造成的循环）──
@@ -51,6 +52,7 @@ interface WireIteration {
   readonly reasoning?: string;
   readonly tools?: readonly WireTool[];
   readonly subAgents?: readonly SubAgentNode[];
+  readonly notifications?: readonly NotificationEnvelope[];
   readonly genui?: string;
   readonly toolsFolded?: boolean;
 }
@@ -76,6 +78,7 @@ interface WireUser {
   readonly content: string;
   readonly timestamp: string;
   readonly isNotification: boolean;
+  readonly notification?: NotificationEnvelope;
   readonly queued: boolean;
   readonly sending: boolean;
   readonly requestID: string | null;
@@ -113,6 +116,7 @@ export interface WireEvent {
   readonly busy?: boolean;
   readonly trigger?: string;
   readonly requestID?: string | null;
+  readonly notification?: NotificationEnvelope;
   readonly row?: WireUser;
   readonly cancelled?: boolean;
   /** `user_ack` 的排队标记（busy 时服务端把消息入队 ⇒ `queued:true`）。 */
@@ -180,6 +184,7 @@ function toBlock(w: WireIteration): Block {
     reasoning: w.reasoning !== undefined ? w.reasoning : '',
     tools: toToolRecs(w.tools, w.iteration),
     subAgents: w.subAgents !== undefined ? w.subAgents : [],
+    notifications: w.notifications !== undefined && w.notifications.length > 0 ? w.notifications : undefined,
     genui: w.genui !== undefined ? w.genui : '',
     cancelled: false,
   };
@@ -189,6 +194,7 @@ function toBlock(w: WireIteration): Block {
 function toUser(u: WireUser): UserLine {
   return {
     id: u.id, content: u.content, timestamp: u.timestamp, isNotification: u.isNotification,
+    notification: u.notification,
     queued: u.queued, sending: u.sending, requestID: u.requestID, dbID: u.dbID,
   };
 }
@@ -217,7 +223,8 @@ export function adapt(ev: WireEvent, chat: string, epoch: number,
       const trigger: string = ev.trigger !== undefined ? ev.trigger : 'user';
       const content: string = ev.content !== undefined && ev.content !== null ? ev.content : '';
       const user: UserLine = {
-        id: `turn-${turn}-user`, content, timestamp: '', isNotification: trigger === 'notification',
+        id: `turn-${turn}-user`, content, timestamp: '', isNotification: trigger === 'notification' || ev.notification !== undefined,
+        notification: ev.notification,
         queued: false, sending: false, requestID: ev.requestID !== undefined ? ev.requestID : null,
         isResume: trigger === 'resume',
       };
@@ -397,6 +404,25 @@ export function adapt(ev: WireEvent, chat: string, epoch: number,
         if (w.iteration !== undefined && w.iteration > 0) blocks.push(toBlock(w));
       }
       return blocks.length === 0 ? [] : [{ kind: 'detail', turn, blocks } as DetailInput];
+    }
+    case 'notification_injected': {
+      if (ev.notification === undefined) return [];
+      const raw: number = ev.turnID !== undefined && ev.turnID !== null ? ev.turnID : 0;
+      const turn: TurnID = raw > 0
+        ? raw as TurnID
+        : (fallbackTurn !== undefined && fallbackTurn > 0 ? fallbackTurn as TurnID : 0 as TurnID);
+      if (turn <= 0) return [];
+      const iterVal: number = ev.iteration !== undefined && ev.iteration !== null && ev.iteration > 0
+        ? ev.iteration : 1;
+      return [{
+        kind: 'notification',
+        epoch,
+        seq,
+        chat,
+        turn,
+        iteration: iterVal as IterNum,
+        notification: ev.notification,
+      } as NotificationFrame];
     }
     case 'turn_compacted': {
       if (ev.compaction === undefined) return [];

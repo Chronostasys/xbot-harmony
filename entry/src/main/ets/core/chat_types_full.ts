@@ -18,6 +18,7 @@
  */
 
 import type { GoalInfo, QueueItemPayload, TodoItem, WebCompaction, WebIteration, WebSubAgentProgress, WebToolProgress } from './chattypes'
+import type { NotificationEnvelope } from './notification'
 
 // ─── Brand：ID 防混淆 ─────────────────────────────────────────
 
@@ -178,6 +179,7 @@ export interface UserRow {
   readonly content: NonEmptyS
   readonly timestamp: string
   readonly isNotification: boolean
+  readonly notification?: NotificationEnvelope
   readonly queued: boolean
   readonly sending: boolean
   readonly requestID: string | null
@@ -422,6 +424,15 @@ export type DomainEvent =
        * 消息可能丢失，turn_started 是通知内容的唯一载体 —— 必须用它构造
        * user 行，否则只显示"思考中"看不到通知（用户报告）。 */
       readonly content: string | null
+      /** Structured notification payload when trigger === 'notification'. */
+      readonly notification?: NotificationEnvelope
+    }
+  | {
+      readonly type: 'notification_injected'
+      readonly turnID: TurnID | null
+      readonly seq: EventSeq | null
+      readonly iteration: number
+      readonly notification: NotificationEnvelope
     }
   | {
       readonly type: 'iteration'

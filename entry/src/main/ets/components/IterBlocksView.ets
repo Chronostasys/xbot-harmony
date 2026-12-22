@@ -43,6 +43,8 @@ import { ToolPill, statusColorOf } from './ToolVisual';
 import { extractDiffStats } from '../core/diffparse';
 import { extractToolFilePath, formatApplyPatchPillLabel } from '../core/filelang';
 import { SyntheticCard } from './SyntheticCard';
+import { SystemEventCard } from './SystemEventCard';
+import { NotificationEnvelope } from '../core/notification';
 import { LlmErrorNotice } from './LlmErrorNotice';
 import { isSyntheticToolName } from '../core/synthhints';
 import { looksLikeLlmError } from '../core/llmerror';
@@ -862,6 +864,23 @@ export struct IterBlocksView {
             this.onOpenSubAgent(k);
           },
         })
+      }
+
+      if (it.notifications !== undefined && it.notifications.length > 0) {
+        ForEach(it.notifications, (env: NotificationEnvelope, ni: number) => {
+          SystemEventCard({
+            envelope: env,
+            inline: true,
+            theme: this.themeId(),
+            mdTheme: this.mdTheme,
+            fontScaleV: this.fontScaleV,
+            wrapCodeV: this.wrapCodeV,
+            onImage: this.onImage,
+            loadImage: this.loadImage,
+            onToast: this.onToast,
+            onCopy: this.onCopy,
+          })
+        }, (_env: NotificationEnvelope, ni: number) => `notif#${this.iters.rowID}#${it.iteration}#${ni}`)
       }
     }
     .width('100%').alignItems(HorizontalAlign.Start)

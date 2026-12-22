@@ -2645,6 +2645,10 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
       )
     }
 
+    case 'notification_injected': {
+      return s
+    }
+
     // ── queue_state：全量替换排队消息快照（Staging Tray 数据源） ──
     case 'queue_state': {
       return { ...s, queue: ev.queue }

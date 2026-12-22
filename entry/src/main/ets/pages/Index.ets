@@ -180,6 +180,7 @@ import {
 } from '../core/toast';
 import { MessageRowView } from '../components/MessageRow';
 import { UserBubbleView } from '../components/UserBubble';
+import { SystemEventCard } from '../components/SystemEventCard';
 import { appLog, log, logLineText, LogLine, logLinesNewestFirst } from '../core/applog';
 import { MarkdownView } from '../components/MarkdownView';
 import { WebSurface } from '../components/WebSurface';
@@ -13460,24 +13461,46 @@ struct Index {
   @Builder
   ChatRowBody(row: ChatRow) {
     if (row.role === 'user') {
-      UserBubbleView({
-        text: row.content,
-        // 通知类 user 行**原样呈现**（web `UserMessage.notification.test.tsx:13/23`）；其余走
-        // 与助手同一条 markdown 渲染（web `UserMessage.tsx:4-5`）—— 追加的图片引用因此成图。
-        isNotification: row.isNotification === true,
-        sending: row.sending === true,
-        queued: row.queued === true,
-        mdTheme: this.mdThemeId(),
-        onImage: (src: string) => {
-          this.openImage(src);
-        },
-        loadImage: (src: string) => {
-          return this.loadImageBytes(src);
-        },
-        onLongPress: () => {
-          this.openCtx('user', row.id, 0, '');
-        },
-      })
+      if (row.notification !== null || row.isNotification === true) {
+        SystemEventCard({
+          envelope: row.notification,
+          fallbackContent: row.content,
+          inline: false,
+          theme: this.themeId(),
+          mdTheme: this.mdThemeId(),
+          fontScaleV: this.fontScale(),
+          wrapCodeV: this.wrapCode(),
+          onImage: (src: string) => {
+            this.openImage(src);
+          },
+          loadImage: (src: string) => {
+            return this.loadImageBytes(src);
+          },
+          onToast: (msg: string) => {
+            this.showToast(msg);
+          },
+          onCopy: (text: string, what: string) => {
+            this.copyText(text, what);
+          },
+        })
+      } else {
+        UserBubbleView({
+          text: row.content,
+          isNotification: false,
+          sending: row.sending === true,
+          queued: row.queued === true,
+          mdTheme: this.mdThemeId(),
+          onImage: (src: string) => {
+            this.openImage(src);
+          },
+          loadImage: (src: string) => {
+            return this.loadImageBytes(src);
+          },
+          onLongPress: () => {
+            this.openCtx('user', row.id, 0, '');
+          },
+        })
+      }
     } else if (!rowIsEmpty(row)) {
       // 空气泡守卫：无正文/思考/工具的行（含等待首帧的 live 行）不渲染卡片；
       // 等待态由列表尾部的「思考中…」占位承担（与 web 的 ShimmerThinking 同语义）

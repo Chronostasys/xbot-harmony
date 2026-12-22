@@ -31,6 +31,7 @@ import {
   normalizeWebIteration,
   parseWebIterations,
 } from './agent_normalize'
+import { normalizeNotificationEnvelope } from './notification'
 import {
   normalizeWebSubAgents,
   normalizeWebTools,
@@ -279,9 +280,11 @@ function normalizeProgress(env: Record<string, unknown>): readonly DomainEvent[]
     const rawTrigger = optStr(ts?.trigger)
     const trigger: 'user' | 'resume' | 'notification' =
       rawTrigger === 'resume' ? 'resume' : rawTrigger === 'notification' ? 'notification' : 'user'
+    const notification = normalizeNotificationEnvelope(ts?.notification)
     const started: DomainEvent = {
       type: 'turn_started', turnID: turnID(turn),
       requestID: optStr(ts?.request_id) ?? null, trigger, content: optStr(ts?.content) ?? null,
+      notification,
       // ⛔ 审计确证（state-check-5 C1）：后端 `emitTurnStarted` **已携带** todos/goal（B1 修复），
       //   但本分支此前只读 turn 字段 ⇒ 重连后只回放到 turn_started 时，todo/goal 保持旧值/空，
       //   直到第一个结构化迭代帧（长思考时体感很差）。⇒ 三态原样带上。
@@ -291,6 +294,24 @@ function normalizeProgress(env: Record<string, unknown>): readonly DomainEvent[]
     // ⛔ 审计：本分支此前直接 return，**丢掉并存的流式载荷**（与 done / iteration 分支不对称）。
     //   服务端在"turn_started + 第一段流式内容"合帧时会因此丢字。现在按同一规则：先 stream 后 start。
     return streamPayload ? [streamEventFrom(p, turn, seq), started] : [started]
+  }
+
+  // ── notification_injected (mid-turn inline system event) ──
+  if (phase === 'notification_injected') {
+    const ni = asRecord(p.notification_injected)
+    const notification = normalizeNotificationEnvelope(ni?.notification)
+    if (!notification) return null
+    const rawIter =
+      typeof ni?.iteration === 'number' && Number.isInteger(ni.iteration) && ni.iteration > 0
+        ? ni.iteration
+        : (typeof p.iteration === 'number' && Number.isInteger(p.iteration) && p.iteration > 0 ? p.iteration : 1)
+    return [{
+      type: 'notification_injected',
+      turnID: turn !== null ? turnID(turn) : null,
+      seq,
+      iteration: rawIter,
+      notification,
+    }]
   }
 
   // ── 纯流式帧（打字机/genui 流）──

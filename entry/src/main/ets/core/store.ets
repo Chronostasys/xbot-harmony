@@ -3544,6 +3544,8 @@ export class ChatStore {
             : (parentTurn !== undefined ? parentTurn : 0),
           timestamp: tuTs !== undefined ? tuTs : '',
           isPartial: false,
+          isNotification: tu.is_notification === true || tu.notification !== undefined ? true : undefined,
+          notification: tu.notification,
           // ⛔ dbID 必须取 **user 行自己**的 id —— 绝不能回落成 assistant 行的 id，
           //    否则 rewind 会把这条 user msg 回滚到 assistant 行上（web 同处 CR 抓到的 bug）。
           dbID: tuID !== undefined ? tuID : (i + 1),
@@ -3578,6 +3580,8 @@ export class ChatStore {
         turnID: m.turn_id !== undefined && m.turn_id !== null ? m.turn_id : 0,
         timestamp: m.timestamp !== undefined && m.timestamp !== null ? m.timestamp : '',
         isPartial: false,
+        isNotification: m.is_notification === true || m.notification !== undefined ? true : undefined,
+        notification: m.notification,
         dbID: m.id,
         compactions: comps.length > 0 ? comps : undefined,
         // ⛔ 压缩标记的回落形态靠这两个字段定位（`protocol/events.go` 的 standalone /

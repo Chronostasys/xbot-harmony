@@ -8,6 +8,7 @@
  *     `next !== prev`（不需要任何字符串指纹）。
  */
 import type { Block, ChatID, Compaction, LiveIter, Stats, ToolRec, TurnID, TurnRec, Usage, UserLine, State, LegacyLine } from './model_types';
+import type { NotificationEnvelope } from './notification';
 import { isSubChatKey } from './model_hydrate';
 
 export interface PUserRow {
@@ -17,6 +18,7 @@ export interface PUserRow {
   readonly content: string;
   readonly timestamp: string;
   readonly isNotification: boolean;
+  readonly notification?: NotificationEnvelope;
   readonly queued: boolean;
   readonly sending: boolean;
   readonly dbID?: number;
@@ -68,7 +70,8 @@ function nonEmptyBlocks(blocks: readonly Block[]): readonly Block[] {
   //   一个悬浮 pill）。这是**投影规则**，不是去重/合并。
   const out: readonly Block[] = blocks.filter((b) => b.cancelled
     || b.content.length > 0 || b.reasoning.length > 0
-    || b.tools.length > 0 || b.subAgents.length > 0);
+    || b.tools.length > 0 || b.subAgents.length > 0
+    || (b.notifications !== undefined && b.notifications.length > 0));
   nonEmptyMemo.set(blocks, out);
   return out;
 }
@@ -84,7 +87,8 @@ function nonEmptyBlocks(blocks: readonly Block[]): readonly Block[] {
  */
 /** 块的"信息量"（同回合同号两份块取更完整的那一份）。 */
 function blockWeight(b: Block): number {
-  return b.content.length + b.reasoning.length + b.tools.length * 8 + b.subAgents.length * 8;
+  return b.content.length + b.reasoning.length + b.tools.length * 8 + b.subAgents.length * 8
+    + (b.notifications !== undefined ? b.notifications.length * 8 : 0);
 }
 
 /** 该回合里是否已有**有实质内容**的同号迭代块（空壳不算：cancel/边界快照时 live 才是唯一可见内容）。 */
@@ -92,7 +96,8 @@ function hasRealIterBlock(blocks: readonly Block[], iteration: number): boolean 
   for (let i = 0; i < blocks.length; i++) {
     const b: Block = blocks[i];
     if (b.iteration !== iteration) continue;
-    if (b.content.length > 0 || b.reasoning.length > 0 || b.tools.length > 0 || b.subAgents.length > 0) {
+    if (b.content.length > 0 || b.reasoning.length > 0 || b.tools.length > 0 || b.subAgents.length > 0
+      || (b.notifications !== undefined && b.notifications.length > 0)) {
       return true;
     }
   }
@@ -213,6 +218,7 @@ function userRow(turnID: number, u: UserLine, standalone?: boolean): PUserRow {
     content: u.content,
     timestamp: u.timestamp,
     isNotification: u.isNotification,
+    notification: u.notification,
     queued: u.queued,
     sending: u.sending,
     dbID: u.dbID,

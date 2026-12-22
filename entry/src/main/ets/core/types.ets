@@ -6,6 +6,7 @@
  * （JSON.parse 后按 interface 取值）。
  */
 import type { WebCompaction, WebSubAgentProgress } from './chattypes';
+import type { NotificationEnvelope } from './notification';
 
 /** 统一 REST 信封：`{ok, data, error}`（`channel/web/web_auth.go` writeJSON）。 */
 export interface ApiEnvelope {
@@ -131,6 +132,8 @@ export interface HistoryIteration {
    *    空/缺省 ⇒ 渲染层**零产出**（不留空行）。
    */
   subAgents?: WebSubAgentProgress[];
+  /** Mid-turn system/async notifications injected at this iteration boundary. */
+  notifications?: NotificationEnvelope[];
 }
 
 /** 压缩点（`protocol/events.go:317 HistoryCompaction`）。 */
@@ -167,6 +170,9 @@ export interface HistoryMessage {
   anchor_turn_id?: number;
   /** turn 内压缩点（`protocol/events.go:317 HistoryCompaction`）。 */
   compactions?: HistoryCompaction[];
+  iteration?: number;
+  is_notification?: boolean;
+  notification?: NotificationEnvelope;
   /**
    * 该 turn 的 user 行 —— **仅当**该 turn 只下发了尾部区域窗口（`regions_before > 0`）时，
    * 服务端转换层把它**从消息流里摘出来**挂在这里（`protocol/events.go:302-310`
@@ -417,6 +423,7 @@ export class ChatRow implements IterList {
    * 数据源：派生行 `UserRowView.isNotification` → `core/render.ets:applyRow` 透传。
    */
   isNotification: boolean = false;
+  notification: NotificationEnvelope | null = null;
   /** 乐观 user 行：REST ack 前为 true（web `UserMessage.sending`）。 */
   sending: boolean = false;
   /** 已排队等待当前 turn 结束。 */

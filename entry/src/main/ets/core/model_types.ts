@@ -9,6 +9,8 @@
  *   · 恢复只有**按对象拉权威**（`pullIter` / `pullTurn` / `snapshot`），客户端零重建。
  */
 
+import type { NotificationEnvelope } from './notification';
+
 // ─── 身份 ─────────────────────────────────────────────────────
 
 /** 会话 id（不透明）。 */
@@ -112,6 +114,7 @@ export interface Block {
   readonly reasoning: string;
   readonly tools: readonly ToolRec[];
   readonly subAgents: readonly SubAgentNode[];
+  readonly notifications?: readonly NotificationEnvelope[];
   readonly genui: string;
   readonly cancelled: boolean;
 }
@@ -143,6 +146,7 @@ export interface UserLine {
   readonly content: string;
   readonly timestamp: string;
   readonly isNotification: boolean;
+  readonly notification?: NotificationEnvelope;
   readonly queued: boolean;
   readonly sending: boolean;
   readonly requestID: string | null;
@@ -333,7 +337,18 @@ export interface CompactionFrame {
   readonly compaction: Compaction;
 }
 
-export type Frame = OpenFrame | TickFrame | DoneFrame | FinalFrame | SessionFrame | KeepaliveFrame | CompactionFrame;
+/** 服务端实时广播的 turn 内系统通知注入帧（phase == "notification_injected"）。 */
+export interface NotificationFrame {
+  readonly kind: 'notification';
+  readonly epoch: number;
+  readonly seq: Seq;
+  readonly chat: ChatID;
+  readonly turn: TurnID;
+  readonly iteration: IterNum;
+  readonly notification: NotificationEnvelope;
+}
+
+export type Frame = OpenFrame | TickFrame | DoneFrame | FinalFrame | SessionFrame | KeepaliveFrame | CompactionFrame | NotificationFrame;
 
 // ─── 本机意图（不进网络）────────────────────────────────────
 

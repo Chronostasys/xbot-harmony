@@ -13,6 +13,7 @@ import {
   normalizeWebTools,
 } from './progress_types'
 import type { HistProgress } from './progress_types'
+import { normalizeNotificationEnvelopes } from './notification'
 import type { WebCompaction, WebIteration, WebToolProgress, ProgressSnapshot, TodoItem, GoalInfo } from './chattypes'
 import { EMPTY_PROGRESS_SNAPSHOT } from './chattypes'
 import type { IterationSnapshot, IterationTool, ToolProgress } from './progress_types'
@@ -71,6 +72,8 @@ export function normalizeWebIteration(raw: unknown): WebIteration | null {
     toolMs,
     // 该迭代 spawn 的 SubAgent 树（后台 SubAgent 的进度归属原迭代）。
     subAgents: normalizeWebSubAgents(Array.isArray(r.sub_agents) ? r.sub_agents : undefined),
+    // 该迭代边界注入的系统通知（bg_task / subagent / cron / interrupt / cancel 等）。
+    notifications: normalizeNotificationEnvelopes(r.notifications),
     // 工具详情（summary/args/detail/tool_hints）未随历史载荷下发（后端
     // `tools_folded`，缺省 false = 完整）。缺省统一归一成 false（而非 undefined）：
     // 归一化产物形状稳定 ⇒ 幂等比较/引用复用不会因「有的迭代带该键、有的不带」抖动。
