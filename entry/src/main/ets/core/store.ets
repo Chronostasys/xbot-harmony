@@ -10,7 +10,7 @@
  * 为什么不用 ArkUI 的 @Observed：跨页面共享一个普通类 + 回调通知更简单可控，
  * 页面把它同步进 @State（见 pages/Index.ets 的 syncFrom）。
  */
-import { XbotHttp, HTTP_SEND_READ_TIMEOUT_MS, HTTP_CANCEL_READ_TIMEOUT_MS } from './http';
+import { EmptyBody, XbotHttp, HTTP_READ_TIMEOUT_MS, HTTP_SEND_READ_TIMEOUT_MS, HTTP_CANCEL_READ_TIMEOUT_MS } from './http';
 import { log } from './applog';
 import { SseClient } from './sse';
 /** SSE 意图的竞态窗口（web `useSessionStore.ts` 同值 15s）。 */
@@ -4276,7 +4276,7 @@ export class ChatStore {
       const q: string = allSessions
         ? '/api/asks?status=pending'
         : `/api/asks?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}&status=pending`;
-      const env: V6AskListEnvelopeWire = await this.http.getAs<V6AskListEnvelopeWire>(q);
+      const env: V6AskListEnvelopeWire = await this.http.getAs<V6AskListEnvelopeWire>(q, false);
       this.v6Asks = parseAskListEnvelope(env);
       this.onUpdate();
       return this.v6Asks;
@@ -4309,7 +4309,7 @@ export class ChatStore {
     }
     try {
       const q: string = `/api/artifacts?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}`;
-      const env: V6ArtifactListEnvelopeWire = await this.http.getAs<V6ArtifactListEnvelopeWire>(q);
+      const env: V6ArtifactListEnvelopeWire = await this.http.getAs<V6ArtifactListEnvelopeWire>(q, false);
       this.v6Artifacts = parseArtifactListEnvelope(env);
       this.onUpdate();
       return this.v6Artifacts;
@@ -4321,8 +4321,9 @@ export class ChatStore {
   /** 按 ID 拉取单个 v6 产物完整文本正文（`GET /api/artifacts/{id}/content`）。 */
   async fetchV6ArtifactDetail(artifactId: string): Promise<V6Artifact | null> {
     try {
-      const content: string = await this.http.get(
+      const content: string = await this.http.getRaw(
         `/api/artifacts/${encodeURIComponent(artifactId)}/content`,
+        false,
       );
       let matched: V6Artifact | null = null;
       for (let i = 0; i < this.v6Artifacts.length; i++) {
@@ -4348,7 +4349,7 @@ export class ChatStore {
 
   /** 批准产物并通知 Agent 继续执行（`POST /api/artifacts/{id}/proceed`）。 */
   async proceedV6Artifact(artifactId: string): Promise<void> {
-    await this.http.post(`/api/artifacts/${encodeURIComponent(artifactId)}/proceed`, new Object());
+    await this.http.post(`/api/artifacts/${encodeURIComponent(artifactId)}/proceed`, new EmptyBody());
     await this.fetchV6Artifacts();
   }
 
@@ -4359,7 +4360,7 @@ export class ChatStore {
     }
     try {
       const q: string = `/api/review-comments?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}`;
-      const env: V6ReviewCommentListEnvelopeWire = await this.http.getAs<V6ReviewCommentListEnvelopeWire>(q);
+      const env: V6ReviewCommentListEnvelopeWire = await this.http.getAs<V6ReviewCommentListEnvelopeWire>(q, false);
       this.v6Comments = parseReviewCommentListEnvelope(env);
       this.onUpdate();
       return this.v6Comments;
@@ -4408,6 +4409,8 @@ export class ChatStore {
       const raw: V6SessionLineageWire = await this.http.postAs<V6SessionLineageWire>(
         '/api/chats/lineage',
         new V6SessionSelectorBody(this.channel, this.wireChatId()),
+        HTTP_READ_TIMEOUT_MS,
+        false,
       );
       const lin: V6SessionLineage = parseSessionLineage(raw);
       this.v6Branches = lin.branches;
@@ -4498,7 +4501,8 @@ export class ChatStore {
     }
     try {
       const q: string = `/api/session/mode?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}`;
-      const raw: Record<string, Object> = await this.http.getAs<Record<string, Object>>(q);
+      const text: string = await this.http.getRaw(q, false);
+      const raw: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
       const m: Object | undefined = raw['mode'];
       this.sessionMode = normalizeSessionMode(typeof m === 'string' ? m : 'normal');
       this.onUpdate();
@@ -4514,7 +4518,7 @@ export class ChatStore {
     if (this.currentChatId.length === 0) {
       return this.sessionMode;
     }
-    await this.http.post('/api/session/mode', new V6ModeRequest(this.channel, this.wireChatId(), target));
+    await this.http.postRaw('/api/session/mode', new V6ModeRequest(this.channel, this.wireChatId(), target));
     this.sessionMode = target;
     this.onUpdate();
     return this.sessionMode;
@@ -4531,6 +4535,10 @@ export class ChatStore {
         q = `${q}&before_offset=${beforeOffset}`;
       }
       const raw: Record<string, Object> = await this.http.getAs<Record<string, Object>>(q);
+      const content: Object | undefined = raw['content'];
+      if (typeof content === 'string') {
+        return content;
+      }
       const out: Object | undefined = raw['output'];
       return typeof out === 'string' ? out : '';
     } catch {

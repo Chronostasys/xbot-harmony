@@ -2643,7 +2643,7 @@ struct Index {
     //   网络失败 / 非 2xx / 信封 `ok=false` 时回调本钩子；401 走 `onUnauthorized` 单独处理。
     //   去重：同一条文案 4s 内只弹一次（轮询/并发重复失败不刷屏）。
     store.http.onApiError = (path: string, message: string) => {
-      this.toastApiError(message);
+      this.toastApiError(path, message);
     };
     this.syncFrom(store);
   }
@@ -2653,14 +2653,14 @@ struct Index {
   private lastApiErrAt: number = 0;
 
   /** API 错误 toast（同文案 4s 去重）。 */
-  private toastApiError(message: string): void {
+  private toastApiError(path: string, message: string): void {
     const now: number = Date.now();
     if (message === this.lastApiErrMsg && now - this.lastApiErrAt < 4000) {
       return;
     }
     this.lastApiErrMsg = message;
     this.lastApiErrAt = now;
-    log('api', message);
+    log('api', `${path}: ${message}`);
     this.toast(`请求失败：${message}`);
   }
 

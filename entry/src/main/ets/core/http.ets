@@ -253,14 +253,95 @@ export class XbotHttp {
   }
 
   /** GET `/api/<path>`，返回信封里的 `data`（原始 JSON 字符串）。 */
-  async get(path: string): Promise<string> {
-    return this.sendJson(http.RequestMethod.GET, path, undefined);
+  async get(path: string, notify: boolean = true): Promise<string> {
+    return this.sendJson(http.RequestMethod.GET, path, undefined, HTTP_READ_TIMEOUT_MS, notify);
   }
 
   /** 便捷：GET 并返回强类型对象。 */
-  async getAs<T>(path: string): Promise<T> {
-    const raw: string = await this.get(path);
+  async getAs<T>(path: string, notify: boolean = true): Promise<T> {
+    const raw: string = await this.get(path, notify);
     return JSON.parse(raw) as T;
+  }
+
+  /**
+   * 原始文本 GET/POST（不解包 `{ok, data}` 信封）：用于返回裸 RPC JSON（`/api/session/mode`）
+   * 或原文内容（`/api/artifacts/{id}/content`）的端点。
+   */
+  async getRaw(path: string, notify: boolean = true): Promise<string> {
+    return this.sendRaw(http.RequestMethod.GET, path, undefined, HTTP_READ_TIMEOUT_MS, notify);
+  }
+
+  async postRaw(path: string, body: object, notify: boolean = true): Promise<string> {
+    let bodyText: string;
+    try {
+      bodyText = JSON.stringify(body);
+    } catch (e) {
+      throw new Error(`[body 序列化] ${describeError(e as Object)}`);
+    }
+    return this.sendRaw(http.RequestMethod.POST, path, bodyText, HTTP_READ_TIMEOUT_MS, notify);
+  }
+
+  private async sendRaw(method: http.RequestMethod, path: string, bodyText: string | undefined,
+    readTimeoutMs: number = HTTP_READ_TIMEOUT_MS,
+    notify: boolean = true): Promise<string> {
+    let req: http.HttpRequest;
+    try {
+      req = http.createHttp();
+    } catch (e) {
+      throw new Error(`[createHttp] ${describeError(e as Object)}`);
+    }
+    try {
+      const headers: Record<string, string> = {};
+      if (bodyText !== undefined) {
+        headers['Content-Type'] = 'application/json';
+      }
+      const cookie: string = this.cookieHeader();
+      if (cookie.length > 0) {
+        headers['Cookie'] = cookie;
+      }
+      let resp: http.HttpResponse;
+      try {
+        resp = await req.request(this.baseUrl + path, {
+          method: method,
+          header: headers,
+          extraData: bodyText,
+          expectDataType: http.HttpDataType.STRING,
+          connectTimeout: 15000,
+          readTimeout: readTimeoutMs,
+        });
+      } catch (e) {
+        const netMsg: string = `[发送 ${path}] ${describeError(e as Object)}`;
+        if (notify) {
+          this.onApiError(path, netMsg);
+        }
+        throw new Error(netMsg);
+      }
+      try {
+        this.rememberCookies(resp.header as Record<string, string>);
+      } catch (e) {
+        throw new Error(`[解析 Set-Cookie] ${describeError(e as Object)}`);
+      }
+      const text: string = typeof resp.result === 'string' ? resp.result as string : '';
+      if (resp.responseCode === 401) {
+        this.clearSession();
+        this.onUnauthorized();
+        throw new Error(`HTTP 401: ${text.substring(0, 200)}`);
+      }
+      if (resp.responseCode < 200 || resp.responseCode >= 300) {
+        const httpMsg: string = `HTTP ${resp.responseCode}: ${text.substring(0, 200)}`;
+        if (notify) {
+          this.onApiError(path, httpMsg);
+        }
+        throw new Error(httpMsg);
+      }
+      return text;
+    } finally {
+      try {
+        req.destroy();
+      } catch (e) {
+        // destroy 失败不影响结果
+      }
+    }
   }
 
   /**
@@ -321,7 +402,7 @@ export class XbotHttp {
         throw new Error(`HTTP 401: ${text.substring(0, 200)}`);
       }
       // ⛔ 此处原有**重复的 401 分支**（第二段无注释、缩进错乱 ⇒ 死代码）——已删。
-      if (resp.responseCode !== 200) {
+      if (resp.responseCode < 200 || resp.responseCode >= 300) {
         const httpMsg: string = `HTTP ${resp.responseCode}: ${text.substring(0, 200)}`;
         if (notify) {
           this.onApiError(path, httpMsg);
@@ -367,8 +448,9 @@ export class XbotHttp {
   }
 
   /** 便捷：POST 并返回强类型对象。 */
-  async postAs<T>(path: string, body: object): Promise<T> {
-    const raw: string = await this.post(path, body);
+  async postAs<T>(path: string, body: object, readTimeoutMs: number = HTTP_READ_TIMEOUT_MS,
+    notify: boolean = true): Promise<T> {
+    const raw: string = await this.post(path, body, readTimeoutMs, notify);
     return JSON.parse(raw) as T;
   }
 

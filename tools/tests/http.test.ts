@@ -61,6 +61,26 @@ function startMockServer(state: MockState): Promise<{ port: number; close: () =>
           }));
           return;
         }
+        if (req.url === '/api/session/mode?channel=web&chat_id=chat-1') {
+          // 真实后端 handleSessionMode 写裸 RPC JSON（无 {ok,data} 信封）
+          res.end(JSON.stringify({ channel: 'web', chat_id: 'chat-1', mode: 'plan' }));
+          return;
+        }
+        if (req.url === '/api/session/mode' && req.method === 'POST') {
+          res.end(JSON.stringify({ channel: 'web', chat_id: 'chat-1', mode: 'autonomous' }));
+          return;
+        }
+        if (req.url === '/api/artifacts/art-1/content') {
+          res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+          res.end('# Hello Artifact\nBody line');
+          return;
+        }
+        if (req.url === '/api/review-comments' && req.method === 'POST') {
+          // 真实后端 POST /api/review-comments 返回 HTTP 201 Created
+          res.statusCode = 201;
+          res.end(JSON.stringify({ ok: true, data: { comment: { id: 'rc-1' } }, error: null }));
+          return;
+        }
         res.statusCode = 404;
         res.end(JSON.stringify({ ok: false, error: { message: 'not found' } }));
       });
@@ -118,6 +138,44 @@ async function main(): Promise<void> {
   ok('字符串形态同样解析出会话 cookie', h2.exportSessionCookie() === 'xbot_session=TOK123',
     h2.exportSessionCookie());
 
+  // ⑤ 回归（2026-12-22）：裸 JSON / 原始文本 / HTTP 201 / notify=false 静默
+  const apiErrors: string[] = [];
+  h.onApiError = (path: string, msg: string) => {
+    apiErrors.push(`${path}:${msg}`);
+  };
+  const modeRaw: string = await h.getRaw('/api/session/mode?channel=web&chat_id=chat-1', false);
+  const modeObj = JSON.parse(modeRaw) as Record<string, string>;
+  ok('getRaw 解析裸 JSON /api/session/mode 不触发 request failed', modeObj['mode'] === 'plan', modeRaw);
+
+  const setModeRaw: string = await h.postRaw('/api/session/mode', { channel: 'web', chat_id: 'chat-1', mode: 'autonomous' });
+  const setModeObj = JSON.parse(setModeRaw) as Record<string, string>;
+  ok('postRaw 解析裸 JSON POST /api/session/mode', setModeObj['mode'] === 'autonomous', setModeRaw);
+
+  const artText: string = await h.getRaw('/api/artifacts/art-1/content', false);
+  ok('getRaw 读取 /api/artifacts/{id}/content 原始文本', artText.indexOf('# Hello Artifact') === 0, artText);
+
+  const createdRaw: string = await h.post('/api/review-comments', { body: 'fix this' });
+  ok('post 接受 HTTP 201 Created 信封', createdRaw.indexOf('rc-1') >= 0, createdRaw);
+
+  let silentThrew = false;
+  try {
+    await h.get('/api/missing-silent', false);
+  } catch {
+    silentThrew = true;
+  }
+  ok('get(path, false) 抛错但不触发 onApiError', silentThrew && apiErrors.length === 0,
+    `threw=${silentThrew} errs=${apiErrors.join(',')}`);
+
+  let loudThrew = false;
+  try {
+    await h.get('/api/missing-loud', true);
+  } catch {
+    loudThrew = true;
+  }
+  ok('get(path, true) 触发 onApiError 且携带准确 path',
+    loudThrew && apiErrors.length === 1 && apiErrors[0].indexOf('/api/missing-loud:') === 0,
+    `threw=${loudThrew} errs=${apiErrors.join(',')}`);
+
   srv.close();
   console.log(`http.test: ${pass} passed, ${fail} failed`);
   if (fail > 0) {
@@ -125,10 +183,11 @@ async function main(): Promise<void> {
   }
 }
 
-main();
-
-// 显式退出：node 的事件循环可能被 mock 网络句柄/定时器拉住，不退出会让
-// run.sh（set -e 顺序执行）永远卡在本文件，后续测试根本不跑。
-process.exit(0);
+main().then(() => {
+  process.exit(0);
+}).catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
 
 export {};
