@@ -17,7 +17,7 @@
  * 断言（构造函数内部）——渲染层/reducer 一律禁止（ESLint no-as 规则管 辖）。
  */
 
-import type { GoalInfo, QueueItemPayload, TodoItem, WebCompaction, WebIteration, WebSubAgentProgress, WebToolProgress } from './chattypes'
+import type { GoalInfo, QueueItemPayload, RetryStatusInfo, TodoItem, WebCompaction, WebIteration, WebSubAgentProgress, WebToolProgress } from './chattypes'
 import type { NotificationEnvelope } from './notification'
 
 // ─── Brand：ID 防混淆 ─────────────────────────────────────────
@@ -99,6 +99,8 @@ export interface LiveSnapshot {
   readonly tokenUsage: { readonly promptTokens: number; readonly completionTokens: number; readonly totalTokens: number } | null
   /** 实时流式时序（iteration 事件携带 stream_stats，TTFT/tokens-per-sec）。 */
   readonly streamStats: { readonly ttftMs: number; readonly tpotMs: number; readonly tokensPerSec: number; readonly totalMs: number; readonly chunks: number } | null
+  /** 实时 LLM API 重试退避状态（phase === 'retrying'）。 */
+  readonly retry?: RetryStatusInfo | null
   /** 该 live turn 更早未下发的展示区域数（busy 快照折叠视图的声明，经
    * snapshotToLive 从 ProgressSnapshot.iterationRegionsBefore 透传）。
    * >0 ⇒ live/frozen 行顶部渲染「更早区域」分隔条（与 committed 的
@@ -122,6 +124,7 @@ export const EMPTY_LIVE: LiveSnapshot = {
   todos: [],
   tokenUsage: null,
   streamStats: null,
+  retry: null,
 }
 
 // ─── TurnPhase：三态判别联合（核心不变量 I1） ─────────────────
@@ -482,6 +485,8 @@ export type DomainEvent =
       readonly tokenUsage: NonNullable<LiveSnapshot['tokenUsage']> | undefined
       /** 实时流式时序（iteration 事件携带 stream_stats：TTFT/tokens-per-sec）。 */
       readonly streamStats: NonNullable<LiveSnapshot['streamStats']> | undefined
+      /** 实时 LLM API 重试退避状态。 */
+      readonly retry?: RetryStatusInfo | null
     }
   | {
       /** 服务端实时广播的 turn 内上下文压缩边界事件（MsgTypeCompaction）。 */

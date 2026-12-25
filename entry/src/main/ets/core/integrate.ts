@@ -324,6 +324,7 @@ export function liveProgressFromState(s: ChatState): ProgressSnapshot {
     subAgents: d.subAgents as WebSubAgentProgress[],
     tokenUsage: d.tokenUsage,
     streamStats: d.streamStats,
+    retry: d.retry ?? null,
     turnID: t.id,
   }
 }

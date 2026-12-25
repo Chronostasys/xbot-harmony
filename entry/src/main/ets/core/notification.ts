@@ -20,7 +20,13 @@ export type NotificationKind =
   | 'pre_turn_end'
   | 'loop'
   | 'cancel'
-  | 'restart';
+  | 'restart'
+  | 'system_reminder'
+  | 'dynamic_context'
+  | 'auto_retry'
+  | 'llm_error'
+  | 'truncated'
+  | 'compaction';
 
 export type NotificationStatusTone = 'success' | 'error' | 'warning' | 'neutral';
 
@@ -42,7 +48,22 @@ export interface NotificationItem {
 
 export interface NotificationEnvelope {
   readonly schema: string;
+  readonly hidden?: boolean;
   readonly items: readonly NotificationItem[];
+}
+
+function isHiddenNotificationKind(kind: NotificationKind): boolean {
+  return kind === 'system_reminder' || kind === 'dynamic_context' || kind === 'compaction';
+}
+
+export function isHiddenNotificationEnvelope(env: NotificationEnvelope | undefined): boolean {
+  if (env === undefined) return false;
+  if (env.hidden === true) return true;
+  if (env.items.length === 0) return false;
+  for (let i = 0; i < env.items.length; i++) {
+    if (!isHiddenNotificationKind(env.items[i].kind)) return false;
+  }
+  return true;
 }
 
 function asObj(v: unknown): Record<string, unknown> | null {
@@ -72,6 +93,12 @@ function normalizeNotificationKind(raw: unknown): NotificationKind {
   if (raw === 'loop') return 'loop';
   if (raw === 'cancel') return 'cancel';
   if (raw === 'restart') return 'restart';
+  if (raw === 'system_reminder') return 'system_reminder';
+  if (raw === 'dynamic_context') return 'dynamic_context';
+  if (raw === 'auto_retry') return 'auto_retry';
+  if (raw === 'llm_error') return 'llm_error';
+  if (raw === 'truncated') return 'truncated';
+  if (raw === 'compaction') return 'compaction';
   return 'async';
 }
 
@@ -104,6 +131,7 @@ export function normalizeNotificationEnvelope(raw: unknown): NotificationEnvelop
   const schema = optNonEmptyStr(r.schema);
   return {
     schema: schema !== undefined ? schema : NOTIFICATION_SCHEMA,
+    hidden: r.hidden === true ? true : undefined,
     items,
   };
 }
@@ -133,6 +161,12 @@ function defaultNotificationTitle(kind: NotificationKind): string {
     case 'loop': return '循环中断';
     case 'cancel': return '已取消';
     case 'restart': return '服务重启';
+    case 'system_reminder': return '系统提醒';
+    case 'dynamic_context': return '环境变更';
+    case 'auto_retry': return '自动续跑';
+    case 'llm_error': return 'LLM 请求失败';
+    case 'truncated': return '输出达到长度上限';
+    case 'compaction': return '上下文压缩';
   }
 }
 
@@ -187,7 +221,9 @@ export function notificationHasDetails(item: NotificationItem): boolean {
 export function notificationStatusToneOf(item: NotificationItem): NotificationStatusTone {
   const raw = item.status !== undefined ? item.status.toLowerCase() : '';
   if (item.kind === 'cancel' || raw === 'cancelled') return 'neutral';
-  if (item.kind === 'restart' || raw === 'restarting' || item.kind === 'loop' || raw === 'interrupted') {
+  if (item.kind === 'llm_error') return 'error';
+  if (item.kind === 'restart' || raw === 'restarting' || item.kind === 'loop' || raw === 'interrupted'
+    || item.kind === 'truncated' || item.kind === 'auto_retry') {
     return 'warning';
   }
   if (raw === 'error' || raw === 'failed' || raw === 'killed'
@@ -203,6 +239,9 @@ export function notificationStatusToneOf(item: NotificationItem): NotificationSt
 export function notificationStatusTextOf(item: NotificationItem): string {
   const raw = item.status !== undefined ? item.status.toLowerCase() : '';
   if (item.kind === 'cancel' || raw === 'cancelled') return '已取消';
+  if (item.kind === 'llm_error') return '失败';
+  if (item.kind === 'truncated') return '已截断';
+  if (item.kind === 'auto_retry') return '已续跑';
   if (item.kind === 'restart' || raw === 'restarting') return '重启暂停';
   if (item.kind === 'loop') return '已拦截';
   if (raw === 'killed') return '已终止';

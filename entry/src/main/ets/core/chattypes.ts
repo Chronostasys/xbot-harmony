@@ -179,6 +179,15 @@ export interface StreamStatsInfo {
  * normalize/integrate 的 `historyProgressToLive` 产出它、`liveProgressFromState`
  * 产出它（对齐 web 的同一函数）。
  */
+export interface RetryStatusInfo {
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly reason: string;
+  readonly error?: string;
+  readonly delayMs: number;
+  readonly retryAtMs: number;
+}
+
 export interface ProgressSnapshot {
   /** Monotonic semantic progress-log ID from protocol.ProgressEvent.Seq. */
   eventSeq: number;
@@ -203,6 +212,7 @@ export interface ProgressSnapshot {
   subAgents: WebSubAgentProgress[];
   tokenUsage: TokenUsageInfo | null;
   streamStats?: StreamStatsInfo | null;
+  retry?: RetryStatusInfo | null;
   turnID: number;
 }
 
@@ -228,6 +238,7 @@ export const EMPTY_PROGRESS_SNAPSHOT: ProgressSnapshot = {
   subAgents: [],
   tokenUsage: null,
   streamStats: null,
+  retry: null,
   turnID: 0,
 };
 

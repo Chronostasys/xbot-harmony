@@ -30,6 +30,7 @@ export interface HistProgress {
   sub_agents?: unknown[];
   todos?: unknown[];
   goal?: unknown;
+  retry?: unknown;
   turn_id?: number;
   iteration_regions_before?: number;
 }

@@ -121,7 +121,7 @@ import {
 import { identityChanged, needsFullReload, rowKey, rowsFpOf, sameRowIds,
   structRowsFpOf,
   scopedFingerprint, sessionScopedRowKey, tailRows } from '../core/rowdiff';
-import { BusySignals, busyLabel, busyNow, DRAWER_EMPTY_NO_MATCH, DRAWER_EMPTY_NO_SESSIONS, DRAWER_EMPTY_NONE, drawerEmptyHint, drawerEmptyKind, showsBusyPlaceholder, showsHistorySkeleton, showsJumpToLatest } from '../core/indicators';
+import { BusySignals, busyLabel, busyNow, DRAWER_EMPTY_NO_MATCH, DRAWER_EMPTY_NO_SESSIONS, DRAWER_EMPTY_NONE, drawerEmptyHint, drawerEmptyKind, formatRetryBusyLabel, showsBusyPlaceholder, showsHistorySkeleton, showsJumpToLatest } from '../core/indicators';
 import { anyRunning } from '../core/pillflow';
 import { drawerCacheHit, drawerFingerprint } from '../core/drawerfp';
 // SSE 终态（服务端明确拒绝 ⇒ 停止无限重连）——页面横幅据它显示**可解释的终态**而非"正在重连"。
@@ -1226,6 +1226,8 @@ struct Index {
    *    （`MessageList.tsx:1679-1686` 按 phase 二选一）分叉。
    */
   @State busyPhase: string = '';
+  @State busyRetryText: string = '';
+  private retryTickTimer: number = -1;
   /**
    * 「正在添加目标」内联输入（web `MessageInput.tsx:695-726` 的 `addingGoal`）——
    * 由 `TodoPanel` 的 🎯 按钮打开；输入非空并回车/失焦 ⇒ `set_goal`。
@@ -1636,6 +1638,10 @@ struct Index {
   aboutToDisappear(): void {
     this.clearAllSplashTimers();
     this.clearStreamScrollTimer();
+    if (this.retryTickTimer >= 0) {
+      clearInterval(this.retryTickTimer);
+      this.retryTickTimer = -1;
+    }
     const s: ChatStore | null = this.store;
     if (s !== null) {
       s.sse.close();
@@ -3122,6 +3128,40 @@ struct Index {
     const ph: string = store.liveProgress().phase;
     if (this.busyPhase !== ph) {
       this.busyPhase = ph;
+    }
+    const rt = store.liveProgress().retry;
+    if (rt !== undefined && rt !== null) {
+      const nextRetryText: string = formatRetryBusyLabel(rt.attempt, rt.maxAttempts, rt.reason, rt.retryAtMs, Date.now());
+      if (this.busyRetryText !== nextRetryText) {
+        this.busyRetryText = nextRetryText;
+      }
+      if (this.retryTickTimer < 0) {
+        this.retryTickTimer = setInterval(() => {
+          const cur = store.liveProgress().retry;
+          if (cur === undefined || cur === null) {
+            if (this.retryTickTimer >= 0) {
+              clearInterval(this.retryTickTimer);
+              this.retryTickTimer = -1;
+            }
+            if (this.busyRetryText !== '') {
+              this.busyRetryText = '';
+            }
+            return;
+          }
+          const txt: string = formatRetryBusyLabel(cur.attempt, cur.maxAttempts, cur.reason, cur.retryAtMs, Date.now());
+          if (this.busyRetryText !== txt) {
+            this.busyRetryText = txt;
+          }
+        }, 250);
+      }
+    } else {
+      if (this.retryTickTimer >= 0) {
+        clearInterval(this.retryTickTimer);
+        this.retryTickTimer = -1;
+      }
+      if (this.busyRetryText !== '') {
+        this.busyRetryText = '';
+      }
     }
     if (this.llmCfg !== store.llmConfig) {
       this.llmCfg = store.llmConfig;
@@ -8806,7 +8846,9 @@ struct Index {
               //    （web `MessageList.tsx:1679-1686` 按 phase 二选一）。
               // ⛔ 只读 `@State busyPhase`（在 `sync()` 投影）——不得在此直调 `store.liveProgress()`，
               //    否则压缩开始时**不会重渲**（真机同类缺陷，见该 `@State` 的注释）。
-              Text(busyLabel(this.busyPhase)).fontSize(typeOf('type.subhead').size).fontColor(this.pal().textSecondary)
+              Text(this.busyRetryText.length > 0 ? this.busyRetryText : busyLabel(this.busyPhase))
+                .fontSize(typeOf('type.subhead').size)
+                .fontColor(this.busyRetryText.length > 0 ? colorOf(this.pal(), 'warn') : this.pal().textSecondary)
             }
             // ⛔ 与思考行**同高**（`THINK_ROW_H`）⇒ 「思考中…」↔「思考 N 字」交接时列表不位移
             //    （用户 2026-10-17：「本质是历史高度抖动，不能有任何抖动」）。

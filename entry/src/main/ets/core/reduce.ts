@@ -1325,6 +1325,7 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
         subAgents: ev.subAgents ?? prev.subAgents,
         tokenUsage: ev.tokenUsage ?? prev.tokenUsage,
         streamStats: ev.streamStats ?? prev.streamStats,
+        retry: ev.phase === 'retrying' ? (ev.retry ?? prev.retry ?? null) : (ev.retry ?? null),
       }
       // I5 基准推进：成功处理后 lastSeq = ev.seq（重放检测的比较基准）。
       // 会话级 todos：事件携带时同步 state.todos（turn 结束后存活）。
@@ -1449,6 +1450,8 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
         ...prev,
         // 只有**新鲜**帧才是活动证据；重放帧只更新内容，不得复活 streaming（否则 busy 抽搐）。
         streaming: freshFrame ? true : prev.streaming,
+        retry: freshFrame ? null : prev.retry,
+        progressPhase: freshFrame && prev.progressPhase === 'retrying' ? 'thinking' : prev.progressPhase,
         iter: advanced ? ev.iteration : prev.iter,
         // ⛔ 2026-10-21（我自己的回归，已回退）：我曾把这里改成"只许变长"以防正文回跳，
         //   但长度不是新鲜度 —— hydration/重连后的流式内容**可以更短**

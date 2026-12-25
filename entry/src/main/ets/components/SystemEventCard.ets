@@ -17,6 +17,7 @@
 import {
   buildFallbackNotificationEnvelope,
   formatNotificationDuration,
+  isHiddenNotificationEnvelope,
   isInterjectEnvelope,
   notificationBatchHeader,
   notificationBodyOf,
@@ -65,6 +66,9 @@ function iconForKind(kind: NotificationKind): Resource {
   if (kind === 'structured') { return $r('sys.symbol.checkmark_circle'); }
   if (kind === 'pre_turn_end') { return $r('sys.symbol.lightbulb'); }
   if (kind === 'loop') { return $r('sys.symbol.arrow_2_circlepath'); }
+  if (kind === 'auto_retry') { return $r('sys.symbol.arrow_2_circlepath'); }
+  if (kind === 'llm_error') { return $r('sys.symbol.exclamationmark_triangle'); }
+  if (kind === 'truncated') { return $r('sys.symbol.exclamationmark_circle'); }
   if (kind === 'cancel') { return $r('sys.symbol.minus_circle'); }
   if (kind === 'restart') { return $r('sys.symbol.arrow_clockwise'); }
   return $r('sys.symbol.doc_text');
@@ -345,8 +349,9 @@ export struct SystemEventCard {
   }
 
   build() {
-    Column({ space: SPACE_XXS }) {
-      if (isInterjectEnvelope(this.resolved())) {
+    if (!isHiddenNotificationEnvelope(this.resolved())) {
+      Column({ space: SPACE_XXS }) {
+        if (isInterjectEnvelope(this.resolved())) {
         Row() {
           Blank()
           Column({ space: SPACE_XXS }) {
@@ -443,5 +448,6 @@ export struct SystemEventCard {
     .alignItems(HorizontalAlign.Start)
     .padding(this.inline ? { top: SPACE_XXS, bottom: SPACE_XXS } : { left: BUBBLE.assistantPadX, right: BUBBLE.assistantPadX })
     .margin(this.inline ? { top: SPACE_XXS, bottom: SPACE_XXS } : { top: BUBBLE.rowPadY, bottom: BUBBLE.rowPadY })
+    }
   }
 }

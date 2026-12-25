@@ -31,7 +31,8 @@ import {
   normalizeWebIteration,
   parseWebIterations,
 } from './agent_normalize'
-import { normalizeNotificationEnvelope } from './notification'
+import { isHiddenNotificationEnvelope, normalizeNotificationEnvelope } from './notification'
+import type { RetryStatusInfo } from './chattypes'
 import {
   normalizeWebSubAgents,
   normalizeWebTools,
@@ -300,7 +301,7 @@ function normalizeProgress(env: Record<string, unknown>): readonly DomainEvent[]
   if (phase === 'notification_injected') {
     const ni = asRecord(p.notification_injected)
     const notification = normalizeNotificationEnvelope(ni?.notification)
-    if (!notification) return null
+    if (!notification || isHiddenNotificationEnvelope(notification)) return null
     const rawIter =
       typeof ni?.iteration === 'number' && Number.isInteger(ni.iteration) && ni.iteration > 0
         ? ni.iteration
@@ -405,6 +406,22 @@ function normalizeProgress(env: Record<string, unknown>): readonly DomainEvent[]
           chunks: typeof rawSS.chunks === 'number' ? rawSS.chunks : 0,
         }
       : undefined
+  const rawRetry = asRecord(p.retry)
+  const retry: RetryStatusInfo | null =
+    rawRetry &&
+    typeof rawRetry.attempt === 'number' &&
+    rawRetry.attempt > 0 &&
+    typeof rawRetry.max_attempts === 'number' &&
+    rawRetry.max_attempts > 0
+      ? {
+          attempt: rawRetry.attempt,
+          maxAttempts: rawRetry.max_attempts,
+          reason: typeof rawRetry.reason === 'string' ? rawRetry.reason : '',
+          error: typeof rawRetry.error === 'string' && rawRetry.error.length > 0 ? rawRetry.error : undefined,
+          delayMs: typeof rawRetry.delay_ms === 'number' ? rawRetry.delay_ms : 0,
+          retryAtMs: typeof rawRetry.retry_at_ms === 'number' ? rawRetry.retry_at_ms : Date.now(),
+        }
+      : null
   const iter: DomainEvent = {
     type: 'iteration',
     turnID: turn !== null ? turnID(turn) : null,
@@ -432,6 +449,7 @@ function normalizeProgress(env: Record<string, unknown>): readonly DomainEvent[]
       : undefined,
     tokenUsage,
     streamStats,
+    retry,
   }
   // 快照合并场景（get_active_progress mergeStreamState）：结构化 + 流式载荷
   // 并存 → [stream, iteration]（stream 先应用；iteration 的 content 存在时
