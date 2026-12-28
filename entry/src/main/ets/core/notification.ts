@@ -26,7 +26,8 @@ export type NotificationKind =
   | 'auto_retry'
   | 'llm_error'
   | 'truncated'
-  | 'compaction';
+  | 'compaction'
+  | 'ask_answer';
 
 export type NotificationStatusTone = 'success' | 'error' | 'warning' | 'neutral';
 
@@ -44,6 +45,9 @@ export interface NotificationItem {
   readonly message?: string;
   readonly output?: string;
   readonly error?: string;
+  readonly selected?: readonly string[];
+  readonly note?: string;
+  readonly mode?: string;
 }
 
 export interface NotificationEnvelope {
@@ -99,7 +103,20 @@ function normalizeNotificationKind(raw: unknown): NotificationKind {
   if (raw === 'llm_error') return 'llm_error';
   if (raw === 'truncated') return 'truncated';
   if (raw === 'compaction') return 'compaction';
+  if (raw === 'ask_answer') return 'ask_answer';
   return 'async';
+}
+
+function optNonEmptyStrArray(v: unknown): string[] | undefined {
+  if (!Array.isArray(v) || v.length === 0) return undefined;
+  const out: string[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const entry = v[i];
+    if (typeof entry === 'string' && entry.trim().length > 0) {
+      out.push(entry.trim());
+    }
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export function normalizeNotificationEnvelope(raw: unknown): NotificationEnvelope | undefined {
@@ -125,6 +142,9 @@ export function normalizeNotificationEnvelope(raw: unknown): NotificationEnvelop
       message: optNonEmptyStr(e.message),
       output: optNonEmptyStr(e.output),
       error: optNonEmptyStr(e.error),
+      selected: optNonEmptyStrArray(e.selected),
+      note: optNonEmptyStr(e.note),
+      mode: optNonEmptyStr(e.mode),
     });
   }
   if (items.length === 0) return undefined;
@@ -167,6 +187,7 @@ function defaultNotificationTitle(kind: NotificationKind): string {
     case 'llm_error': return 'LLM 请求失败';
     case 'truncated': return '输出达到长度上限';
     case 'compaction': return '上下文压缩';
+    case 'ask_answer': return '已决策';
   }
 }
 
@@ -274,6 +295,10 @@ export function notificationBatchHeader(count: number): string {
 
 export function isInterjectEnvelope(env: NotificationEnvelope): boolean {
   return env.items.length === 1 && env.items[0].kind === 'interrupt';
+}
+
+export function isAskAnswerEnvelope(env: NotificationEnvelope): boolean {
+  return env.items.length === 1 && env.items[0].kind === 'ask_answer';
 }
 
 export function notificationSignature(env: NotificationEnvelope): string {

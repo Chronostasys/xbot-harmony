@@ -3,6 +3,7 @@ declare const process: { exit: (c: number) => void };
 import {
   buildFallbackNotificationEnvelope,
   formatNotificationDuration,
+  isAskAnswerEnvelope,
   isInterjectEnvelope,
   NOTIFICATION_SCHEMA,
   notificationBatchHeader,
@@ -146,6 +147,33 @@ eq('assistant row turnID', aRow.turnID, 10 as TurnID);
 eq('assistant block count', aRow.blocks.length, 1);
 eq('block notifications count', aRow.blocks[0].notifications?.length, 1);
 eq('block notification id', aRow.blocks[0].notifications?.[0].items[0].id, 'bg-7');
+
+// Structured ask_answer envelope normalization & live user_echo propagation
+const askEnv = normalizeNotificationEnvelope({
+  schema: 'xbot.notification/v1',
+  items: [{
+    kind: 'ask_answer',
+    id: 'ask-9',
+    title: '选择评测后端',
+    mode: 'single',
+    status: 'answered',
+    selected: ['先用 docker 后端跑一版 v4 评测'],
+    note: '保留日志',
+  }],
+});
+ok('ask_answer normalized', askEnv !== undefined && isAskAnswerEnvelope(askEnv));
+eq('ask_answer selected[0]', askEnv?.items[0].selected?.[0], '先用 docker 后端跑一版 v4 评测');
+eq('ask_answer note', askEnv?.items[0].note, '保留日志');
+
+const evAskEcho = normalizeEvent({
+  type: 'user_echo',
+  chat_id: 'web:web-4',
+  id: 'req-ask-9',
+  turn_id: 11,
+  content: '[Decision: 选择评测后端]\nSelected: 先用 docker 后端跑一版 v4 评测',
+  notification: askEnv,
+}, 'web-4');
+ok('ask user_echo normalized with notification', evAskEcho !== null && evAskEcho.length === 1 && evAskEcho[0].type === 'user_echo' && evAskEcho[0].row.isNotification === true && evAskEcho[0].row.notification?.items[0].kind === 'ask_answer');
 
 console.log(`notification_card: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

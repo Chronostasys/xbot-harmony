@@ -17,6 +17,7 @@
 import {
   buildFallbackNotificationEnvelope,
   formatNotificationDuration,
+  isAskAnswerEnvelope,
   isHiddenNotificationEnvelope,
   isInterjectEnvelope,
   notificationBatchHeader,
@@ -64,6 +65,7 @@ function iconForKind(kind: NotificationKind): Resource {
   if (kind === 'interrupt') { return $r('sys.symbol.bolt_fill'); }
   if (kind === 'delivered') { return $r('sys.symbol.paperplane_fill'); }
   if (kind === 'structured') { return $r('sys.symbol.checkmark_circle'); }
+  if (kind === 'ask_answer') { return $r('sys.symbol.checkmark_circle'); }
   if (kind === 'pre_turn_end') { return $r('sys.symbol.lightbulb'); }
   if (kind === 'loop') { return $r('sys.symbol.arrow_2_circlepath'); }
   if (kind === 'auto_retry') { return $r('sys.symbol.arrow_2_circlepath'); }
@@ -351,7 +353,94 @@ export struct SystemEventCard {
   build() {
     if (!isHiddenNotificationEnvelope(this.resolved())) {
       Column({ space: SPACE_XXS }) {
-        if (isInterjectEnvelope(this.resolved())) {
+        if (isAskAnswerEnvelope(this.resolved())) {
+          Row() {
+            Blank()
+            Column({ space: SPACE_XS }) {
+              Row({ space: SPACE_XS }) {
+                Row({ space: SPACE_HAIR }) {
+                  SymbolGlyph($r('sys.symbol.checkmark_circle'))
+                    .fontSize(11)
+                    .fontColor([colorOf(this.pal(), 'successText')])
+                  Text(
+                    ((this.resolved().items[0].selected?.length ?? 0) === 0 &&
+                      (this.resolved().items[0].note ?? '').trim().length === 0)
+                      ? '已确认'
+                      : '已决策'
+                  )
+                    .fontSize(FS_META)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(colorOf(this.pal(), 'successText'))
+                }
+                .padding({ left: SP_1 + 2, right: SP_1 + 2, top: 2, bottom: 2 })
+                .borderRadius(RADIUS_FULL)
+                .backgroundColor(wellOf(this.pal()))
+                .border({ width: STROKE_HAIRLINE, color: hairlineOf(this.pal()) })
+                .flexShrink(0)
+
+                if ((this.resolved().items[0].title ?? '').trim().length > 0) {
+                  Text((this.resolved().items[0].title ?? '').trim())
+                    .fontSize(FS_META)
+                    .fontColor(colorOf(this.pal(), 'textMuted'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                }
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              if ((this.resolved().items[0].selected?.length ?? 0) > 0) {
+                Flex({ wrap: FlexWrap.Wrap }) {
+                  ForEach(
+                    (this.resolved().items[0].selected ?? []) as string[],
+                    (label: string, idx: number) => {
+                      Row({ space: SPACE_HAIR }) {
+                        SymbolGlyph($r('sys.symbol.checkmark'))
+                          .fontSize(11)
+                          .fontColor([colorOf(this.pal(), 'successText')])
+                        Text(label)
+                          .fontSize(FS_CAPTION)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(colorOf(this.pal(), 'textPrimary'))
+                      }
+                      .padding({ left: SP_2, right: SP_2, top: SP_1, bottom: SP_1 })
+                      .margin({ right: SPACE_XS, bottom: SPACE_XXS })
+                      .borderRadius(R_MD)
+                      .backgroundColor(wellOf(this.pal()))
+                      .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
+                    },
+                    (label: string, idx: number) => `${label}#${idx}`,
+                  )
+                }
+              }
+
+              if ((this.resolved().items[0].note ?? '').trim().length > 0) {
+                MarkdownView({
+                  text: (this.resolved().items[0].note ?? '').trim(),
+                  onImage: (src: string) => {
+                    this.onImage(src);
+                  },
+                  loadImage: (src: string) => {
+                    return this.loadImage(src);
+                  },
+                  onToast: this.onToast,
+                  fontScale: this.fontScaleV,
+                  wrapCode: this.wrapCodeV,
+                  theme: this.themeId(),
+                  mdTheme: this.mdTheme,
+                })
+              }
+            }
+            .constraintSize({ maxWidth: '84%' })
+            .padding({ left: SP_3, right: SP_3, top: SP_2, bottom: SP_2 })
+            .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+            .borderRadius(RADIUS_CARD)
+            .border({ width: STROKE_HAIRLINE, color: structuralRuleOf(this.pal()) })
+            .alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+        } else if (isInterjectEnvelope(this.resolved())) {
         Row() {
           Blank()
           Column({ space: SPACE_XXS }) {

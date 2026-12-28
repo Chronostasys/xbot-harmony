@@ -1010,16 +1010,22 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
         // ⛔ 同时必须清 `sending`：REST ack 可能**永远不到**（用户 2026-10-18 实证：
         //   第一个迭代已经在跑，气泡仍显示「发送中…」）。turn_started 本身就是消息
         //   已送达并开始处理的权威证据，不能在等 ack。
-        user = { ...s.pendingUsers[idx], queued: false, sending: false }
+        const matched = s.pendingUsers[idx]
+        user = {
+          ...matched,
+          queued: false,
+          sending: false,
+          ...(ev.notification !== undefined && matched.notification === undefined
+            ? { isNotification: true, notification: ev.notification }
+            : {}),
+        }
         pending = s.pendingUsers.filter((_, i) => i !== idx)
       }
       // v3 staging-tray fallback: queued message was removed from pendingUsers
       // by user_ack(queued=true) — turn_started(trigger=user) is the authoritative
       // signal that the queued message is now being processed. Materialize the
       // user row from turn_start.content (same pattern as notification fallback
-      // above, but isNotification=false). Non-queued messages always have a
-      // pendingUsers entry (user_ack queued=false keeps it) — this fallback only
-      // fires for queued messages dequeued from the StagingTray.
+      // above, but isNotification=false unless structured notification is carried).
       if (user === null && ev.trigger === 'user') {
         const userContent = nonEmptyStr(ev.content)
         if (userContent !== null) {
@@ -1027,7 +1033,8 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
             id: `dequeue-${ev.turnID}`,
             content: userContent,
             timestamp: new Date().toISOString(),
-            isNotification: false,
+            isNotification: ev.notification !== undefined,
+            notification: ev.notification,
             queued: false,
             sending: false,
             requestID: ev.requestID,
@@ -1046,17 +1053,23 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
       // F#10：nonEmptyStr smart constructor 收窄为 NonEmptyS（原 `as never`
       // 绕过 branded 类型 —— no-as 规则）。
       const notifContent = ev.trigger === 'notification' ? nonEmptyStr(ev.content) : null
-      if (user === null && notifContent !== null) {
-        user = {
-          id: `notif-${ev.turnID}`,
-          content: notifContent,
-          timestamp: new Date().toISOString(),
-          isNotification: true,
-          queued: false,
-          sending: false,
-          requestID: null,
-          turnHint: undefined,
-          dbID: undefined,
+      if (user === null && (notifContent !== null || ev.notification !== undefined)) {
+        const fallbackText =
+          notifContent ??
+          nonEmptyStr(ev.notification?.items[0]?.title ?? ev.notification?.items[0]?.message ?? '系统通知')
+        if (fallbackText !== null) {
+          user = {
+            id: `notif-${ev.turnID}`,
+            content: fallbackText,
+            timestamp: new Date().toISOString(),
+            isNotification: true,
+            notification: ev.notification,
+            queued: false,
+            sending: false,
+            requestID: null,
+            turnHint: undefined,
+            dbID: undefined,
+          }
         }
       }
       // ⚠️ 已存在同 ID turn：live（lazy 采纳过）保留数据；frozen 空壳
