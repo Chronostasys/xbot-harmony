@@ -36,6 +36,15 @@ export interface SessionItem {
   channel?: string;
   label?: string;
   last_active?: string;
+  last_active_ns?: number;
+  created_at?: string;
+  created_at_ns?: number;
+  sort_order?: number;
+  work_dir?: string;
+  pinned?: boolean;
+  archived_at?: number;
+  is_current?: boolean;
+  synthetic?: boolean;
   running?: boolean;
   /**
    * 会话树**子节点**（子代理挂在当前会话的 `children` 下 —— 后端实测：`harmony-ui-dev` 有 19 个
@@ -51,8 +60,17 @@ export interface SessionItem {
   /** 是否历史会话（web 副行文本用）。 */
   historical?: boolean;
   preview?: string;
+  first_prompt?: string;
   /** 会话类型（`main`/`agent`）。 */
   type?: string;
+  parent_chat_id?: string;
+  parent_channel?: string;
+  full_key?: string;
+  fork_parent_chat_id?: string;
+  fork_parent_channel?: string;
+  fork_upto_history_id?: number;
+  fork_turn_id?: number;
+  fork_kind?: string;
 }
 
 export interface SessionTreeData {
@@ -152,6 +170,18 @@ export interface ChangedFileStat {
   removed: number;
 }
 
+/** 折叠历史 turn 携带的轻量 WriteArtifact 产物引用（对齐 Web `shared.ts:TurnArtifactRef`）。 */
+export interface TurnArtifactRef {
+  id?: string;
+  slug?: string;
+  title?: string;
+  summary?: string;
+  file_name?: string;
+  kind?: string;
+  version?: number;
+  request_feedback?: boolean;
+}
+
 export interface HistoryMessage {
   id: number;
   role: string;
@@ -161,6 +191,7 @@ export interface HistoryMessage {
   iterations?: HistoryIteration[];
   regions_before?: number;
   changed_files?: ChangedFileStat[];
+  artifacts?: TurnArtifactRef[];
   /**
    * 显式"无 turn"行（后端 `HistoryMessage.Standalone`）：命令行 `!cmd` 输出、
    * 以及**压缩标记的回落形态**（`[Compacted context]\n\n<summary>`）。
@@ -194,6 +225,8 @@ export interface HistoryData {
   chat_id?: string;
   channel?: string;
   last_seq?: number;
+  /** 服务端内存态权威处理中标志（`Agent.IsProcessingByChannel`；纯内存无滞后）。 */
+  processing?: boolean;
   active_progress?: ProgressEvent;
   has_more?: boolean;
   has_newer?: boolean;
@@ -432,6 +465,8 @@ export class ChatRow implements IterList {
   rev: number = 0;
   /** 折叠历史 turn 的轻量改动文件摘要（跨会话/刷新保留 Review 入口）。 */
   changedFiles: ChangedFileStat[] = [];
+  /** 折叠历史 turn 的轻量 WriteArtifact 产物引用（跨会话/刷新保留产物卡片）。 */
+  artifacts: TurnArtifactRef[] = [];
   /** 消息时间戳（ISO 字符串，供底部相对时间展示）。 */
   timestamp: string = '';
   /** 消息评分（1=点赞, -1=点踩, 0=未评），与后端 /api/feedback 同步。 */

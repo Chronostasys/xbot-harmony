@@ -17,6 +17,7 @@ import {
   ParsedHunk,
   TurnChangedFile,
   TurnFileContext,
+  diffHasTruncationNotice,
   splitDiffIntoHunks,
 } from '../core/turnreview';
 
@@ -266,6 +267,9 @@ struct ReviewFileCard {
   @State ctxLoaded: boolean = false;
   @State hunks: ParsedHunk[] = [];
   @State afterReady: boolean = false;
+  @State diffTruncated: boolean = false;
+  @State ctxRetrying: boolean = false;
+  @State ctxRetryExhausted: boolean = false;
   @State reverting: boolean = false;
   @State reverted: boolean = false;
 
@@ -275,7 +279,7 @@ struct ReviewFileCard {
   aboutToAppear(): void {
     this.expanded = this.initialExpanded;
     this.parseHunksFrom(this.file.diff);
-    this.fetchFullContext();
+    this.fetchFullContext(false);
   }
 
   private themeId(): string {
@@ -290,29 +294,41 @@ struct ReviewFileCard {
     if (src.length === 0) {
       return;
     }
+    this.diffTruncated = diffHasTruncationNotice(src);
     const files: DiffFile[] = parseUnifiedDiff(src);
     if (files.length > 0) {
       this.hunks = splitDiffIntoHunks(files[0]);
     }
   }
 
-  private fetchFullContext(): void {
+  private fetchFullContext(isManualRetry: boolean): void {
     if (this.file.path.length === 0) {
       return;
+    }
+    if (isManualRetry) {
+      this.ctxRetrying = true;
     }
     this.onFetchContext(this.turnID, this.file.path)
       .then((res: TurnFileContext) => {
         this.ctxLoaded = true;
+        this.ctxRetrying = false;
         if (res.diff !== undefined && res.diff.length > 0) {
           this.parseHunksFrom(res.diff);
         }
         if (res.available === true && res.binary !== true && res.after !== undefined && res.after.length > 0) {
           this.afterLines = res.after.split('\n');
           this.afterReady = true;
+          this.ctxRetryExhausted = false;
+        } else if (isManualRetry) {
+          this.ctxRetryExhausted = true;
         }
       })
       .catch(() => {
         this.ctxLoaded = true;
+        this.ctxRetrying = false;
+        if (isManualRetry) {
+          this.ctxRetryExhausted = true;
+        }
       });
   }
 
@@ -461,7 +477,7 @@ struct ReviewFileCard {
                 .constraintSize({ minWidth: '100%' })
               }, (hunk: ParsedHunk, idx: number) => `hk-${idx}-${hunk.newStart}`)
 
-              // 尾部未改动上下文
+              // 尾部未改动上下文（若工具 diff 被引擎 4000 字截断，已拿到完整文件时无缝衔接为可展开行）
               if (this.afterReady && this.hunks[this.hunks.length - 1].newEnd < this.afterLines.length) {
                 ReviewGapBlock({
                   startLine: this.hunks[this.hunks.length - 1].newEnd + 1,
@@ -471,6 +487,36 @@ struct ReviewFileCard {
                   canUp: false,
                   theme: this.themeId(),
                 })
+              } else if (this.diffTruncated) {
+                Row({ space: 8 }) {
+                  if (this.ctxRetryExhausted) {
+                    Text('已展示全部可用差异（原文件过大或不可读取）')
+                      .fontSize(11)
+                      .fontColor(this.pal().textMuted)
+                  } else {
+                    Button({ type: ButtonType.Normal }) {
+                      Text(this.ctxRetrying ? '正在加载更多内容…' : '加载更多内容')
+                        .fontSize(11)
+                        .fontFamily('monospace')
+                        .fontColor(this.pal().accentText)
+                        .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                    }
+                    .backgroundColor(surfaceFillOf(this.pal(), 'surface.base'))
+                    .borderRadius(6)
+                    .border({ width: 0.5, color: surfacesOf(this.pal()).hairline })
+                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) } })
+                    .onClick(() => {
+                      if (!this.ctxRetrying) {
+                        this.fetchFullContext(true);
+                      }
+                    })
+                  }
+                }
+                .constraintSize({ minWidth: '100%' })
+                .justifyContent(FlexAlign.Start)
+                .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                .backgroundColor(surfaceFillOf(this.pal(), 'surface.card'))
+                .border({ width: { top: 0.5 }, color: surfacesOf(this.pal()).hairline })
               }
             }
             .alignItems(HorizontalAlign.Start)

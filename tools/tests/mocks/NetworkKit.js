@@ -85,7 +85,7 @@ function createHttp() {
 module.exports = {
   http: {
     createHttp,
-    RequestMethod: { GET: 'GET', POST: 'POST' },
+    RequestMethod: { GET: 'GET', POST: 'POST', DELETE: 'DELETE' },
     HttpDataType: { STRING: 0, OBJECT: 1, ARRAY_BUFFER: 2 },
     // 保真：真机 http 模块暴露 HttpProtocol（0/1/2）。core/sse.ets 现在用
     // `usingProtocol: http.HttpProtocol.HTTP1_1` 强制 HTTP/1.1（真机 h3 流式缺陷的修复）

@@ -195,6 +195,9 @@ export struct MessageRowView {
   /** 打开原生文件预览器（页面注入 `openFiles + openFsFile`）。 */
   onOpenFile: (path: string) => void = (path: string) => {
   };
+  /** 打开全屏产物阅读器（页面注入 `openArtifactReader`）。 */
+  onOpenArtifact: (artifactId: string) => void = (artifactId: string) => {
+  };
   /** 复制反馈落地（页面品牌 toast；**透传**给两处 `MarkdownView` 与本组件的 `LiveTailView`）。 */
   onToast: (msg: string) => void = () => {
   };
@@ -481,6 +484,7 @@ export struct MessageRowView {
           turnID: this.row.turnID,
           iterations: this.row.iterations,
           changedFiles: this.row.changedFiles,
+          turnArtifacts: this.row.artifacts,
           cwd: this.cwd,
           timestamp: this.row.timestamp,
           copyText: this.row.content,
@@ -488,6 +492,9 @@ export struct MessageRowView {
           theme: this.themeId(),
           onOpenReview: (summary: TurnDiffSummary, focusPath: string) => {
             this.onOpenReview(summary, focusPath);
+          },
+          onOpenArtifact: (artifactId: string) => {
+            this.onOpenArtifact(artifactId);
           },
           onRate: (target: number) => {
             this.onRateFeedback(target);

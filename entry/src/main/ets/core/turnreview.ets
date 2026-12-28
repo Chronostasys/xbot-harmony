@@ -275,6 +275,34 @@ function parseHunkNewStart(header: string): number {
 }
 
 /** 把 DiffFile 拆成带精确新文件行号区间的 Hunk 列表，供折叠上下文渲染。 */
+/** 判断一行文本是否为引擎/工具输出截断占位符（如 `... (truncated)` / `... [truncated: ...]`）。 */
+export function isDiffTruncationNotice(text: string): boolean {
+  const t: string = text.trim().toLowerCase();
+  if (t.length === 0) {
+    return false;
+  }
+  return t === '... (truncated)'
+    || t === '… (truncated)'
+    || t === '(truncated)'
+    || (t.startsWith('...') && t.includes('truncated'))
+    || (t.startsWith('…') && t.includes('truncated'));
+}
+
+/** 检测原始 diff 文本末尾/内部是否包含引擎输出截断标记。 */
+export function diffHasTruncationNotice(rawDiff: string): boolean {
+  if (rawDiff.length === 0) {
+    return false;
+  }
+  const lines: string[] = rawDiff.split('\n');
+  const start: number = lines.length > 6 ? lines.length - 6 : 0;
+  for (let i = start; i < lines.length; i++) {
+    if (isDiffTruncationNotice(lines[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function splitDiffIntoHunks(file: DiffFile): ParsedHunk[] {
   const hunks: ParsedHunk[] = [];
   let current: ParsedHunk | null = null;
@@ -292,7 +320,7 @@ export function splitDiffIntoHunks(file: DiffFile): ParsedHunk[] {
       const start: number = dl.newNum > 0 ? dl.newNum : 1;
       current = new ParsedHunk(start, start - 1, []);
     }
-    if (dl.kind === 'plain' && dl.text.length === 0) {
+    if (dl.kind === 'plain' && (dl.text.length === 0 || isDiffTruncationNotice(dl.text))) {
       continue;
     }
     current.lines.push(dl);

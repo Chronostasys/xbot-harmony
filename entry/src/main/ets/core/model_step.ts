@@ -589,9 +589,29 @@ function onOpen(s: State, f: OpenFrame): StepResult {
   if ((f.turn as number) > openTurn) {
     next = { ...next, sess: { ...next.sess, running: true, runningTurn: f.turn } };
   }
-  // 乐观行交给 turns（按 requestID 精确退役；⛔ 不做内容匹配）
-  if (f.requestID !== null) {
-    const pending = next.local.pending.filter((u) => u.requestID !== f.requestID && u.id !== f.user.id);
+  // 乐观行 / 服务端回显行（user_echo）交给 turns：
+  //   ① 按 requestID / id 精确退役；
+  //   ② 若 pending 里存在 `requestID=null && !sending` 的服务端回显（如 Artifact 批准/批注/跨端输入），
+  //      且正文与本轮 `f.user.content` 一致，一并退役（至多 1 条），避免 live 期间底部残留重复气泡。
+  if (next.local.pending.length > 0) {
+    let retiredEcho: boolean = false;
+    const pending: UserLine[] = [];
+    for (let i = 0; i < next.local.pending.length; i++) {
+      const u: UserLine = next.local.pending[i];
+      if (f.requestID !== null && u.requestID === f.requestID) {
+        continue;
+      }
+      if (u.id === f.user.id) {
+        continue;
+      }
+      if (!retiredEcho && !u.sending && !u.queued
+        && (u.requestID === null || u.requestID === '')
+        && u.content.trim() === f.user.content.trim()) {
+        retiredEcho = true;
+        continue;
+      }
+      pending.push(u);
+    }
     if (pending.length !== next.local.pending.length) {
       next = { ...next, local: { pending } };
     }

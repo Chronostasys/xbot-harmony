@@ -33,15 +33,15 @@ export const SESSION_CATEGORY_TIME: string = 'time';
 /**
  * 分类的展示顺序（**唯一来源**）。
  *
- * web `session-grouping.ts:72`：`['path', 'status', 'time']` —— `path` 排第一
- * 是因为它是**默认**组织方式；切换器直接按本数组渲染，组件里**不得**再列一遍分类。
+ * web `session-grouping.ts:77`：`['time', 'path', 'status']` —— `time`（Chrono-Stream）
+ * 排第一作为默认组织方式；组件里**不得**再列一遍分类。
  */
 export const SESSION_CATEGORIES: string[] = [
-  SESSION_CATEGORY_PATH, SESSION_CATEGORY_STATUS, SESSION_CATEGORY_TIME,
+  SESSION_CATEGORY_TIME, SESSION_CATEGORY_PATH, SESSION_CATEGORY_STATUS,
 ];
 
-/** 默认分类：按项目（工作目录）。web `session-grouping.ts:75` DEFAULT_SESSION_CATEGORY。 */
-export const DEFAULT_SESSION_CATEGORY: string = SESSION_CATEGORY_PATH;
+/** 默认分类：Chrono-Stream 时间流（`time`）。web `session-grouping.ts:80` DEFAULT_SESSION_CATEGORY。 */
+export const DEFAULT_SESSION_CATEGORY: string = SESSION_CATEGORY_TIME;
 
 /** 没有工作目录的会话归入这个特殊组键。web `session-grouping.ts:122` `'__unset__'`。 */
 export const UNSET_WORK_PATH: string = '__unset__';
@@ -130,10 +130,24 @@ export class GroupSession {
   label: string = '';
   /** RFC3339 最后活跃时间 —— **时间分桶的唯一依据**（web `session-grouping.ts:149`）。 */
   lastActive: string = '';
-  /** RFC3339 创建时间 —— 无 sortOrder 时的**排序回落键**（web `191`）。 */
+  /** 服务端最后活跃纳秒时间戳（keyset 排序更精确）。 */
+  lastActiveNs: number = 0;
+  /** RFC3339 创建时间 —— 无 lastActive 时的排序回落键。 */
   createdAt: string = '';
-  /** 用户自定义排序（0 = 未设；>0 = 越小越靠前）。web `180-189`。 */
+  /** 服务端创建纳秒时间戳。 */
+  createdAtNs: number = 0;
+  /** 用户自定义排序（0 = 未设；>0 = 越小越靠前）。web `249-257`。 */
   sortOrder: number = 0;
+  /** 服务端持久化置顶标记（`/api/chats/{id}/pin`）。 */
+  pinned: boolean = false;
+  /** 归档时间戳（>0 = 已归档）。 */
+  archivedAt: number = 0;
+  /** 是否在运行中（服务端 running 布尔）。 */
+  running: boolean = false;
+  /** 是否有活跃中的子代理后代（用于 Chrono-Stream `live` 桶）。 */
+  hasActiveChild: boolean = false;
+  /** 是否为合成占位父会话（无活跃子代理时过滤）。 */
+  synthetic: boolean = false;
   /** 状态（`running`/`waiting_input`/`pending`/`unread`/`idle`/`error`）。web `98`。 */
   status: string = 'idle';
   /** 服务端持久化的工作目录（path 分组的首选依据）。web `112`。 */
@@ -215,10 +229,27 @@ export function parseAgentChatID(chatID: string): ParsedAgentChatID | undefined 
   return out;
 }
 
-/** web `25-31` isInteractiveSubAgentTenant。 */
+/** Web 子代理 chatID 形态（`<root>/<role>:<instance>`，非绝对路径）。web `22-29`。 */
+export function isWebSubAgentChatID(chatID: string): boolean {
+  if (chatID.length === 0 || chatID.startsWith('/')) {
+    return false;
+  }
+  const slash: number = chatID.lastIndexOf('/');
+  if (slash <= 0 || slash === chatID.length - 1) {
+    return false;
+  }
+  const tail: string = chatID.substring(slash + 1);
+  const colon: number = tail.indexOf(':');
+  return colon > 0 && colon < tail.length - 1;
+}
+
+/** web `31-38` isInteractiveSubAgentTenant。 */
 export function isInteractiveSubAgentTenant(channel: string | undefined, chatID: string): boolean {
   const ch: string = channel !== undefined && channel.length > 0 ? channel : 'web';
   if (ch === 'agent' || chatID.startsWith('agent:')) {
+    return true;
+  }
+  if (ch === 'web' && isWebSubAgentChatID(chatID)) {
     return true;
   }
   if (parseAgentChatID(chatID) !== undefined) {
@@ -247,11 +278,58 @@ export function isSubAgentSession(s: GroupSession): boolean {
 // 4. 分组键：time 桶 / status / path（web `93-161`）
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** 时间桶（顺序即展示顺序）：web `session-grouping.ts:146` `TIME_BUCKETS`。 */
-export const TIME_BUCKETS: string[] = ['today', 'yesterday', 'earlier'];
+/** Chrono-Stream 固定时间桶顺序：web `session-grouping.ts:176` `TIME_BUCKETS`。 */
+export const TIME_BUCKETS: string[] = ['live', 'pinned', 'today', 'yesterday', 'last7d', 'last30d', 'earlier'];
+const TOP_CHRONO_HORIZONS: string[] = ['live', 'pinned', 'today', 'yesterday', 'last7d', 'last30d'];
 
-/** 状态分组顺序（UI 直接遍历它保证稳定序）：web `143` `STATUS_ORDER`。 */
+/** 状态分组顺序（UI 直接遍历它保证稳定序）：web `173` `STATUS_ORDER`。 */
 export const STATUS_ORDER: string[] = ['running', 'waiting_input', 'pending', 'unread', 'idle', 'error'];
+
+/** 解析月份桶键 `month:YYYY-MM`（web `session-grouping.ts:181-185`）。 */
+export class MonthBucketParts {
+  year: string = '';
+  month: string = '';
+}
+
+export function parseMonthBucketKey(key: string): MonthBucketParts | null {
+  const m: RegExpExecArray | null = /^month:(\d{4})-(\d{2})$/.exec(key);
+  if (m === null) {
+    return null;
+  }
+  const out: MonthBucketParts = new MonthBucketParts();
+  out.year = m[1];
+  out.month = String(Number(m[2]));
+  return out;
+}
+
+/** 是否属于进行中（`live` 桶）：running / waiting_input / pending / 存在活跃子代理（web `107-112`）。 */
+export function isLiveActiveSession(s: GroupSession): boolean {
+  if (s.running === true || s.status === 'running' || s.status === 'waiting_input' || s.status === 'pending') {
+    return true;
+  }
+  return s.hasActiveChild === true;
+}
+
+/** 是否已置顶/标星（服务端 `pinned` / `sort_order > 0` 或客户端 `starredIds`；对齐 Go `session_catalog_callbacks.go:504` + Web `114-116`）。 */
+export function isPinnedOrStarred(s: GroupSession, starredIds: string[]): boolean {
+  return s.pinned === true || s.sortOrder > 0 || isStarred(starredIds, s);
+}
+
+/** 会话最近活跃时间戳（ms；web `session-grouping.ts:220-231`）。 */
+export function sessionActiveEpochMs(s: GroupSession): number {
+  if (s.lastActiveNs > 0) {
+    return s.lastActiveNs / 1000000;
+  }
+  const activeMs: number = Date.parse(s.lastActive);
+  if (!Number.isNaN(activeMs)) {
+    return activeMs;
+  }
+  if (s.createdAtNs > 0) {
+    return s.createdAtNs / 1000000;
+  }
+  const createdMs: number = Date.parse(s.createdAt);
+  return Number.isNaN(createdMs) ? 0 : createdMs;
+}
 
 /**
  * 会话状态 ⇒ **语义取色 role**（渲染层用 `colorOf(p, role)` 解析成色值；空串 ⇒ **不画点**）。
@@ -282,16 +360,55 @@ export function sessionStatusRole(status: string | undefined, running: boolean):
 }
 
 /**
- * 时间分桶（web `149-161` timeBucket，**本地时区**）。
- *
- * 规则逐条抄录：
- *   1. `Date.parse(lastActive)` 解析失败（NaN）⇒ `'earlier'`；
- *   2. 时间戳 >= **今天 0 点**（`setHours(0,0,0,0)` 本地时区）⇒ `'today'`；
- *   3. 时间戳 >= **昨天 0 点** ⇒ `'yesterday'`；
- *   4. 否则 ⇒ `'earlier'`。
- *
- * ⚠️ web 用本地时区，原生端保持同样语义（不改成 UTC），否则跨端在时区边界上分组不一致。
+ * Chrono-Stream 时间分桶（web `session-grouping.ts:187-218` `chronoTimeBucket`，本地时区）：
+ *   1. `isLiveActiveSession(s)` ⇒ `'live'`
+ *   2. `isPinnedOrStarred(s, starredIds)` ⇒ `'pinned'`
+ *   3. `>= 今天 0 点` ⇒ `'today'`
+ *   4. `>= 昨天 0 点` ⇒ `'yesterday'`
+ *   5. `>= 7 天前 0 点` ⇒ `'last7d'`
+ *   6. `>= 30 天前 0 点` ⇒ `'last30d'`
+ *   7. 更早且有效时间 ⇒ `'month:YYYY-MM'`
+ *   8. 无法解析时间 ⇒ `'earlier'`
  */
+export function chronoTimeBucket(s: GroupSession, starredIds: string[] = [], nowMs?: number): string {
+  if (isLiveActiveSession(s)) {
+    return 'live';
+  }
+  if (isPinnedOrStarred(s, starredIds)) {
+    return 'pinned';
+  }
+  const ts: number = sessionActiveEpochMs(s);
+  if (ts <= 0) {
+    return 'earlier';
+  }
+  const startOfToday: Date = nowMs !== undefined ? new Date(nowMs) : new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  if (ts >= startOfToday.getTime()) {
+    return 'today';
+  }
+  const startOfYesterday: Date = new Date(startOfToday.getTime());
+  startOfYesterday.setDate(startOfYesterday.getDate() - 1);
+  if (ts >= startOfYesterday.getTime()) {
+    return 'yesterday';
+  }
+  const startOf7d: Date = new Date(startOfToday.getTime());
+  startOf7d.setDate(startOf7d.getDate() - 7);
+  if (ts >= startOf7d.getTime()) {
+    return 'last7d';
+  }
+  const startOf30d: Date = new Date(startOfToday.getTime());
+  startOf30d.setDate(startOf30d.getDate() - 30);
+  if (ts >= startOf30d.getTime()) {
+    return 'last30d';
+  }
+  const dt: Date = new Date(ts);
+  const year: number = dt.getFullYear();
+  const mm: number = dt.getMonth() + 1;
+  const monthStr: string = mm < 10 ? `0${mm}` : `${mm}`;
+  return `month:${year}-${monthStr}`;
+}
+
+/** 兼容既有纯时间分桶签名（不考虑 live/pinned）。 */
 export function timeBucket(lastActive: string): string {
   const ts: number = Date.parse(lastActive);
   if (Number.isNaN(ts)) {
@@ -359,10 +476,12 @@ function normalizeWorkDir(path: string): string {
   return trimmed.replace(/[\\/]+$/, '');
 }
 
-/** 单条会话 ⇒ 当前分类下的组键（web `94-103` sessionGroupKey）。 */
-export function sessionGroupKey(s: GroupSession, category: string): string {
+/** 单条会话 ⇒ 当前分类下的组键（web `119-133` sessionGroupKey）。 */
+export function sessionGroupKey(
+  s: GroupSession, category: string, starredIds: string[] = [], nowMs?: number,
+): string {
   if (category === SESSION_CATEGORY_TIME) {
-    return timeBucket(s.lastActive);
+    return chronoTimeBucket(s, starredIds, nowMs);
   }
   if (category === SESSION_CATEGORY_STATUS) {
     return s.status;
@@ -371,37 +490,28 @@ export function sessionGroupKey(s: GroupSession, category: string): string {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 5. 排序（web `163-193` sortSessions）
+// 5. 排序（web `240-264` sortSessions）
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * 排序：星标优先 → 自定义 sortOrder（>0 的按升序排在 0 之前）→ createdAt 升序。
- *
- * 逐条对应 web `174-192`：
- *   1. **先过滤掉 SubAgent**（`176`：`filter(!isSubAgentSession)`）；
- *   2. 星标档（`177-179`）：`(a 星标?1:0) - (b 星标?1:0)` 取负 ⇒ 星标在前；
- *   3. sortOrder 档（`180-189`）：都有 >0 则按升序；只有一个 >0 的排前；都=0 落到下一档；
- *   4. createdAt 升序（`191`，字符串 `localeCompare`；缺失按 `''`）——**最稳定**，
- *      所以"切换会话不会重排列表"。
- *
- * ⚠️ web 头注释写的是 "lastActive-desc"，但**代码**实际按 `createdAt` 升序（`191`）。
- * 以**代码**为准（注释过时）。原生端保持同码语义。
- *
- * @param starredIds 星标会话键（`sessionKey` 形态）列表；web 按 chatID 查表，
- *                   原生端沿用既有 `core/stars.ets` 的 chat_id 语义 ⇒ 这里两种都能命中：
- *                   命中 `sessionKey(s)` 或 `s.chatId` 都算星标。
+ * 排序（1:1 对齐 web `session-grouping.ts:240-264`）：
+ *   1. 过滤 SubAgent（`!isSubAgentSession`）及无活跃子代理的 synthetic 行；
+ *   2. 置顶/星标优先；
+ *   3. 自定义 sortOrder（>0 的按升序排在 0 之前）；
+ *   4. **最近活跃时间降序**（`sessionActiveEpochMs` desc — 最新活跃的排最前面！）；
+ *   5. `chatId` 升序兜底。
  */
 export function sortSessions(sessions: GroupSession[], starredIds: string[]): GroupSession[] {
   const pool: GroupSession[] = [];
   for (let i = 0; i < sessions.length; i++) {
-    if (!isSubAgentSession(sessions[i])) {
-      pool.push(sessions[i]);
+    const s: GroupSession = sessions[i];
+    if (!isSubAgentSession(s) && (!s.synthetic || s.hasActiveChild)) {
+      pool.push(s);
     }
   }
-  // ↓ 稳定排序：比较函数与 web 逐字对应（同比较结果保持传入顺序）
   return pool.sort((a: GroupSession, b: GroupSession): number => {
-    const sa: number = isStarred(starredIds, a) ? 1 : 0;
-    const sb: number = isStarred(starredIds, b) ? 1 : 0;
+    const sa: number = isPinnedOrStarred(a, starredIds) ? 1 : 0;
+    const sb: number = isPinnedOrStarred(b, starredIds) ? 1 : 0;
     if (sa !== sb) {
       return sb - sa;
     }
@@ -412,11 +522,16 @@ export function sortSessions(sessions: GroupSession[], starredIds: string[]): Gr
         return oa - ob;
       }
     } else if (oa > 0) {
-      return -1; // a 有自定义序，b 没有 ⇒ a 前
+      return -1;
     } else if (ob > 0) {
-      return 1; // b 有自定义序，a 没有 ⇒ b 前
+      return 1;
     }
-    return (a.createdAt || '').localeCompare(b.createdAt || '');
+    const ta: number = sessionActiveEpochMs(a);
+    const tb: number = sessionActiveEpochMs(b);
+    if (ta !== tb) {
+      return tb - ta;
+    }
+    return a.chatId.localeCompare(b.chatId);
   });
 }
 
@@ -425,6 +540,10 @@ function isStarred(starredIds: string[], s: GroupSession): boolean {
   for (let i = 0; i < starredIds.length; i++) {
     const id: string = starredIds[i];
     if (id === key || id === s.chatId) {
+      return true;
+    }
+    const colon: number = id.indexOf(':');
+    if (colon > 0 && id.substring(colon + 1) === s.chatId) {
       return true;
     }
   }
@@ -449,14 +568,14 @@ function isStarred(starredIds: string[], s: GroupSession): boolean {
  * @param starredIds 星标键（可省；默认无星标）
  */
 export function groupSessions(
-  sessions: GroupSession[], category: string, starredIds: string[] = [],
+  sessions: GroupSession[], category: string, starredIds: string[] = [], nowMs?: number,
 ): SessionGroup[] {
   const cat: string = isSessionCategory(category) ? category : DEFAULT_SESSION_CATEGORY;
   const sorted: GroupSession[] = sortSessions(sessions, starredIds);
   const map: Map<string, GroupSession[]> = new Map<string, GroupSession[]>();
   for (let i = 0; i < sorted.length; i++) {
     const s: GroupSession = sorted[i];
-    const key: string = sessionGroupKey(s, cat);
+    const key: string = sessionGroupKey(s, cat, starredIds, nowMs);
     const arr: GroupSession[] | undefined = map.get(key);
     if (arr !== undefined) {
       arr.push(s);
@@ -469,12 +588,21 @@ export function groupSessions(
     for (let i = 0; i < STATUS_ORDER.length; i++) {
       pushIfPresent(out, map, STATUS_ORDER[i]);
     }
-    // ⚠️ 未知状态的会话在 web 里会被**丢弃**（web `224` 只按 STATUS_ORDER 取键）。
-    //    原生端保持一致（不臆造额外组），但用注释显式点出这个静默面。
   } else if (cat === SESSION_CATEGORY_TIME) {
-    for (let i = 0; i < TIME_BUCKETS.length; i++) {
-      pushIfPresent(out, map, TIME_BUCKETS[i]);
+    for (let i = 0; i < TOP_CHRONO_HORIZONS.length; i++) {
+      pushIfPresent(out, map, TOP_CHRONO_HORIZONS[i]);
     }
+    const months: string[] = [];
+    map.forEach((_v: GroupSession[], k: string) => {
+      if (k.startsWith('month:')) {
+        months.push(k);
+      }
+    });
+    months.sort((a: string, b: string): number => b.localeCompare(a));
+    for (let i = 0; i < months.length; i++) {
+      pushIfPresent(out, map, months[i]);
+    }
+    pushIfPresent(out, map, 'earlier');
   } else {
     const keys: string[] = [];
     map.forEach((_v: GroupSession[], k: string) => {
@@ -519,18 +647,60 @@ export function statusGroupKey(key: string): string {
   return key === 'waiting_input' ? 'waiting' : key;
 }
 
-/** 时间桶的中文标题（web `i18n/zh-CN.ts:176-180` time.today/yesterday/earlier）。 */
+/** 时间桶的中文标题（对齐 web Chrono-Stream `SessionGroup.tsx` + `i18n/zh-CN.ts`）。 */
 export function timeBucketLabel(key: string): string {
+  if (key === 'live') {
+    return '进行中';
+  }
+  if (key === 'pinned') {
+    return '置顶';
+  }
   if (key === 'today') {
     return '今天';
   }
   if (key === 'yesterday') {
     return '昨天';
   }
+  if (key === 'last7d') {
+    return '近 7 天';
+  }
+  if (key === 'last30d') {
+    return '近 30 天';
+  }
+  const mp: MonthBucketParts | null = parseMonthBucketKey(key);
+  if (mp !== null) {
+    return `${mp.year} 年 ${mp.month} 月`;
+  }
   if (key === 'earlier') {
     return '更早';
   }
   return key;
+}
+
+/** 紧凑单行相对时间（对齐 web V5 `SessionItem` 单行尾注：`刚刚` / `5m` / `2h` / `3d` / `11/28`）。 */
+export function compactRelativeTime(lastActive: string, nowMs: number): string {
+  const ts: number = Date.parse(lastActive);
+  if (Number.isNaN(ts)) {
+    return '';
+  }
+  const diff: number = nowMs - ts;
+  const min: number = Math.floor(diff / 60000);
+  if (min < 1) {
+    return t('刚刚');
+  }
+  if (min < 60) {
+    return `${min}m`;
+  }
+  const hr: number = Math.floor(min / 60);
+  if (hr < 24) {
+    return `${hr}h`;
+  }
+  const day: number = Math.floor(hr / 24);
+  if (day < 30) {
+    return `${day}d`;
+  }
+  const d: Date = new Date(ts);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
 /**
@@ -639,11 +809,16 @@ export function statusGroupLabel(key: string): string {
  * `/` 或 `\` 之后的部分。
  */
 export function basename(path: string): string {
-  if (path === '/' || /^[A-Za-z]:[\\/]$/.test(path)) {
-    return path;
+  const trimmed: string = path.trim();
+  if (trimmed === '/' || /^[A-Za-z]:[\\/]$/.test(trimmed)) {
+    return trimmed;
   }
-  const slash: number = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
-  return slash >= 0 ? path.substring(slash + 1) : path;
+  const clean: string = trimmed.replace(/[\\/]+$/, '');
+  if (clean.length === 0) {
+    return trimmed;
+  }
+  const slash: number = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
+  return slash >= 0 ? clean.substring(slash + 1) : clean;
 }
 
 /**
@@ -708,10 +883,18 @@ export interface SessionGroupRow {
   work_dir?: string;
   /** RFC3339 最后活跃 —— 时间分桶唯一依据（web `session-grouping.ts:149`）。 */
   last_active?: string;
-  /** RFC3339 创建时间 —— 无 sortOrder 时的排序回落键（web `session-grouping.ts:191`）。 */
+  last_active_ns?: number;
+  /** RFC3339 创建时间 —— 排序回落键。 */
   created_at?: string;
-  /** 用户自定义排序（0/缺失 = 未设；越小越靠前）。web `session-grouping.ts:180-189`。 */
+  created_at_ns?: number;
+  /** 用户自定义排序（0/缺失 = 未设；越小越靠前）。 */
   sort_order?: number;
+  /** 服务端置顶标记。 */
+  pinned?: boolean;
+  /** 归档时间戳。 */
+  archived_at?: number;
+  /** 是否合成占位行。 */
+  synthetic?: boolean;
   /** 状态（`running`/`waiting_input`/`pending`/`unread`/`idle`/`error`）—— **服务端权威**。 */
   status?: string;
   /** `'agent'` ⇒ 历史 SubAgent 行（web `SessionInfo.type`）。 */
@@ -725,31 +908,98 @@ export interface SessionGroupRow {
   historical?: boolean;
   /** 会话是否在跑（服务端会话树权威忙态）。 */
   running?: boolean;
+  /** 子代理子节点（用于判断是否存在活跃子代理）。 */
+  children?: SessionGroupRow[];
+  /** 分支（fork/rewind）父会话信息（用于区分主会话分支与 SubAgent，web `useSessionStore.ts:604`）。 */
+  fork_parent_chat_id?: string;
+  fork_parent_channel?: string;
+  fork_upto_history_id?: number;
+  fork_kind?: string;
+  lineage_depth?: number;
+  role?: string;
+  instance?: string;
+}
+
+function isLineageForkRow(r: SessionGroupRow): boolean {
+  if (r.fork_kind !== undefined && r.fork_kind.length > 0) {
+    return true;
+  }
+  if (r.fork_parent_chat_id !== undefined && r.fork_parent_chat_id.length > 0) {
+    return true;
+  }
+  if (r.fork_upto_history_id !== undefined && r.fork_upto_history_id > 0) {
+    return true;
+  }
+  if (r.lineage_depth !== undefined && r.lineage_depth > 0) {
+    return true;
+  }
+  return false;
+}
+
+function isRawAgentRow(r: SessionGroupRow): boolean {
+  const ch: string = r.channel !== undefined && r.channel.length > 0 ? r.channel : 'web';
+  const full: string = r.full_key !== undefined && r.full_key.length > 0 ? r.full_key : r.chat_id;
+  if (r.type === 'agent' || r.type === 'subagent' || ch === 'agent') {
+    return true;
+  }
+  if ((r.role !== undefined && r.role.length > 0) || (r.instance !== undefined && r.instance.length > 0)) {
+    return true;
+  }
+  if (parseAgentChatID(full) !== undefined) {
+    return true;
+  }
+  if (ch === 'web' && isWebSubAgentChatID(r.chat_id)) {
+    return true;
+  }
+  // 主会话（含 rewind/fork 产生的父子谱系）绝不是 SubAgent（对齐 Web `useSessionStore.ts:575-630`）
+  if (r.type === 'main' || isLineageForkRow(r)) {
+    return false;
+  }
+  return r.parent_chat_id !== undefined && r.parent_chat_id.length > 0;
+}
+
+function hasActiveChildRow(children: SessionGroupRow[] | undefined, depth: number = 0): boolean {
+  if (children === undefined || children === null || depth > 8) {
+    return false;
+  }
+  for (let i = 0; i < children.length; i++) {
+    const c: SessionGroupRow = children[i];
+    if (c.running === true || c.status === 'running' || c.status === 'waiting_input' || c.status === 'pending') {
+      return true;
+    }
+    if (hasActiveChildRow(c.children, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * 后端行 ⇒ 分组输入（**只做字段搬运**，缺字段按默认值回落）。
- *
- * 默认值口径与 web/后端一致：
- *   · `channel` 缺失 ⇒ 空串（`sessionKey` 内部再按 `'web'` 回落，与 web `13-15` 一致）；
- *   · `status` 缺失 ⇒ `'idle'`（web `SessionInfo.status` 的默认档）；
- *   · `sort_order` 缺失 ⇒ 0（= 未设，不参与自定义排序）；
- *   · `last_active` 缺失 ⇒ 空串 ⇒ `timeBucket` 判 `earlier`（解析失败同 web `150-151`）。
  */
 export function sessionRowToGroup(r: SessionGroupRow): GroupSession {
   const g: GroupSession = new GroupSession();
+  const isAgent: boolean = isRawAgentRow(r);
   g.chatId = r.chat_id;
   g.channel = r.channel !== undefined ? r.channel : '';
   g.label = r.label !== undefined ? r.label : '';
   g.lastActive = r.last_active !== undefined ? r.last_active : '';
+  g.lastActiveNs = r.last_active_ns !== undefined ? r.last_active_ns : 0;
   g.createdAt = r.created_at !== undefined ? r.created_at : '';
+  g.createdAtNs = r.created_at_ns !== undefined ? r.created_at_ns : 0;
   g.sortOrder = r.sort_order !== undefined ? r.sort_order : 0;
+  g.pinned = r.pinned === true;
+  g.archivedAt = r.archived_at !== undefined ? r.archived_at : 0;
+  g.running = r.running === true;
+  g.hasActiveChild = hasActiveChildRow(r.children, 0);
+  g.synthetic = r.synthetic === true;
   g.status = r.status !== undefined && r.status.length > 0 ? r.status : 'idle';
   g.workDir = r.work_dir !== undefined ? r.work_dir : '';
-  g.type = r.type !== undefined ? r.type : '';
-  g.parentChatId = r.parent_chat_id !== undefined ? r.parent_chat_id : '';
-  g.parentChannel = r.parent_channel !== undefined ? r.parent_channel : '';
-  g.fullKey = r.full_key !== undefined ? r.full_key : '';
+  g.type = isAgent ? 'agent' : (r.type !== undefined ? r.type : '');
+  // 只有真正 SubAgent 行才保留 parentChatId；主会话的 fork/rewind parent_chat_id 不能触发 isSubAgentSession 过滤！
+  g.parentChatId = isAgent && r.parent_chat_id !== undefined ? r.parent_chat_id : '';
+  g.parentChannel = isAgent && r.parent_channel !== undefined ? r.parent_channel : '';
+  g.fullKey = isAgent && r.full_key !== undefined ? r.full_key : '';
   g.historical = r.historical === true;
   return g;
 }

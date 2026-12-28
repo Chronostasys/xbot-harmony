@@ -65,6 +65,7 @@ export struct V6HubSheet {
   onJumpToSession: (channel: string, chatId: string) => void = () => {};
   onLoadArtifactDetail: (artifactId: string) => Promise<V6Artifact | null> =
     async (): Promise<V6Artifact | null> => null;
+  onOpenArtifactReader: (artifactId: string) => void = () => {};
   onProceedArtifact: (artifactId: string) => Promise<void> = async (): Promise<void> => {};
   onAddArtifactComment: (artifactId: string, body: string) => Promise<void> = async (): Promise<void> => {};
   onSubmitArtifactComments: (artifactId: string) => Promise<void> = async (): Promise<void> => {};
@@ -129,6 +130,10 @@ export struct V6HubSheet {
 
   private cSuccess(): string {
     return colorOf(this.palOnce(), 'successText');
+  }
+
+  private cWarn(): string {
+    return this.palOnce().warn;
   }
 
   private bgOverlay(): string {
@@ -636,45 +641,95 @@ export struct V6HubSheet {
                   .padding({ top: SPACE_MD, bottom: SPACE_MD })
               } else {
                 ForEach(this.artifacts, (art: V6Artifact) => {
-                  Column({ space: SPACE_XXS }) {
-                    Row({ space: SPACE_XS }) {
-                      Text(artifactKindLabel(art.kind))
-                        .fontSize(typeOf('type.micro').size)
-                        .fontColor(this.cAccent())
-                        .padding({ left: SPACE_XS, right: SPACE_XS, top: 2, bottom: 2 })
-                        .borderRadius(RADIUS_CHIP)
-                        .backgroundColor(this.bgOverlay())
-                      Text(art.title.length > 0 ? art.title : art.fileName)
-                        .fontSize(typeOf('type.subhead').size)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(this.cPrimary())
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .layoutWeight(1)
-                      Text(`v${art.version}`)
-                        .fontSize(typeOf('type.micro').size)
-                        .fontColor(this.cMuted())
+                  Row({ space: SPACE_SM }) {
+                    Row() {
+                      SymbolGlyph(art.kind === 'image'
+                        ? $r('sys.symbol.picture')
+                        : (art.kind === 'code' || art.kind === 'html' || art.kind === 'svg' || art.kind === 'csv'
+                          ? $r('sys.symbol.code')
+                          : $r('sys.symbol.doc_text')))
+                        .fontSize(16)
+                        .fontColor([this.cAccent()])
                     }
-                    .width('100%')
-                    if (art.summary.length > 0) {
-                      Text(art.summary)
-                        .fontSize(typeOf('type.caption').size)
-                        .fontColor(this.cSecondary())
-                        .maxLines(2)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .width('100%')
+                    .width(34)
+                    .height(34)
+                    .borderRadius(10)
+                    .backgroundColor(this.bgOverlay())
+                    .justifyContent(FlexAlign.Center)
+                    .alignItems(VerticalAlign.Center)
+
+                    Column({ space: 4 }) {
+                      Row({ space: 6 }) {
+                        Text(art.title.length > 0 ? art.title : art.fileName)
+                          .fontSize(14)
+                          .fontWeight(600)
+                          .lineHeight(20)
+                          .fontColor(this.cPrimary())
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .layoutWeight(1)
+                        Text(`v${art.version}`)
+                          .fontSize(11)
+                          .fontFamily('monospace')
+                          .fontWeight(500)
+                          .fontColor(this.cMuted())
+                      }
+                      .width('100%')
+                      .alignItems(VerticalAlign.Center)
+
+                      Row({ space: 6 }) {
+                        Text(artifactKindLabel(art.kind))
+                          .fontSize(11)
+                          .fontWeight(500)
+                          .fontColor(this.cSecondary())
+                        if (art.reviewStatus === 'waiting') {
+                          Text('· 待确认')
+                            .fontSize(11)
+                            .fontWeight(500)
+                            .fontColor(this.cWarn())
+                        } else if (art.reviewStatus === 'proceeded') {
+                          Text('· 已确认')
+                            .fontSize(11)
+                            .fontWeight(500)
+                            .fontColor(this.cSuccess())
+                        }
+                        if (art.draftCommentCount > 0) {
+                          Text(`· ${art.draftCommentCount} 批注`)
+                            .fontSize(11)
+                            .fontWeight(500)
+                            .fontColor(this.cAccent())
+                        }
+                      }
+                      .alignItems(VerticalAlign.Center)
+
+                      if (art.summary.length > 0) {
+                        Text(art.summary)
+                          .fontSize(12.5)
+                          .lineHeight(18)
+                          .fontColor(this.cSecondary())
+                          .maxLines(2)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .width('100%')
+                      }
                     }
+                    .layoutWeight(1)
+                    .alignItems(HorizontalAlign.Start)
+
+                    SymbolGlyph($r('sys.symbol.chevron_right'))
+                      .fontSize(13)
+                      .fontColor([this.cMuted()])
                   }
                   .width('100%')
-                  .padding(INSET_ROW_X)
+                  .padding({ left: SPACE_SM, right: SPACE_SM, top: 12, bottom: 12 })
                   .borderRadius(RADIUS_CARD)
                   .backgroundColor(this.bgCard())
                   .border({ width: STROKE_HAIRLINE, color: this.cStructural() })
+                  .alignItems(VerticalAlign.Center)
                   .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
                   .onClick(() => {
-                    this.openArtifact(art);
+                    this.onOpenArtifactReader(art.id);
                   })
-                }, (art: V6Artifact) => `${art.id}:v${art.version}`)
+                }, (art: V6Artifact) => `${art.id}:v${art.version}:${art.reviewStatus}:${art.draftCommentCount}`)
               }
             } else {
               // Tab 2: /btw Side Question Composer + Side Sessions + Rewind Tree Branches

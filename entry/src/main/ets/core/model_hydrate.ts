@@ -761,5 +761,85 @@ export function hydrate(prev: State, messages: readonly WireHistoryMessage[], se
       }
     }
   }
-  return { ...prev, seq, turns, legacy, live };
+  // ⛔ **catchup / 历史重载必须退役已落库的 `local.pending`**（用户 2026-12-23 P0 截图实证）：
+  //   Artifact「批准并继续」/ 批注提交 / 跨端发消息会通过 `user_echo`（`requestID=null, sending=false`）
+  //   进入 `local.pending`，而此前 `hydrate` 原样保留 `prev.local` ⇒ 历史重载把该 turn（含 user + 完整
+  //   assistant 回复）落入 `turns` 后，`local.pending` 里仍残存旧副本 ⇒ `project()` 把它渲染在整条列表
+  //   最底部（助手回复下方多出一条倒序的 `Approved artifact ... — please proceed.` 用户气泡）。
+  //   退役判据（与 `reduce.ts:2204-2258` 同源）：
+  //     ① 身份匹配：该 pending 行的 `id` 或非空 `requestID` 已绑定在 `turns` 任一回合的 `user`；
+  //     ② 内容落地证据（仅 `!u.queued`）：
+  //        - 若 `u.sending === false`（服务端回显 `user_echo` 或已 ack 行）：本次权威快照 `messages`
+  //          （或 `turns`）里已有同内容 `user` 行 ⇒ 已落库，按计数配对退役；
+  //        - 若 `u.sending === true`（本地刚发、尚未 ack）：仅当本次快照**最新一条** `user` 与之同文时
+  //          退役（防连发两条「继续」误删刚发出的第二条）。
+  let local = prev.local;
+  if (prev.local.pending.length > 0) {
+    const boundIds: Set<string> = new Set<string>();
+    const boundRids: Set<string> = new Set<string>();
+    const turnUserCount: Map<string, number> = new Map<string, number>();
+    turns.forEach((t: TurnRec): void => {
+      if (t.user !== null) {
+        boundIds.add(t.user.id);
+        if (t.user.requestID !== null && t.user.requestID.length > 0) {
+          boundRids.add(t.user.requestID);
+        }
+        if (!t.user.isNotification) {
+          const key: string = t.user.content.trim();
+          const prevCnt: number = turnUserCount.get(key) ?? 0;
+          turnUserCount.set(key, prevCnt + 1);
+        }
+      }
+    });
+    const incomingUserCount: Map<string, number> = new Map<string, number>();
+    let newestIncomingUser: string = '';
+    let hasNewestIncoming: boolean = false;
+    for (let i = 0; i < messages.length; i++) {
+      const m: WireHistoryMessage = messages[i];
+      if (m.role !== 'user' || m.isNotification === true || m.notification !== undefined) {
+        continue;
+      }
+      const c: string = (m.content !== undefined && m.content !== null ? m.content : '').trim();
+      if (c.indexOf('[Compacted context]') === 0) {
+        continue;
+      }
+      const prevCnt: number = incomingUserCount.get(c) ?? 0;
+      incomingUserCount.set(c, prevCnt + 1);
+      newestIncomingUser = c;
+      hasNewestIncoming = true;
+    }
+    const keptPending: UserLine[] = [];
+    for (let i = 0; i < prev.local.pending.length; i++) {
+      const u: UserLine = prev.local.pending[i];
+      if (boundIds.has(u.id)) {
+        continue;
+      }
+      if (u.requestID !== null && u.requestID.length > 0 && boundRids.has(u.requestID)) {
+        continue;
+      }
+      if (!u.queued) {
+        const uKey: string = u.content.trim();
+        const incCnt: number = incomingUserCount.get(uKey) ?? 0;
+        const turnCnt: number = turnUserCount.get(uKey) ?? 0;
+        if (!u.sending && (incCnt > 0 || turnCnt > 0)) {
+          if (incCnt > 0) {
+            incomingUserCount.set(uKey, incCnt - 1);
+          }
+          if (turnCnt > 0) {
+            turnUserCount.set(uKey, turnCnt - 1);
+          }
+          continue;
+        }
+        if (u.sending && incCnt > 0 && hasNewestIncoming && uKey === newestIncomingUser) {
+          incomingUserCount.set(uKey, incCnt - 1);
+          continue;
+        }
+      }
+      keptPending.push(u);
+    }
+    if (keptPending.length !== prev.local.pending.length) {
+      local = { pending: keptPending };
+    }
+  }
+  return { ...prev, seq, turns, legacy, live, local };
 }

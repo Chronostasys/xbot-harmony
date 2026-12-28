@@ -89,6 +89,8 @@ export interface V6ArtifactWire {
   size_bytes?: number;
   version?: number;
   request_feedback?: boolean;
+  review_status?: string;
+  draft_comment_count?: number;
   origin_agent?: string;
   updated_at_ns?: number;
   content?: string;
@@ -243,6 +245,8 @@ export class V6Artifact {
   sizeBytes: number = 0;
   version: number = 1;
   requestFeedback: boolean = false;
+  reviewStatus: string = 'none';
+  draftCommentCount: number = 0;
   originAgent: string = '';
   updatedAtNs: number = 0;
   content: string = '';
@@ -370,7 +374,9 @@ export class V6CreateCommentRequest {
   chat_id: string;
   target_type: string;
   target_id: string;
+  target_version: number;
   file_path: string;
+  anchor_type: string;
   body: string;
   anchor: V6CreateCommentAnchor;
 
@@ -383,12 +389,15 @@ export class V6CreateCommentRequest {
     lineStart: number,
     lineEnd: number,
     body: string,
+    targetVersion: number = 0,
   ) {
     this.channel = channel;
     this.chat_id = chatId;
     this.target_type = targetType;
     this.target_id = targetId;
+    this.target_version = targetVersion;
     this.file_path = filePath;
+    this.anchor_type = lineStart > 0 ? 'line_range' : 'general';
     this.body = body;
     this.anchor = new V6CreateCommentAnchor(lineStart, lineEnd, 'new');
   }
@@ -572,6 +581,9 @@ export function parseArtifact(raw: V6ArtifactWire | undefined | null): V6Artifac
   a.sizeBytes = safeNum(raw.size_bytes);
   a.version = safeNum(raw.version) > 0 ? safeNum(raw.version) : 1;
   a.requestFeedback = raw.request_feedback === true;
+  const rs: string = safeStr(raw.review_status);
+  a.reviewStatus = rs.length > 0 ? rs : (a.requestFeedback ? 'waiting' : 'none');
+  a.draftCommentCount = safeNum(raw.draft_comment_count);
   a.originAgent = safeStr(raw.origin_agent);
   a.updatedAtNs = safeNum(raw.updated_at_ns);
   a.content = safeStr(raw.content);

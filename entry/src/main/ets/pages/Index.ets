@@ -33,7 +33,7 @@ import { brandAccentFor } from '../core/brand';
 import { ACCENT_PRESETS, accentLabel, contrastForeground, normalizeAccent, withAccent } from '../core/accent';
 import { MD_THEMES, appPaletteForMdTheme, mdThemeLabel, normalizeMdTheme } from '../core/mdtheme';
 import { getLocale, initLocale, localeLabel, normalizeLocale, onLocaleChanged, setLocale } from '../core/i18n';
-import { isStarred, parseStarred, serializeStarred, starredFirst, toggleStarred } from '../core/stars';
+import { isStarred, parseStarred, serializeStarred, serializeStarredJson, starredFirst, toggleStarred } from '../core/stars';
 import { EASE_SPRING_DAMPING, EASE_SPRING_RESPONSE, FS_BODY, FS_BOOT_WORDMARK, FS_BRAND_WORDMARK, FS_CAPTION, FS_HERO, FS_META, FS_TITLE, R_2XL, R_LG, R_MD, R_XL, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_8, THINK_ROW_H } from '../core/tokens';
 // 「更早的 N 个迭代块」哨兵的**同一份**恒定行高（①三处提示同视觉语言 ⇒ 同高，⛔ 不另写字面量）。
 import { MSG_BLOCK_SENTINEL_H } from '../core/rowsview';
@@ -104,7 +104,7 @@ import {
   canonicalChatId, channelForChat, channelForChatIndexed, channelIndex,
 } from '../core/sessionpick';
 import {
-  applyGroupsCollapsed, collapseAllPlan, collapseKey, CollapseAllPlan, formatLastActive, groupSessionsFromItems, groupTitle,
+  applyGroupsCollapsed, basename, collapseAllPlan, collapseKey, CollapseAllPlan, compactRelativeTime, formatLastActive, groupSessionsFromItems, groupTitle,
   normalizeSessionCategory, parseAgentChatID, ParsedAgentChatID, pathGroupTooltip, relativeTimeLabel, SESSION_CATEGORIES, SessionGroup, sessionCategoryLabel,
   sessionStatusRole,
 } from '../core/sessiongroup';
@@ -131,6 +131,15 @@ import { WIDGET_EVENT_WEB } from '../core/widgetsview';
 // 插件桥 page→native 的消息类型（协议权威 = `core/webbridge.ets`）
 import { BridgeMessage, HostNavEvent, HOST_NAV_TITLE, HOST_NAV_READY, HOST_NAV_OPEN_FILE } from '../core/webbridge';
 import { listItemCount, nextFollowBottom, shouldAutoScroll, followSuppressUntil, FOLLOW_SUPPRESS_MS, markUserScrollFrame, followAfterScrollStop, anchoredIndexAfterPrepend, setUiScrolling, setAppPaused, setTailPaused } from '../core/listfollow';
+import {
+  LiveHeightStep,
+  MAX_DIP_CUSHION_VP,
+  RUNWAY_MIN_FLOOR_VP,
+  nextMonotonicScrollTarget,
+  reconcileCommittedTailConsumed,
+  shouldClearStaleRunway,
+  stepLiveHeight,
+} from '../core/streamscroll';
 import { hasOverlay, OverlayCode, OverlayState, topOverlay } from '../core/overlays';
 import {
   compactUsageText, currentTodo, modelText, shortCwdText, todoProgress, usageText,
@@ -157,6 +166,8 @@ import {
   QueueItem,
   SearchHit,
   SessionItem,
+  SessionProjectStat,
+  SessionSearchHit,
   TodoItem,
   TokenUsage,
   ToolProgress,
@@ -188,6 +199,13 @@ import { ContextRing } from '../components/ContextRing';
 import { ReviewSheet } from '../components/ReviewSheet';
 import { V6HubSheet } from '../components/V6HubSheet';
 import { HandoffSheet } from '../components/HandoffSheet';
+import { ArtifactReaderSheet } from '../components/ArtifactReaderSheet';
+import {
+  V6_ARTIFACTS_REV_KEY,
+  V6_COMMENTS_REV_KEY,
+  setLiveArtifactsSnapshot,
+  setLiveCommentsSnapshot,
+} from '../core/turnartifact';
 import { MemorySheet } from '../components/MemorySheet';
 import {
   HANDOFF_SHEET_BODY_KEY,
@@ -299,15 +317,31 @@ class AskSelection {
  *   这样行体（原封不动的 `s: SessionItem` 渲染）**一个字都不用改**，也不需要把渲染字段
  *   塞回纯逻辑模块（保持 `core/` 只谈分组语义）。
  */
+const PINNED_DEFAULT_VISIBLE: number = 5;
+
+/** 抽屉列表扁平渲染行（1:1 对齐 Web `SessionList.tsx:FlatSessionRow`：主会话 / SubAgent / Fork 子会话 / 置顶展开开关）。 */
+class DrawerRow {
+  kind: string = 'item';
+  key: string = '';
+  session: SessionItem | null = null;
+  isSubAgent: boolean = false;
+  isForkChild: boolean = false;
+  depth: number = 0;
+  inPinnedGroup: boolean = false;
+  hiddenCount: number = 0;
+  pinnedExpanded: boolean = false;
+  snippet: string = '';
+}
+
 class DrawerItemDataSource implements IDataSource {
-  private items: SessionItem[];
+  private items: DrawerRow[];
   private listeners: DataChangeListener[] = [];
 
-  constructor(items: SessionItem[]) {
+  constructor(items: DrawerRow[]) {
     this.items = items;
   }
 
-  replace(next: SessionItem[]): void {
+  replace(next: DrawerRow[]): void {
     this.items = next;
     for (let i = 0; i < this.listeners.length; i++) {
       this.listeners[i].onDataReloaded();
@@ -318,7 +352,7 @@ class DrawerItemDataSource implements IDataSource {
     return this.items.length;
   }
 
-  getData(index: number): SessionItem {
+  getData(index: number): DrawerRow {
     if (index < 0 || index >= this.items.length) {
       return this.items[0];
     }
@@ -340,15 +374,17 @@ class DrawerItemDataSource implements IDataSource {
 }
 
 class DrawerGroup {
-  /** 组键（path = 完整目录 / `__unset__`；time = 桶名；status = 状态名）。 */
+  /** 组键（time = Chrono-Stream 桶名；path = 完整目录 / `__unset__`；status = 状态名）。 */
   key: string = '';
   /** 组标题（来自 `groupTitle`，不在页面里重写一套文案规则）。 */
   title: string = '';
   /** 完整路径（仅 path 分类且非 unset 时非空；原生端用作行内副标题消歧）。 */
   tip: string = '';
-  /** 组成员（**原始行**，顺序 = 纯逻辑给的顺序）。 */
+  /** 组成员（主会话原始行，顺序 = 纯逻辑给的顺序）。 */
   items: SessionItem[] = [];
-  /** 虚拟化数据源（供 ListItemGroup 内 LazyForEach 按需创建/销毁可见行，消除关抽屉 1-2s 卡顿）。 */
+  /** 组内扁平渲染行（含 SubAgent / Fork 子行及置顶折叠开关）。 */
+  rows: DrawerRow[] = [];
+  /** 虚拟化数据源（供 ListItemGroup 内 LazyForEach 按需创建/销毁可见行）。 */
   ds: DrawerItemDataSource = new DrawerItemDataSource([]);
 }
 
@@ -428,14 +464,21 @@ const RPC_SET_CWD: string = 'set_cwd';
  * 彻底消除换行瞬间触发整页 `Index.build()` 导致的掉帧。
  */
 const RUNWAY_CONSUMED_KEY: string = 'xbotRunwayConsumedVp';
+const RUNWAY_DIP_KEY: string = 'xbotRunwayDipCushionVp';
 
 @Component
 struct RunwaySpacerView {
   @Prop targetH: number = 280;
   @StorageProp(RUNWAY_CONSUMED_KEY) consumedVp: number = 0;
+  @StorageProp(RUNWAY_DIP_KEY) dipCushionVp: number = 0;
 
   build() {
-    Row().width('100%').height(Math.max(24, this.targetH - this.consumedVp))
+    Row()
+      .width('100%')
+      .height(
+        Math.max(RUNWAY_MIN_FLOOR_VP, this.targetH - this.consumedVp)
+        + Math.min(MAX_DIP_CUSHION_VP, Math.max(0, this.dipCushionVp)),
+      )
   }
 }
 
@@ -883,11 +926,19 @@ struct Index {
   @State atEndUi: boolean = true;
   /** 发送后的底部留白跑道（对齐 Web `MessageList.tsx` 42vh runway cushion）。 */
   @State runwayChatId: string = '';
+  /** 当前发送跑道是否经历过切后台/离开应用（回前台若回合已落盘则立即清掉过期跑道，防残留大段空白）。 */
+  private runwayPausedInBg: boolean = false;
   /** 消息列表可视高度（vp），用于计算 42vh 留白跑道。 */
   @State listViewportH: number = 0;
   /** 非响应式实时行高缓存（供 onAreaChange 精确计算换行增量，零整页重建开销）。 */
   private liveRowHeightRaw: number = 0;
-  /** 高速流式换行期间合并待滚动的像素增量（防高频打断 EaseOut 曲线造成卡顿）。 */
+  /** 单调高水位线（防迭代交接瞬间短暂缩高导致 List 向下钳位抖动）。 */
+  private liveRowHighWaterH: number = 0;
+  /** 当前跟踪的 live 行 id（新 turn 自动重置高水位与跑道基线）。 */
+  private liveRowTrackId: string = '';
+  /** 流式单向向上滚动的单调递增目标 yOffset（-1 = 未激活）。 */
+  private streamTargetY: number = -1;
+  /** 高速流式换行期间合并待滚动的像素增量（防高频打断缓动曲线造成卡顿）。 */
   private streamScrollPendingDy: number = 0;
   /** 合并像素增量的尾随刷新定时器句柄（-1 = 无）。 */
   private streamScrollTimer: number = -1;
@@ -983,6 +1034,8 @@ struct Index {
   @State reviewTotalRemoved: number = 0;
   @State reviewFocusPath: string = '';
   @State showV6Hub: boolean = false;
+  @State showArtifactReader: boolean = false;
+  @State activeArtifactId: string = '';
   @StorageLink(HANDOFF_SHEET_OPEN_KEY) showHandoffSheet: boolean = false;
   @StorageLink(HANDOFF_SHEET_BODY_KEY) handoffSheetBody: string = '';
   @StorageLink(HANDOFF_SHEET_ITER_KEY) handoffSheetIter: number = 0;
@@ -1166,7 +1219,15 @@ struct Index {
   @State sessionsHasMore: boolean = false;
   @State sessionsArchivedCount: number = 0;
   @State sessionsArchivedFilter: string = 'exclude';
+  @State sessionsWorkDirFilter: string = '';
+  @State sessionsProjects: SessionProjectStat[] = [];
   @State loadingMoreSessions: boolean = false;
+  @State pinnedExpanded: boolean = false;
+  /** 跨会话服务端全历史搜索命中（`POST /api/sessions/search`） */
+  @State sessSearchHits: SessionSearchHit[] = [];
+  @State sessSearchLoading: boolean = false;
+  private sessSearchTimer: number = -1;
+  private sessSearchSeq: number = 0;
   /** 打开「⋯」操作菜单的会话 id（空=关闭） */
   @State sessMenuId: string = '';
   /** 删除二次确认的目标 id */
@@ -2162,6 +2223,9 @@ struct Index {
     // 进后台：停掉脉冲与打字机的所有定时器（降功耗；回前台自动恢复）
     this.appPaused = true;
     setAppPaused(true);
+    if (this.runwayChatId.length > 0) {
+      this.runwayPausedInBg = true;
+    }
     // ⛔ 记基线（用户 2026-10-22：「转后台要记录当前 iter + turn id」）：
     //   冻结期间事件会丢/状态会被污染，回前台必须拿"离开那一刻"的基线去比对，
     //   而不是拿被污染后的本地状态 ⇒ 否则分不清"我落后"与"服务端没进展"。
@@ -2191,6 +2255,10 @@ struct Index {
     }
     this.appPaused = false;
     setAppPaused(false);
+    if (this.runwayChatId.length > 0) {
+      this.runwayPausedInBg = true;
+      this.clearStaleRunwayIfIdle();
+    }
     this.userScrolling = false;
     this.userTouchActive = false;
     this.bumpTailEpoch();
@@ -2211,6 +2279,7 @@ struct Index {
     store.probeActiveStall('foreground').catch(() => {
       // 探针失败静默（弱网/旧服务端）
     });
+    store.sse.resumeFromForeground(Date.now());
     store.sse.probeNow(Date.now());
     store.sse.forceReconnect();
     // ⛔ 连续性判据驱动（用户 2026-10-22）：NONE 只对账会话树 / GAP 只补洞 /
@@ -2223,6 +2292,10 @@ struct Index {
   onPageShow(): void {
     this.appPaused = false;
     setAppPaused(false);
+    if (this.runwayChatId.length > 0) {
+      this.runwayPausedInBg = true;
+      this.clearStaleRunwayIfIdle();
+    }
     // 同一枪（与 onAppResumed 幂等：探针只读 + 判定，重复调用无副作用）
     const probeStore: ChatStore | null = this.store;
     if (probeStore !== null) {
@@ -2255,6 +2328,7 @@ struct Index {
       //   它就**永远 no-op** ⇒ 永久"重新连接中"（用户 2026-10-16 P0）。
       //   `probeNow` 覆盖三种卡死态：①`open`+久无帧；②尝试挂死（无帧超 stall）；③**计时器丢失**
       //   （`retryPending` 已按 `reconnectDueAt` 到期判定，见 `core/sse.ets`）⇒ 直接重开。
+      store.sse.resumeFromForeground(Date.now());
       store.sse.probeNow(Date.now());
       store.sse.forceReconnect();
       // ⛔ 连接状态 `open` 不代表数据没丢：休眠期间服务端可能已处理通知/回合并 idle，
@@ -2312,7 +2386,7 @@ struct Index {
   private anyModalOpen(): boolean {
     return this.showDrawer || this.showNewSession || this.showQueue || this.showPlugins
       || this.showFiles || this.showSkills || this.showSessionStats || this.showSelfCheck
-      || this.showStatus || this.showReview || this.showV6Hub || this.showMemory || this.showModel || this.showPanels || this.showTaskDetail
+      || this.showStatus || this.showReview || this.showV6Hub || this.showArtifactReader || this.showMemory || this.showModel || this.showPanels || this.showTaskDetail
       || this.showCronDetail || this.showGit || this.showSsh || this.showTerminal || this.showSettingsPanel
       || this.showLog
       || this.showPluginHost || this.sessMenuId.length > 0 || this.showSearchHits
@@ -2378,6 +2452,10 @@ struct Index {
       this.showMemory = false;
       return true;
     }
+    if (this.showArtifactReader) {
+      this.showArtifactReader = false;
+      return true;
+    }
     if (this.showHandoffSheet) {
       this.showHandoffSheet = false;
       return true;
@@ -2435,7 +2513,7 @@ struct Index {
       return '';
     }
     const lp = s.liveProgress();
-    return `${s.currentChatId}|${s.rows.length}|${s.busy ? 1 : 0}|${lp.eventSeq}|${lp.phase}|${lp.streamContent.length}|${s.historyLoading ? 1 : 0}|${s.hasMore ? 1 : 0}`;
+    return `${s.currentChatId}|${s.rows.length}|${s.busy ? 1 : 0}|${s.connState}|${lp.eventSeq}|${lp.phase}|${lp.streamContent.length}|${s.historyLoading ? 1 : 0}|${s.hasMore ? 1 : 0}`;
   }
 
   /** 回前台必须**换掉**可能被系统冻结的 pulse 定时器；否则 `pulseTimer>=0` 会让
@@ -2499,7 +2577,9 @@ struct Index {
       return;
     }
     const sig: BusySignals = this.busySignals();
-    const hasLiveSignal: boolean = sig.tailShowsIndicator || sig.liveHasContent;
+    // ⛔ 若页面已无 live 行（`!this.hasLiveRow`，用户正盯着底部「思考中…」占位），
+    //   不得让 legacy `this.state` 的残留 `liveHasContent` 屏蔽 stall 检测。
+    const hasLiveSignal: boolean = sig.tailShowsIndicator || (this.hasLiveRow && sig.liveHasContent);
     if (hasLiveSignal) {
       this.liveWaitTicks = 0;
       this.liveWaitResynced = false;
@@ -2516,8 +2596,13 @@ struct Index {
       this.liveWaitResynced = true;
       const st: ChatStore | null = this.store;
       if (st !== null) {
+        st.probeActiveStall('live-stall').catch(() => {});
         st.resyncAfterResume('live-stall');
       }
+    } else if (this.liveWaitTicks >= 25 && this.liveWaitResynced) {
+      // 约 15s 后仍处于无 live 信号卡死态 ⇒ 允许再次探活校准，避免一次网络抖动后永久放弃
+      this.liveWaitTicks = 0;
+      this.liveWaitResynced = false;
     }
   }
 
@@ -2866,6 +2951,8 @@ struct Index {
       this.sessionsHasMore = store.sessionsHasMore;
       this.sessionsArchivedCount = store.sessionsArchivedCount;
       this.sessionsArchivedFilter = store.sessionsArchivedFilter;
+      this.sessionsWorkDirFilter = store.sessionsWorkDirFilter;
+      this.sessionsProjects = store.sessionsProjects.slice();
       this.loadingMoreSessions = store.loadingMoreSessions;
       return;
     }
@@ -2876,11 +2963,21 @@ struct Index {
     if (nextPendingAsks.length !== this.v6Asks.length) {
       this.v6Asks = nextPendingAsks;
     }
-    if (store.v6Artifacts.length !== this.v6Artifacts.length) {
+    const artSig: string = this.v6ArtifactsSignature(store.v6Artifacts, store.v6ArtifactsLoaded);
+    if (artSig !== this.v6ArtifactsSig) {
+      this.v6ArtifactsSig = artSig;
       this.v6Artifacts = store.v6Artifacts.slice();
+      setLiveArtifactsSnapshot(store.currentChatId, this.v6Artifacts, store.v6ArtifactsLoaded);
+      this.v6ArtifactsRevSeq = this.v6ArtifactsRevSeq + 1;
+      AppStorage.setOrCreate<number>(V6_ARTIFACTS_REV_KEY, this.v6ArtifactsRevSeq);
     }
-    if (store.v6Comments.length !== this.v6Comments.length) {
+    const cmtSig: string = this.v6CommentsSignature(store.v6Comments);
+    if (cmtSig !== this.v6CommentsSig) {
+      this.v6CommentsSig = cmtSig;
       this.v6Comments = store.v6Comments.slice();
+      setLiveCommentsSnapshot(store.currentChatId, this.v6Comments);
+      this.v6CommentsRevSeq = this.v6CommentsRevSeq + 1;
+      AppStorage.setOrCreate<number>(V6_COMMENTS_REV_KEY, this.v6CommentsRevSeq);
     }
     if (store.v6Branches.length !== this.v6Branches.length) {
       this.v6Branches = store.v6Branches.slice();
@@ -3017,8 +3114,20 @@ struct Index {
       }
     }
     this.busy = store.busy;
-    if ((store.busy || this.hasLiveRow) && this.currentChat.length > 0 && this.runwayChatId !== this.currentChat) {
-      this.runwayChatId = this.currentChat;
+    if ((store.busy || this.hasLiveRow) && this.currentChat.length > 0) {
+      if (this.runwayChatId !== this.currentChat) {
+        this.runwayChatId = this.currentChat;
+      }
+      if (this.hasLiveRow && this.liveRowHeightRaw > 0) {
+        this.runwayPausedInBg = false;
+      }
+    } else if (!store.busy && !this.hasLiveRow) {
+      // 回合已空闲且无在飞 live 行：清掉交接防坠垫片；若用户发完消息切走、切回时回合已落盘，
+      // 立即清空过期跑道，避免底部永久残留 ~42vh 空白。
+      if (AppStorage.get<number>(RUNWAY_DIP_KEY) !== 0) {
+        AppStorage.setOrCreate<number>(RUNWAY_DIP_KEY, 0);
+      }
+      this.clearStaleRunwayIfIdle();
     }
     // 同 `computeIterStatsBadge` 的理由：`busy` 也必须投影到 AppStorage，`EntryAbility.onBackground`
     // 才能在"进后台那一刻"判断要不要补短时任务（否则进程被 Freeze ⇒ 实况窗停更）。
@@ -3071,6 +3180,8 @@ struct Index {
     this.sessionsHasMore = store.sessionsHasMore;
     this.sessionsArchivedCount = store.sessionsArchivedCount;
     this.sessionsArchivedFilter = store.sessionsArchivedFilter;
+    this.sessionsWorkDirFilter = store.sessionsWorkDirFilter;
+    this.sessionsProjects = store.sessionsProjects.slice();
     this.loadingMoreSessions = store.loadingMoreSessions;
     const queueFp: string = this.fingerprintQueue(store.queue, store.currentChatId);
     if (queueFp !== this.queueFp) {
@@ -3862,6 +3973,7 @@ struct Index {
     this.goalDraft = '';
     // 切换会话清空发送后留白跑道，避免把上个会话的留白带入新会话
     this.runwayChatId = '';
+    this.runwayPausedInBg = false;
     this.resetRunwayConsumed();
     // AppGallery demo：所有 demo 会话共用同一个本地 store，绝不 new 一个会走
     // HTTP/SSE 的真实 store（否则切会话会拉 /api/history → “连接断开”）。
@@ -3881,6 +3993,7 @@ struct Index {
     const alreadyOpen: boolean = target.currentChatId === chatId;
     const prevStore: ChatStore | null = this.store;
     if (prevStore !== null && prevStore !== target) {
+      target.seedSessionCatalogFrom(prevStore);
       prevStore.setResumeActive(false);
     }
     target.setResumeActive(true);
@@ -4627,12 +4740,31 @@ struct Index {
 
   private resetRunwayConsumed(): void {
     this.liveRowHeightRaw = 0;
+    this.liveRowHighWaterH = 0;
     this.clearStreamScrollTimer();
     AppStorage.setOrCreate<number>(RUNWAY_CONSUMED_KEY, 0);
+    AppStorage.setOrCreate<number>(RUNWAY_DIP_KEY, 0);
+  }
+
+  /** 回前台或 syncFrom 发现切后台期间回合已落盘且当前空闲时，立即清掉过期 42vh 跑道。 */
+  private clearStaleRunwayIfIdle(): void {
+    const tailRole: string = this.rows.length > 0 ? this.rows[this.rows.length - 1].role : '';
+    if (shouldClearStaleRunway(
+      this.runwayChatId.length > 0 && this.runwayChatId === this.currentChat,
+      this.busy,
+      this.hasLiveRow,
+      tailRole,
+      this.runwayPausedInBg,
+    )) {
+      this.runwayChatId = '';
+      this.runwayPausedInBg = false;
+      this.resetRunwayConsumed();
+    }
   }
 
   private clearStreamScrollTimer(): void {
     this.streamScrollPendingDy = 0;
+    this.streamTargetY = -1;
     if (this.streamScrollTimer !== -1) {
       clearTimeout(this.streamScrollTimer);
       this.streamScrollTimer = -1;
@@ -4640,10 +4772,10 @@ struct Index {
   }
 
   /**
-   * 高速流式换行时的像素级阻尼平滑下移：
-   *   · 直接对 `yOffset` 做 115ms `Curve.EaseOut` 合成层滚动，不触发 `scrollToIndex` 的
-   *     LazyForEach 索引重解；
-   *   · 若 110ms 内连续换行，把增量合并到下一次尾随刷新，绝不中途打断正在进行的缓动曲线。
+   * 流式/新迭代出现时的**单向向上**平滑跟底：
+   *   · `targetY` 严格单调递增（`nextMonotonicScrollTarget`），且 `dy` 已精确扣除跑道同步收缩量，
+   *     绝不超出 `maxScrollOffset` 触发 `EdgeEffect.Spring` 向下回弹，也绝不倒退向下；
+   *   · 采用无超调 `Curve.LinearOutSlowIn`（140ms）与 32ms 轻合并，消除"先向下撑出停顿再向上跳"的抖动感。
    */
   private flushStreamScroll(dy: number): void {
     if (dy <= 0 || !this.followBottom || this.userTouchActive || this.userScrolling
@@ -4651,15 +4783,19 @@ struct Index {
       return;
     }
     try {
+      const now: number = Date.now();
       const curY: number = this.listScroller.currentOffset().yOffset;
-      this.lastGentleScrollMs = Date.now();
+      const targetY: number = nextMonotonicScrollTarget(curY, this.streamTargetY, dy, now - this.lastGentleScrollMs);
+      this.streamTargetY = targetY;
+      this.lastGentleScrollMs = now;
       this.listScroller.scrollTo({
         xOffset: 0,
-        yOffset: curY + dy,
-        animation: { duration: 115, curve: Curve.EaseOut },
+        yOffset: targetY,
+        animation: { duration: 140, curve: Curve.LinearOutSlowIn },
       });
     } catch (_e) {
       try {
+        this.streamTargetY = -1;
         this.listScroller.scrollEdge(Edge.Bottom);
       } catch (_e2) {
         // 忽略
@@ -4674,7 +4810,7 @@ struct Index {
     this.streamScrollPendingDy += delta;
     const now: number = Date.now();
     const elapsed: number = now - this.lastGentleScrollMs;
-    if (elapsed >= 110) {
+    if (elapsed >= 32) {
       if (this.streamScrollTimer !== -1) {
         clearTimeout(this.streamScrollTimer);
         this.streamScrollTimer = -1;
@@ -4685,7 +4821,7 @@ struct Index {
       return;
     }
     if (this.streamScrollTimer === -1) {
-      const waitMs: number = Math.max(16, 115 - elapsed);
+      const waitMs: number = Math.max(16, 32 - elapsed);
       this.streamScrollTimer = setTimeout(() => {
         this.streamScrollTimer = -1;
         const dy: number = this.streamScrollPendingDy;
@@ -4732,29 +4868,17 @@ struct Index {
   }
 
   /**
-   * 流式原地生长时的轻量阻尼跟随：
-   * 仅当视口本就在底部附近（距离 ≤ 2 项）时做原生平滑缓动（带 90ms 节流不打断曲线）；
-   * 若距离较远则直接无动画贴底，避免匀速爬行或触发 LazyForEach 全量重排跳飞。
+   * 非流式增量场景下的贴底对齐：
+   * 绝不用带弹簧过冲的 `scrollToIndex(..., true, ScrollAlign.END)`（会触发先向下回弹再向上的抖动），
+   * 直接无超调贴底并清零单调目标，让后续流式增长从精确底部单向向上推进。
    */
   private scrollBottomGentle(): void {
     try {
-      const lastIdx: number = this.lastListItemIndex();
-      if (lastIdx <= 0 || this.listEnd < lastIdx - 2) {
-        this.listScroller.scrollEdge(Edge.Bottom);
-        return;
-      }
-      const now: number = Date.now();
-      if (now - this.lastGentleScrollMs < 90) {
-        return;
-      }
-      this.lastGentleScrollMs = now;
-      this.listScroller.scrollToIndex(lastIdx, true, ScrollAlign.END);
+      this.streamTargetY = -1;
+      this.lastGentleScrollMs = Date.now();
+      this.listScroller.scrollEdge(Edge.Bottom);
     } catch (_e) {
-      try {
-        this.listScroller.scrollEdge(Edge.Bottom);
-      } catch (_e2) {
-        // 忽略
-      }
+      // 首帧尚未布局：忽略
     }
   }
 
@@ -4850,6 +4974,7 @@ struct Index {
     // 开启发送后 42vh 留白跑道：让新发消息自然抬升至视口中上部，下方留出舒展空区承接回复
     if (this.currentChat.length > 0) {
       this.runwayChatId = this.currentChat;
+      this.runwayPausedInBg = false;
       this.resetRunwayConsumed();
     }
     this.dismissKeyboard();
@@ -5546,6 +5671,7 @@ struct Index {
     this.suppressAutoPageUntilMs = Date.now() + 900;
     this.followBottom = false;
     this.runwayChatId = '';
+    this.runwayPausedInBg = false;
     this.resetRunwayConsumed();
     const needWindow: number = len - rowIndex + MAX_ROWS_VISIBLE;
     let widened: boolean = false;
@@ -5639,6 +5765,7 @@ struct Index {
     this.followBottom = false;
     this.atEndUi = false;
     this.runwayChatId = '';
+    this.runwayPausedInBg = false;
     this.resetRunwayConsumed();
     this.jumpingOutline = true;
     this.jumpFetchInFlight = true;
@@ -6137,7 +6264,7 @@ struct Index {
    *    ⇒ 正解 = 投影成 `@State iterStatsBadge`（头部只读它）。
    */
   private computeIterStatsBadge(st: ChatStore | null): string {
-    if (st === null || !hasIterStatsBadge(this.nativeCatalog)) {
+    if (st === null || !st.busy || !hasIterStatsBadge(this.nativeCatalog)) {
       return '';
     }
     const ss = st.liveProgress().streamStats;
@@ -6604,6 +6731,57 @@ struct Index {
    *
    * 浮层互斥：从能力面板/抽屉进入 ⇒ 先收它们（同一时刻只允许一个半屏/全屏浮层）。
    */
+  private v6ArtifactsSig: string = '';
+  private v6ArtifactsRevSeq: number = 0;
+  private v6CommentsSig: string = '';
+  private v6CommentsRevSeq: number = 0;
+
+  private v6ArtifactsSignature(list: V6Artifact[], loaded: boolean): string {
+    const parts: string[] = [loaded ? '1' : '0'];
+    for (let i = 0; i < list.length; i++) {
+      const a: V6Artifact = list[i];
+      parts.push(`${a.id}#v${a.version}#${a.reviewStatus}#c${a.draftCommentCount}#${a.title.length}`);
+    }
+    return parts.join('|');
+  }
+
+  private v6CommentsSignature(list: V6ReviewComment[]): string {
+    const parts: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const c: V6ReviewComment = list[i];
+      parts.push(`${c.id}#${c.targetId}#${c.status}#${c.body.length}`);
+    }
+    return parts.join('|');
+  }
+
+  private pushLiveCommentsNow(): void {
+    const store: ChatStore | null = this.store;
+    if (store === null) {
+      return;
+    }
+    this.v6Comments = store.v6Comments.slice();
+    this.v6CommentsSig = this.v6CommentsSignature(this.v6Comments);
+    setLiveCommentsSnapshot(store.currentChatId, this.v6Comments);
+    this.v6CommentsRevSeq = this.v6CommentsRevSeq + 1;
+    AppStorage.setOrCreate<number>(V6_COMMENTS_REV_KEY, this.v6CommentsRevSeq);
+  }
+
+  private openArtifactReader(artifactId: string): void {
+    if (artifactId.length === 0) {
+      return;
+    }
+    this.closeDrawer();
+    this.dismissKeyboard();
+    this.showPlugins = false;
+    this.activeArtifactId = artifactId;
+    this.showArtifactReader = true;
+    const store: ChatStore | null = this.store;
+    if (store !== null) {
+      void store.fetchV6Artifacts();
+      void store.fetchV6ReviewComments();
+    }
+  }
+
   private openV6Hub(tab: number = 0): void {
     this.closeDrawer();
     this.showPlugins = false;
@@ -7326,11 +7504,7 @@ struct Index {
           },
         })
       }
-      if (this.showHandoffSheet) {
-      this.showHandoffSheet = false;
-      return true;
-    }
-    if (this.showV6Hub) {
+      if (this.showV6Hub) {
         V6HubSheet({
           theme: this.themeName,
           initialTab: this.v6HubTab,
@@ -7362,6 +7536,10 @@ struct Index {
               return null;
             }
             return this.store.fetchV6ArtifactDetail(artifactId);
+          },
+          onOpenArtifactReader: (artifactId: string): void => {
+            this.showV6Hub = false;
+            this.openArtifactReader(artifactId);
           },
           onProceedArtifact: async (artifactId: string): Promise<void> => {
             if (this.store === null) {
@@ -7437,15 +7615,78 @@ struct Index {
           },
         })
       }
+      if (this.showArtifactReader) {
+        ArtifactReaderSheet({
+          artifactId: this.activeArtifactId,
+          theme: this.themeName,
+          mdTheme: this.mdThemeId(),
+          fontScaleV: this.fontScale(),
+          wrapCodeV: this.wrapCode(),
+          artifacts: this.v6Artifacts,
+          comments: this.v6Comments,
+          onLoadDetail: async (artifactId: string): Promise<V6Artifact | null> => {
+            if (this.store === null) {
+              return null;
+            }
+            return this.store.fetchV6ArtifactDetail(artifactId);
+          },
+          onLoadVersionText: async (artifactId: string, version: number): Promise<string> => {
+            if (this.store === null) {
+              return '';
+            }
+            return this.store.fetchV6ArtifactVersionText(artifactId, version);
+          },
+          onProceed: async (artifactId: string): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            await this.store.proceedV6Artifact(artifactId);
+            this.refreshV6Hub();
+          },
+          onAddComment: async (artifactId: string, body: string, fileName: string, version: number): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            await this.store.createV6ReviewComment('artifact', artifactId, fileName, 0, 0, body, version);
+            this.pushLiveCommentsNow();
+          },
+          onDeleteComment: async (commentId: string): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            await this.store.deleteV6ReviewComment(commentId, 'artifact');
+            this.pushLiveCommentsNow();
+          },
+          onSubmitComments: async (artifactId: string): Promise<void> => {
+            if (this.store === null) {
+              return;
+            }
+            await this.store.submitV6ReviewComments('artifact', artifactId);
+            this.pushLiveCommentsNow();
+          },
+          onImage: (src: string): void => {
+            this.openImage(src);
+          },
+          loadImage: (src: string): Promise<ArrayBuffer> => {
+            return this.loadImageBytes(src);
+          },
+          onToast: (msg: string): void => {
+            this.toast(msg);
+          },
+          onClose: (): void => {
+            this.showArtifactReader = false;
+          },
+        })
+      }
       if (this.showHandoffSheet) {
         HandoffSheet({
           body: this.handoffSheetBody,
           afterIteration: this.handoffSheetIter,
           timestamp: this.handoffSheetTs,
           theme: this.themeName,
-          mdTheme: this.mdTheme,
-          fontScaleV: this.fontScaleV,
-          wrapCodeV: this.wrapCodeV,
+          mdTheme: this.mdThemeId(),
+          fontScaleV: this.fontScale(),
+          wrapCodeV: this.wrapCode(),
           onToast: (msg: string): void => {
             this.toast(msg);
           },
@@ -7766,8 +8007,13 @@ struct Index {
             canDown: this.menuCanMove(MOVE_DOWN),
             confirmDelete: this.sessConfirmDelete === this.sessMenuId,
             starred: this.isStarredChat(this.sessMenuId),
+            archived: this.isArchivedChat(this.sessMenuId),
             onItem: (code: string) => {
               this.onSheetItem(code);
+            },
+            onClose: () => {
+              this.sessMenuId = '';
+              this.sessConfirmDelete = '';
             },
           })
         }.width('100%').height('100%')
@@ -8778,6 +9024,26 @@ struct Index {
           ListItem() {
             this.ChatRowBody(row)
           }
+          .onAreaChange((_oldArea: Area, newArea: Area) => {
+            // 对齐 Web `minHeight: 42vh` 语义：当已空闲且存在未清跑道时，用末尾已落盘助手行的
+            // 真实渲染高度对齐跑道已消费量，杜绝「后台/极速落盘未经过 LiveRowBody 测量 ⇒ 底部残留 42vh 空白」。
+            if (!this.hasLiveRow && !this.busy
+              && this.runwayChatId.length > 0 && this.runwayChatId === this.currentChat
+              && row.role === 'assistant'
+              && this.rows.length > 0 && this.rows[this.rows.length - 1].id === row.id) {
+              const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
+              const targetRunway: number = this.runwayTargetH();
+              if (h > 0 && targetRunway > 0) {
+                const nextConsumed: number = reconcileCommittedTailConsumed(h, targetRunway);
+                if (AppStorage.get<number>(RUNWAY_CONSUMED_KEY) !== nextConsumed) {
+                  AppStorage.setOrCreate<number>(RUNWAY_CONSUMED_KEY, nextConsumed);
+                }
+                if (AppStorage.get<number>(RUNWAY_DIP_KEY) !== 0) {
+                  AppStorage.setOrCreate<number>(RUNWAY_DIP_KEY, 0);
+                }
+              }
+            }
+          })
         }, (row: ChatRow) => sessionScopedRowKey(this.currentChat, row))
 
         // ── live turn 的整条 assistant 消息（LazyForEach 之外，@State 直驱）──
@@ -8800,28 +9066,32 @@ struct Index {
           .onAreaChange((_oldArea: Area, newArea: Area) => {
             const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
             if (h > 0 && Math.abs(h - this.liveRowHeightRaw) > 2) {
-              const prevH: number = this.liveRowHeightRaw;
-              const delta: number = h - prevH;
-              this.liveRowHeightRaw = h;
               const targetRunway: number = this.runwayTargetH();
+              const step: LiveHeightStep = stepLiveHeight(this.liveRowHighWaterH, h, targetRunway, this.busy);
+              this.liveRowHighWaterH = step.nextHighWaterH;
+              this.liveRowHeightRaw = h;
               if (targetRunway > 0) {
-                const prevConsumed: number = Math.min(targetRunway, Math.round(prevH));
-                const nextConsumed: number = Math.min(targetRunway, Math.round(h));
-                if (nextConsumed !== prevConsumed) {
+                if (AppStorage.get<number>(RUNWAY_CONSUMED_KEY) !== step.consumedVp) {
                   // 只更新 5 行叶子组件 `RunwaySpacerView`，零页级 `@State` 写入、零整页 build
-                  AppStorage.setOrCreate<number>(RUNWAY_CONSUMED_KEY, nextConsumed);
+                  AppStorage.setOrCreate<number>(RUNWAY_CONSUMED_KEY, step.consumedVp);
                 }
-                const absorbLimit: number = Math.max(0, targetRunway - 24);
-                if (delta > 0 && h > absorbLimit && this.followBottom && !this.userTouchActive
-                  && !this.userScrolling && Date.now() >= this.followSuppressUntilMs) {
-                  const overflowDy: number = prevH < absorbLimit ? (h - absorbLimit) : delta;
-                  if (overflowDy > 0) {
-                    this.scrollStreamDelta(overflowDy);
+                if (AppStorage.get<number>(RUNWAY_DIP_KEY) !== step.dipCushionVp) {
+                  AppStorage.setOrCreate<number>(RUNWAY_DIP_KEY, step.dipCushionVp);
+                }
+              }
+              const canFollow: boolean = this.followBottom && !this.userTouchActive
+                && !this.userScrolling && Date.now() >= this.followSuppressUntilMs
+                && !this.hasNewer && !this.jumpingOutline;
+              if (canFollow) {
+                if (step.isInitialMeasure) {
+                  const absorbLimit: number = Math.max(0, targetRunway - RUNWAY_MIN_FLOOR_VP);
+                  if (targetRunway <= 0 || h > absorbLimit) {
+                    this.streamTargetY = -1;
+                    try { this.listScroller.scrollEdge(Edge.Bottom); } catch (_e) { /* 忽略 */ }
                   }
+                } else if (step.netScrollDy > 0) {
+                  this.scrollStreamDelta(step.netScrollDy);
                 }
-              } else if (delta > 0 && this.followBottom && !this.userTouchActive
-                && !this.userScrolling && Date.now() >= this.followSuppressUntilMs) {
-                this.scrollStreamDelta(delta);
               }
             }
           })
@@ -9279,6 +9549,14 @@ struct Index {
           Text(i18nT('连接断开，正在重连…（恢复后自动补齐消息）'))
             .fontSize(typeOf('type.caption').size).fontColor(this.pal().warn).layoutWeight(1)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(i18nT('重试')).fontSize(typeOf('type.caption').size).fontColor(this.pal().accentSoft).padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .stateStyles({ pressed: { .opacity(0.7) }, normal: { .opacity(1) } })
+            .onClick(() => {
+              const st: ChatStore | null = this.store;
+              if (st !== null) {
+                st.sse.retryNow();
+              }
+            })
         }
         .width('100%').padding({ left: SPACE_SM, right: SPACE_SM, top: 6, bottom: 6 })
         .backgroundColor(this.pal().warnBg)
@@ -9297,7 +9575,7 @@ struct Index {
             .onClick(() => {
               const st: ChatStore | null = this.store;
               if (st !== null) {
-                st.sse.forceReconnect();
+                st.sse.retryNow();
               }
             })
         }
@@ -9810,46 +10088,18 @@ struct Index {
   // ── P7：会话管理 ─────────────────────────────────────────────────────────
 
   /** 抽屉里显示的会话（本地筛选：按名字/chat_id，大小写不敏感）。 */
-  private filteredSessions(starredIn?: string[]): SessionItem[] {
-    // ── 幽灵行消除（`core/sessionpick.dedupeSessionItems`，纯函数 + 单测）──────────────
-    // 服务端 `/api/session-tree` 会把**同一会话的两行**并排下发：真身 `chat_X`（label
-    // `harmony-ui-dev` + 19 个子代理）与历史 bug 造出的幽灵 `web:chat_X`（**label 就是这串原始
-    // 会话键**）。抽屉按行渲染 ⇒ 用户看到一条叫 `web:chat_026B326DE4C4` 的垃圾行（用户口径③
-    // "侧边栏丑"的一类）。**同渠道 + 同规范 id** 只留信息量最大的一行（判据 `sessionBodyScore`）。
-    // ⛔ web 侧不做这件事（`session-grouping.ts:13` 直接 `${channel}:${chatID}` 拼键）⇒ 这里是
-    //    口径③允许的**超越**，不是偏离：被丢弃的行严格更少信息（0 子节点、无真人名、默认 cwd）。
+  private filteredSessions(_starredIn?: string[]): SessionItem[] {
     const rows: SessionItem[] = dedupeSessionItems(this.sessions);
     const out: SessionItem[] = [];
     for (let i = 0; i < rows.length; i++) {
       const s: SessionItem = rows[i];
       const label: string = s.label !== undefined ? s.label : '';
-      // 归属判据：自身 channel ∪ parent_channel ∪ children.parent_channel（web SessionSidebar:99-106）
       if (sessionMatches(label, s.chat_id, this.sessQuery)
         && sessionInChannel(s, this.activeChannel)) {
         out.push(s);
       }
     }
-    // 星标优先（对齐 web `sortSessions` 的第一关键字）；同组内保持服务端下发顺序，
-    // 不重排其余项 —— 避免与既有的置顶/上移/下移打架。
-    // ⚡ 性能热点（抽屉）：`starredIds()` 是 `parseStarred(settingOf(...))` = **每次都 JSON 解析**；
-    // 调用方（`drawerGroups`）已算过一次 ⇒ 传入复用（⛔ 不改变语义：同一帧内 settings 不变）。
-    const starred: string[] = starredIn !== undefined ? starredIn : this.starredIds();
-    if (starred.length === 0) {
-      return out;
-    }
-    const order: string[] = [];
-    const byId: Map<string, SessionItem> = new Map<string, SessionItem>();
-    for (let i = 0; i < out.length; i++) {
-      order.push(out[i].chat_id);
-      byId.set(out[i].chat_id, out[i]);
-    }
-    const sorted: string[] = starredFirst(order, starred);
-    const res: SessionItem[] = [];
-    for (let i = 0; i < sorted.length; i++) {
-      const it: SessionItem | undefined = byId.get(sorted[i]);
-      if (it !== undefined) { res.push(it); }
-    }
-    return res;
+    return out;
   }
 
   // ── 会话分组（纯逻辑在 `core/sessiongroup.ets`；这里只做"取分类 + 配对原始行"）──────
@@ -9968,10 +10218,21 @@ struct Index {
    * 抽屉每帧重建（`DrawerSheet` 直接消费 `drawerGroups()`）⇒ 6s 级主线程阻塞的嫌疑点。
    * ⚠️ **首命中优先**（`if (!has) set`）⇒ 与原逐项线性扫描**逐字等价**（重复 id 时同取首个）。
    */
+  /** 侧边栏会话复合键（`channel:canonicalChatId` —— 彻底消除跨渠道同 id 覆盖丢会话）。 */
+  private sessCompositeKey(s: SessionItem): string {
+    const ch: string = s.channel !== undefined && s.channel.length > 0 ? s.channel : 'web';
+    return `${ch}\u0000${canonicalChatId(ch, s.chat_id)}`;
+  }
+
+  /** `sessions` 的 **复合键 → 行** 索引（O(n) 建一次，防跨渠道同 id 覆盖）。 */
   private sessionIndex(): Map<string, SessionItem> {
     const idx: Map<string, SessionItem> = new Map<string, SessionItem>();
     for (let i = 0; i < this.sessions.length; i++) {
       const s: SessionItem = this.sessions[i];
+      const ck: string = this.sessCompositeKey(s);
+      if (!idx.has(ck)) {
+        idx.set(ck, s);
+      }
       if (!idx.has(s.chat_id)) {
         idx.set(s.chat_id, s);
       }
@@ -9979,34 +10240,96 @@ struct Index {
     return idx;
   }
 
-  /**
-   * 抽屉列表的**分组视图**（唯一入口；`DrawerSheet` 只消费它）。
-   *
-   * 数据源 = `GET /api/session-tree`（`core/store.ets:loadSessions` → `this.sessions`）。
-   * 分组/排序**全部**由 `core/sessiongroup.ets` 的纯逻辑给出，判据都是**服务端字段**（无客户端改判）：
-   *   · `work_dir` → `path` 组（服务端持久化的工作目录；缺失 ⇒ `__unset__`）
-   *   · `status`   → `status` 组（服务端状态机；词汇见 `STATUS_ORDER`）
-   *   · `last_active` → `time` 桶（今天/昨天/更早）
-   *   · 组内顺序：星标 → `sort_order` → `created_at` 升序
-   * 前先把与搜索框一致的本地筛选过一遍（`filteredSessions`），空组不产出。
-   */
-  /**
-   * A 线 2026-10-14（用户亲报「agent 工作时滚侧栏，极卡，几秒一帧」）：分组求值**签名记忆化**。
-   *
-   * 根因：流式期间页级 build 每圈重跑 ⇒ 本函数（filteredSessions O(n)×5 遍 + 3 次 JSON.parse +
-   * O(n log n) 排序，n≈684）被拖着 22-33 次/秒重算；而抽屉观察的输入在 token 帧内不变。
-   * ⇒ 同输入命中缓存 O(1) 返回；失效键 = sessions 引用恒等 + 四元指纹（星标原始串/分类/
-   * 搜索词/渠道；⛔ 折叠态不进键——它只影响组内行显隐（渲染层 `isGroupCollapsed`），
-   * 不改分组数据本身）。命中路径**零 JSON.parse**（星标串只参与指纹拼串）。判据=core/drawerfp。
-   * 手法复刻：AnchorsMemo（§1.6h）/ liveBlocksMemo（§1.6b）。
-   */
+  /** 判断菜单目标会话是否已归档。 */
+  private isArchivedChat(chatId: string): boolean {
+    if (this.sessionsArchivedFilter === 'only') {
+      return true;
+    }
+    for (let i = 0; i < this.sessions.length; i++) {
+      if (this.sessions[i].chat_id === chatId) {
+        const at: number | undefined = this.sessions[i].archived_at;
+        return at !== undefined && at > 0;
+      }
+    }
+    return false;
+  }
+
+  /** 行标题：SubAgent 优先 `role/instance`（Web `subAgentLabel`），主会话走 `sessionTitle`。 */
+  private drawerRowLabel(row: DrawerRow): string {
+    const s: SessionItem | null = row.session;
+    if (s === null) {
+      return '';
+    }
+    if (row.isSubAgent) {
+      const role: string = s.role !== undefined ? s.role.trim() : '';
+      const inst: string = s.instance !== undefined ? s.instance.trim() : '';
+      if (role.length > 0) {
+        return inst.length > 0 ? `${role}/${inst}` : role;
+      }
+      const raw: string = s.label !== undefined ? s.label.trim() : '';
+      if (raw.length > 0 && raw !== 'default' && raw !== '默认会话') {
+        return raw;
+      }
+      return inst.length > 0 ? inst : (s.chat_id.length > 0 ? s.chat_id : 'SubAgent');
+    }
+    return sessionTitle(s.label !== undefined ? s.label : '', s.chat_id,
+      s.preview !== undefined ? s.preview : '');
+  }
+
+  /** 行紧凑相对时间（对齐 Web V5 `SessionItem` 单行尾注）。 */
+  private compactRelTimeOf(lastActive: string | undefined): string {
+    return lastActive !== undefined && lastActive.length > 0
+      ? compactRelativeTime(lastActive, Date.now()) : '';
+  }
+
+  /** 当前筛选菜单是否有激活项（项目目录或归档视图 —— 控制顶栏筛选图标角标）。 */
+  private hasActiveDrawerFilter(): boolean {
+    return this.sessionsWorkDirFilter.length > 0 || this.sessionsArchivedFilter === 'only';
+  }
+
+  /** 触发服务端跨会话全历史搜索（防抖 300ms，找回未分页加载的更早会话）。 */
+  private scheduleCrossSessionSearch(query: string): void {
+    if (this.sessSearchTimer >= 0) {
+      clearTimeout(this.sessSearchTimer);
+      this.sessSearchTimer = -1;
+    }
+    const q: string = query.trim();
+    const seq: number = ++this.sessSearchSeq;
+    if (q.length < 2) {
+      this.sessSearchHits = [];
+      this.sessSearchLoading = false;
+      return;
+    }
+    this.sessSearchLoading = true;
+    this.sessSearchTimer = setTimeout(() => {
+      this.sessSearchTimer = -1;
+      const st: ChatStore | null = this.store;
+      if (st === null || seq !== this.sessSearchSeq) {
+        return;
+      }
+      st.searchAllSessions(q, false, this.activeChannel).then((hits: SessionSearchHit[]) => {
+        if (seq !== this.sessSearchSeq) {
+          return;
+        }
+        this.sessSearchHits = hits;
+        this.sessSearchLoading = false;
+      }).catch(() => {
+        if (seq === this.sessSearchSeq) {
+          this.sessSearchHits = [];
+          this.sessSearchLoading = false;
+        }
+      });
+    }, 300);
+  }
+
   private drawerCacheRef: object | null = null;
   private drawerCacheFp: string = '';
   private drawerCache: DrawerGroup[] = [];
 
   private drawerGroups(): DrawerGroup[] {
     const fp: string = drawerFingerprint(settingOf(this.settings, KEY_STARRED),
-      this.sessionCategory(), this.sessQuery, this.activeChannel, getLocale());
+      this.sessionCategory(), this.sessQuery, this.activeChannel, getLocale(),
+      this.sessionsWorkDirFilter, this.sessionsArchivedFilter, this.pinnedExpanded);
     if (drawerCacheHit(this.drawerCacheRef, this.sessions, this.drawerCacheFp, fp)) {
       return this.drawerCache;
     }
@@ -10017,57 +10340,144 @@ struct Index {
     return gs;
   }
 
-  private drawerDsMap: Map<string, DrawerItemDataSource> = new Map();
+  /** 递归展开可见子代理节点（对齐 Web `SessionList.tsx:pushDescendants`）。 */
+  private appendSubAgentRows(out: DrawerRow[], parent: SessionItem, depth: number, groupKey: string): void {
+    const kids: SessionItem[] | undefined = parent.children;
+    if (kids === undefined || kids === null || kids.length === 0 || depth > 2) {
+      return;
+    }
+    const seen: Set<string> = new Set<string>();
+    for (let i = 0; i < kids.length; i++) {
+      const c: SessionItem = kids[i];
+      if (c.historical === true) {
+        continue;
+      }
+      const ck: string = this.sessCompositeKey(c);
+      if (seen.has(ck)) {
+        continue;
+      }
+      seen.add(ck);
+      const row: DrawerRow = new DrawerRow();
+      row.kind = 'item';
+      row.key = `sub:${groupKey}:${depth}:${ck}`;
+      row.session = c;
+      row.isSubAgent = true;
+      row.depth = depth;
+      out.push(row);
+      this.appendSubAgentRows(out, c, depth + 1, groupKey);
+    }
+  }
 
   private drawerGroupsCompute(): DrawerGroup[] {
     const cat: string = this.sessionCategory();
-    // ⚡ 每帧只算**一次** starred（原：filteredSessions 内一次 + 这里一次 ⇒ 两次 JSON 解析）。
     const starred: string[] = this.starredIds();
     const groups: SessionGroup[] = groupSessionsFromItems(
       this.filteredSessions(starred), cat, starred);
-    // ⚡ 回查改**预建索引**（原：每项一次线性扫描 ⇒ O(n²)）。
     const idx: Map<string, SessionItem> = this.sessionIndex();
     const out: DrawerGroup[] = [];
-    // ⛔ **全局去重（2026-10-12 P0 根因修复）**：同一个 `chat_id` 只能出现在**一个**分组里。
-    //    否则 `ForEach(g.items…)` 会出现两条**序列化完全相同**的条目 —— 而该 `ForEach` 未写 key
-    //    生成器 ⇒ ArkUI 用**条目序列化值**当键 ⇒ **键重复 ⇒ 抛应用级错误**
-    //    `Ids generated by the ForEach id gen function must be unique`（真机实证
-    //    `Duplicated index: [43,271,315,324,337,339,346]`）⇒ **整个 `Index` 渲染中断**
-    //    ⇒ **聊天区与输入框全不渲染（整页空白）**。设备侧自证：`[DUPCHK] drawerItem(n=684)→7`。
-    //    用户可见症状同时包括"抽屉里同一会话出现两行"。
+    // 按复合键 `channel:canonicalChatId` 全局去重（不再用裸 chat_id 误删跨渠道会话）
     const seenChat: Map<string, boolean> = new Map<string, boolean>();
     for (let i = 0; i < groups.length; i++) {
       const g: SessionGroup = groups[i];
       const items: SessionItem[] = [];
       for (let j = 0; j < g.sessions.length; j++) {
-        const it: SessionItem | undefined = idx.get(g.sessions[j].chatId);
-        if (it !== undefined && !seenChat.has(it.chat_id)) {
-          seenChat.set(it.chat_id, true);
-          items.push(it);
+        const gs = g.sessions[j];
+        const ch: string = gs.channel.length > 0 ? gs.channel : 'web';
+        const ck: string = `${ch}\u0000${canonicalChatId(ch, gs.chatId)}`;
+        const it: SessionItem | undefined = idx.get(ck) !== undefined ? idx.get(ck) : idx.get(gs.chatId);
+        if (it !== undefined) {
+          const itemKey: string = this.sessCompositeKey(it);
+          if (!seenChat.has(itemKey)) {
+            seenChat.set(itemKey, true);
+            items.push(it);
+          }
         }
       }
       if (items.length === 0) {
         continue;
       }
-      const dsKey: string = `${cat}#${g.key}`;
-      let ds: DrawerItemDataSource | undefined = this.drawerDsMap.get(dsKey);
-      if (ds === undefined) {
-        ds = new DrawerItemDataSource(items);
-        this.drawerDsMap.set(dsKey, ds);
-      } else {
-        ds.replace(items);
+      // 构建组内扁平渲染行：支持置顶 5 条折叠 + SubAgent/Fork 子树缩进（1:1 对齐 Web SessionList.tsx）
+      const isPinnedGroup: boolean = g.key === 'pinned';
+      const shouldCapPinned: boolean = isPinnedGroup && !this.pinnedExpanded
+        && this.sessQuery.trim().length === 0 && items.length > PINNED_DEFAULT_VISIBLE;
+      const visibleList: SessionItem[] = shouldCapPinned ? items.slice(0, PINNED_DEFAULT_VISIBLE) : items;
+      const visibleKeySet: Set<string> = new Set<string>();
+      for (let k = 0; k < visibleList.length; k++) {
+        visibleKeySet.add(this.sessCompositeKey(visibleList[k]));
       }
+      const forkKidsByParent: Map<string, SessionItem[]> = new Map<string, SessionItem[]>();
+      const topMains: SessionItem[] = [];
+      for (let k = 0; k < visibleList.length; k++) {
+        const s: SessionItem = visibleList[k];
+        const sKey: string = this.sessCompositeKey(s);
+        const fpId: string = s.fork_parent_chat_id !== undefined ? s.fork_parent_chat_id : '';
+        const fpCh: string = s.fork_parent_channel !== undefined && s.fork_parent_channel.length > 0
+          ? s.fork_parent_channel
+          : (s.channel !== undefined && s.channel.length > 0 ? s.channel : 'web');
+        const pKey: string = fpId.length > 0 ? `${fpCh}\u0000${canonicalChatId(fpCh, fpId)}` : '';
+        if (pKey.length > 0 && pKey !== sKey && visibleKeySet.has(pKey)) {
+          const bucket: SessionItem[] | undefined = forkKidsByParent.get(pKey);
+          if (bucket !== undefined) {
+            bucket.push(s);
+          } else {
+            forkKidsByParent.set(pKey, [s]);
+          }
+        } else {
+          topMains.push(s);
+        }
+      }
+      const rows: DrawerRow[] = [];
+      const pushedKeys: Set<string> = new Set<string>();
+      const pushMainTree = (s: SessionItem, depth: number, isForkChild: boolean): void => {
+        const sk: string = this.sessCompositeKey(s);
+        if (pushedKeys.has(sk)) {
+          return;
+        }
+        pushedKeys.add(sk);
+        const row: DrawerRow = new DrawerRow();
+        row.kind = 'item';
+        row.key = `main:${g.key}:${sk}`;
+        row.session = s;
+        row.isSubAgent = false;
+        row.isForkChild = isForkChild;
+        row.depth = depth;
+        row.inPinnedGroup = isPinnedGroup;
+        rows.push(row);
+        this.appendSubAgentRows(rows, s, depth + 1, g.key);
+        const forkKids: SessionItem[] | undefined = forkKidsByParent.get(sk);
+        if (forkKids !== undefined) {
+          for (let f = 0; f < forkKids.length; f++) {
+            pushMainTree(forkKids[f], Math.min(depth + 1, 2), true);
+          }
+        }
+      };
+      for (let k = 0; k < topMains.length; k++) {
+        pushMainTree(topMains[k], 0, false);
+      }
+      for (let k = 0; k < visibleList.length; k++) {
+        if (!pushedKeys.has(this.sessCompositeKey(visibleList[k]))) {
+          pushMainTree(visibleList[k], 0, false);
+        }
+      }
+      if (isPinnedGroup && this.sessQuery.trim().length === 0 && items.length > PINNED_DEFAULT_VISIBLE) {
+        const toggleRow: DrawerRow = new DrawerRow();
+        toggleRow.kind = 'pinned-toggle';
+        toggleRow.key = `pinned-toggle:${cat}:${g.key}:${this.pinnedExpanded ? 1 : 0}`;
+        toggleRow.hiddenCount = items.length - PINNED_DEFAULT_VISIBLE;
+        toggleRow.pinnedExpanded = this.pinnedExpanded;
+        rows.push(toggleRow);
+      }
+
+      const ds: DrawerItemDataSource = new DrawerItemDataSource(rows);
       const dg: DrawerGroup = new DrawerGroup();
       dg.key = g.key;
       dg.title = groupTitle(g.key, cat);
       dg.tip = '';
       dg.items = items;
+      dg.rows = rows;
       dg.ds = ds;
       out.push(dg);
     }
-    // path 组的**重名消歧**：web 把完整路径放在 hover tooltip（`SessionGroup.tsx:82`），
-    // 原生端没有 hover ⇒ 只在"末段目录名重复"时补一行完整路径（保持列表干净）。
-    // ⚡ 消歧由 O(g²) 嵌套扫描改为 **O(g)** 计数（语义逐字等价：title 出现 >1 次即"重名"）。
     const titleCount: Map<string, number> = new Map<string, number>();
     for (let i = 0; i < out.length; i++) {
       const t: string = out[i].title;
@@ -10083,19 +10493,36 @@ struct Index {
 
   /**
    * 抽屉的空态档位（**唯一判据**，来自 `core/indicators.ets` 的同族函数）。
-   * `total` = 未筛选总数；`filtered` = 搜索词 × 渠道过滤后的数量。
+   * 若正在搜索且服务端跨会话搜索已有命中，不判为空态。
    */
   private drawerEmpty(): string {
+    if (this.sessQuery.trim().length > 0 && (this.sessSearchHits.length > 0 || this.sessSearchLoading)) {
+      return DRAWER_EMPTY_NONE;
+    }
+    if (this.sessionsWorkDirFilter.length > 0 || this.sessionsArchivedFilter === 'only') {
+      return this.filteredSessions().length === 0 ? DRAWER_EMPTY_NO_MATCH : DRAWER_EMPTY_NONE;
+    }
     return drawerEmptyKind(this.sessions.length, this.filteredSessions().length);
   }
 
   /** 「清除筛选」出口（筛选后为空时给用户可恢复的动作，⛔ 不许静默）。 */
   private clearSessFilters(): void {
     this.sessQuery = '';
+    this.sessSearchHits = [];
+    this.sessSearchLoading = false;
     this.activeChannel = '';
     this.config.saveActiveChannel('').catch(() => {
       // 有意吞：清筛选时持久化渠道偏好失败不影响当前视图（内存态 sessQuery/activeChannel 已清）。
     });
+    const st: ChatStore | null = this.store;
+    if (st !== null) {
+      if (st.sessionsWorkDirFilter.length > 0) {
+        void st.setSessionsWorkDirFilter('');
+      }
+      if (st.sessionsArchivedFilter !== 'exclude') {
+        void st.setSessionsArchivedFilter('exclude');
+      }
+    }
   }
 
   private sessionIds(): string[] {
@@ -10214,6 +10641,21 @@ struct Index {
       }
       return;
     }
+    if (code === 'archive') {
+      const target: SessionItem | undefined = this.currentMenuSession();
+      const ch: string = target !== undefined && target.channel !== undefined && target.channel.length > 0
+        ? target.channel : store.channel;
+      const nextArchived: boolean = !this.isArchivedChat(id);
+      this.sessMenuId = '';
+      this.sessConfirmDelete = '';
+      try {
+        await store.archiveSession(id, ch, nextArchived);
+        this.toast(nextArchived ? i18nT('会话已归档') : i18nT('已取消归档'));
+      } catch (e) {
+        this.toast(`操作失败: ${errText(e as Object)}`);
+      }
+      return;
+    }
     if (code === 'star') {
       // 标星/取消标星（web `SessionItem.tsx` context menu 的 `session.star/unstar`）。
       // ⛔ 复用**既有**出口 `toggleStarChat`（唯一写入点；页面不另写一套 star 存储）。
@@ -10290,6 +10732,18 @@ struct Index {
       v = surfaceFillOf(p, 'surface.card');
     } else if (role === 'rim') {
       v = specularRimOf(p);
+    } else if (role === 'overlayRowHover') {
+      v = surfaceFillOf(p, 'surface.overlayRowHover');
+    } else if (role === 'overlayRow') {
+      v = surfaceFillOf(p, 'surface.overlayRow');
+    } else if (role === 'chip') {
+      v = surfaceFillOf(p, 'surface.chip');
+    } else if (role === 'pillSelected') {
+      v = surfaceFillOf(p, 'surface.pillSelected');
+    } else if (role === 'statusWaiting') {
+      v = p.statusWaiting;
+    } else if (role === 'statusError') {
+      v = p.statusError;
     }
     this.barMemoRole = role;
     this.barMemoTheme = t;
@@ -10929,7 +11383,13 @@ struct Index {
       const set: Set<string> = new Set<string>();
       const ids: string[] = parseStarred(raw);
       for (let i = 0; i < ids.length; i++) {
-        set.add(ids[i]);
+        const entry: string = ids[i];
+        set.add(entry);
+        // 兼容 Web `channel:chatID` 形态（如 `web:web-4`），同时索引裸 id 以便 `isStarredChat(chatId)` 命中
+        const colon: number = entry.indexOf(':');
+        if (colon > 0) {
+          set.add(entry.substring(colon + 1));
+        }
       }
       this.starredSetCache = set;
       this.starredSetRaw = raw;
@@ -10938,13 +11398,60 @@ struct Index {
   }
 
   private isStarredChat(chatId: string): boolean {
-    return this.starredSetOf().has(chatId);
+    if (this.starredSetOf().has(chatId)) {
+      return true;
+    }
+    for (let i = 0; i < this.sessions.length; i++) {
+      if (this.sessions[i].chat_id === chatId
+        && (this.sessions[i].pinned === true || (this.sessions[i].sort_order ?? 0) > 0)) {
+        return true;
+      }
+    }
+    return false;
   }
 
-  /** 切换会话星标（乐观更新 + 失败回滚由 `setSetting` 负责）。 */
+  /** 切换会话星标（同步 Web JSON 格式 `web:session:starred` + 服务端 `/api/chats/{id}/pin`）。 */
   private toggleStarChat(chatId: string): void {
-    const next: string[] = toggleStarred(this.starredIds(), chatId);
-    this.setSetting(KEY_STARRED, serializeStarred(next));
+    const ch: string = channelForChatIndexed(this.sessions, this.channelIdx(), chatId);
+    const canonId: string = canonicalChatId(ch, chatId);
+    const fullKey: string = `${ch}:${canonId}`;
+    const wasStarred: boolean = this.isStarredChat(chatId);
+    const cur: string[] = this.starredIds();
+    const next: string[] = [];
+    for (let i = 0; i < cur.length; i++) {
+      const e: string = cur[i];
+      const eColon: number = e.indexOf(':');
+      const eBare: string = eColon > 0 ? e.substring(eColon + 1) : e;
+      if (wasStarred && (e === chatId || e === fullKey || eBare === canonId)) {
+        continue;
+      }
+      next.push(e);
+    }
+    if (!wasStarred) {
+      next.push(fullKey);
+    }
+    const nextPinned: boolean = !wasStarred;
+    // 乐观更新当前页面会话列表的 pinned 标志（新数组引用 ⇒ 抽屉当帧移入/移出「置顶」分组）
+    const nextSessions: SessionItem[] = [];
+    for (let i = 0; i < this.sessions.length; i++) {
+      const s: SessionItem = this.sessions[i];
+      if (s.chat_id === chatId || canonicalChatId(s.channel ?? 'web', s.chat_id) === canonId) {
+        s.pinned = nextPinned;
+        if (!nextPinned) {
+          s.sort_order = 0;
+        }
+      }
+      nextSessions.push(s);
+    }
+    this.sessions = nextSessions;
+    this.setSetting(KEY_STARRED, serializeStarredJson(next));
+    const st: ChatStore | null = this.store;
+    if (st !== null && !st.demoMode) {
+      st.pinSession(chatId, ch, nextPinned).catch(() => {
+        // 服务端置顶同步失败不影响本地星标设置
+      });
+    }
+    this.toast(nextPinned ? i18nT('已置顶') : i18nT('已取消置顶'));
     this.buzz(HAPTIC_EVENT_TOGGLE);
   }
 
@@ -11034,7 +11541,14 @@ struct Index {
     const prev: string = settingOf(this.settings, key);
     const pairs: Record<string, string> = {};
     pairs[key] = value;
-    this.settings[key] = value;   // 乐观：界面立刻变
+    // 必须换新引用写入 `@State settings`（就地改属性在 ArkUI 中不会稳定触发 DrawerSheet 重渲）
+    const nextSettings: Record<string, string> = {};
+    const curKeys: string[] = Object.keys(this.settings);
+    for (let i = 0; i < curKeys.length; i++) {
+      nextSettings[curKeys[i]] = this.settings[curKeys[i]];
+    }
+    nextSettings[key] = value;
+    this.settings = nextSettings;   // 乐观：界面立刻变
     if (key === KEY_LOCALE) {
       setLocale(value);
       // 本地镜像（冷启动首帧）；listener 也会写，双保险且幂等。
@@ -11825,6 +12339,11 @@ struct Index {
     });
     const store: ChatStore | null = this.store;
     if (store !== null) {
+      if (!store.settingsFresh && !store.demoMode) {
+        store.loadSettings().catch(() => {
+          // 补拉账号设置（含 web:session:starred 置顶列表）
+        });
+      }
       store.loadSessionsPage(true).catch(() => {
         // 刷新失败保留旧列表（弱网下仍能看到上次的会话）
       });
@@ -11848,6 +12367,8 @@ struct Index {
     this.showStatus = false;
     this.showReview = false;
     this.showV6Hub = false;
+    this.showArtifactReader = false;
+    this.showHandoffSheet = false;
     this.showMemory = false;
     this.showModel = false;
     this.showSettingsPanel = false;
@@ -12054,6 +12575,16 @@ struct Index {
     if (store !== this.store) {
       return;
     }
+    this.connState = store.connState;
+    if (store.settingsFresh && store.settings !== this.settings) {
+      this.settings = store.settings;
+    }
+    this.sessionsHasMore = store.sessionsHasMore;
+    this.sessionsArchivedCount = store.sessionsArchivedCount;
+    this.sessionsArchivedFilter = store.sessionsArchivedFilter;
+    this.sessionsWorkDirFilter = store.sessionsWorkDirFilter;
+    this.sessionsProjects = store.sessionsProjects.slice();
+    this.loadingMoreSessions = store.loadingMoreSessions;
     const fp: string = this.fingerprintSessions(store.sessions, store.currentChatId);
     if (fp !== this.sessionsFp) {
       this.sessionsFp = fp;
@@ -12084,7 +12615,11 @@ struct Index {
     const parts: string[] = [];
     for (let i = 0; i < items.length; i++) {
       const s: SessionItem = items[i];
-      parts.push(`${s.chat_id}#${s.running === true ? 1 : 0}#${s.label !== undefined ? s.label : ''}`);
+      const ch: string = s.channel !== undefined ? s.channel : '';
+      const st: string = s.status !== undefined ? s.status : '';
+      const la: string = s.last_active !== undefined ? s.last_active : '';
+      const kids: number = s.children !== undefined && s.children !== null ? s.children.length : 0;
+      parts.push(`${ch}:${s.chat_id}#${s.running === true ? 1 : 0}#${st}#${s.pinned === true ? 1 : 0}#${s.archived_at ?? 0}#${la}#${kids}#${s.label !== undefined ? s.label : ''}`);
     }
     return scopedFingerprint(chatId, parts);
   }
@@ -12128,10 +12663,20 @@ struct Index {
       }
       // ⛔ 只在**真变化**时写 `@State`（每帧无条件写会让页级 build 跟着 SSE 帧率重跑）
       if (live !== undefined) {
+        if (this.liveRowTrackId !== live.id) {
+          this.liveRowTrackId = live.id;
+          this.resetRunwayConsumed();
+        }
         if (this.liveRowRef !== live) { this.liveRowRef = live; }
         if (!this.hasLiveRow) { this.hasLiveRow = true; }
       } else if (this.hasLiveRow) {
         this.hasLiveRow = false;
+        this.liveRowTrackId = '';
+        this.liveRowHighWaterH = 0;
+        this.liveRowHeightRaw = 0;
+        if (AppStorage.get<number>(RUNWAY_DIP_KEY) !== 0) {
+          AppStorage.setOrCreate<number>(RUNWAY_DIP_KEY, 0);
+        }
       }
       this.syncLiveTail();
       // 历史行数量 = this.rowDs.count()（不变）⇒ 跳过 applyRows + tailRows + 遍历
@@ -12162,10 +12707,20 @@ struct Index {
       }
     }
     if (live !== undefined) {
+      if (this.liveRowTrackId !== live.id) {
+        this.liveRowTrackId = live.id;
+        this.resetRunwayConsumed();
+      }
       if (this.liveRowRef !== live) { this.liveRowRef = live; }
       if (!this.hasLiveRow) { this.hasLiveRow = true; }
     } else if (this.hasLiveRow) {
       this.hasLiveRow = false;
+      this.liveRowTrackId = '';
+      this.liveRowHighWaterH = 0;
+      this.liveRowHeightRaw = 0;
+      if (AppStorage.get<number>(RUNWAY_DIP_KEY) !== 0) {
+        AppStorage.setOrCreate<number>(RUNWAY_DIP_KEY, 0);
+      }
     }
     // live 行「在飞内容」→ 页面 @State 镜像（**必须**：见 `liveText` 的注释 ——
     // 行对象只被就地修改，引用恒定，不产生 ArkUI 能看见的「值变化」）。
@@ -12734,7 +13289,7 @@ struct Index {
       return;
     }
     if (code === MOVE_TOP || code === MOVE_UP || code === MOVE_DOWN || code === 'rename'
-      || code === 'fork' || code === 'delete' || code === 'star') {
+      || code === 'fork' || code === 'delete' || code === 'star' || code === 'archive') {
       this.runSessAction(code);
       return;
     }
@@ -13635,6 +14190,9 @@ struct Index {
         onOpenFile: (path: string) => {
           this.openFileInViewer(path);
         },
+        onOpenArtifact: (artifactId: string) => {
+          this.openArtifactReader(artifactId);
+        },
         // B6：代码块「复制」反馈落点 = **品牌 toast**（`TOAST_KIND_COPY` ⇒ 文案「已复制」、时长 1200ms，
         // 与消息级复制**同一落点**/同一句）。⛔ 组件内不再用系统 `promptAction.showToast`。
         onToast: (msg: string) => {
@@ -13748,6 +14306,9 @@ struct Index {
         },
         onOpenFile: (path: string) => {
           this.openFileInViewer(path);
+        },
+        onOpenArtifact: (artifactId: string) => {
+          this.openArtifactReader(artifactId);
         },
         // B6：live 在飞正文里的代码块「复制」—— 落点 = 品牌 toast（同 committed 侧）。
         onToast: (msg: string) => {
@@ -13914,125 +14475,254 @@ struct Index {
   }
 
   /**
-   * 「分组显示」菜单（`ellipsis_circle` 触发，见筛选行内的注）。
-   *
-   * **只渲染此刻适用的那一项**（Apple「…」菜单惯例：菜单里只放当前能做的事）——
-   * `allCollapsed` 决定是「全部展开」还是「全部折叠」；点击落 `applyCollapseAll()`
-   * （= 按 `collapseAllPlan.target` **原子**设置，⛔ 不自造第二套折叠状态）。
+   * 侧边栏「视图与筛选」菜单（1:1 对齐 Web `SessionViewBar.tsx:SessionFilterMenu`）：
+   *   1. 分组视图（时间流 / 按项目 / 按状态）+ 全部折叠/展开
+   *   2. 归档视图切换（已归档 N / 返回活跃）
+   *   3. 按项目目录筛选（来自 `/api/sessions/list` 的 `projects` 列表）
+   *   4. 批量归档 30 天前闲置会话
+   *   5. 快捷入口（任务面板 / 插件管理）
    */
   @Builder
   CollapseMenu() {
-    Column() {
-      Text(this.collapseAllPlanNow().allCollapsed ? i18nT('全部展开') : i18nT('全部折叠'))
+    Column({ space: 2 }) {
+      // ① 分组视图（紧凑三段切换：时间 / 项目 / 状态 — 收进菜单，释放侧栏顶部空间）
+      Row({ space: SPACE_HAIR }) {
+        ForEach(SESSION_CATEGORIES, (c: string) => {
+          Row() {
+            Text(sessionCategoryLabel(c))
+              .fontSize(typeOf('type.caption').size)
+              .fontWeight(c === this.sessionCategory() ? FontWeight.Medium : FontWeight.Regular)
+              .fontColor(c === this.sessionCategory() ? this.barTint('primary') : this.barTint('text'))
+              .maxLines(1)
+          }
+          .layoutWeight(1)
+          .height(30)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .backgroundColor(c === this.sessionCategory() ? this.barTint('pillSelected') : Color.Transparent)
+          .borderRadius(RADIUS_CHIP)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .onClick(() => {
+            this.setSessionCategory(c);
+          })
+        }, (c: string) => `mcat-${c}`)
+      }
+      .width('100%')
+      .padding(2)
+      .backgroundColor(this.barTint('chip'))
+      .borderRadius(RADIUS_PILL)
+      .margin({ bottom: SPACE_XXS })
+
+      // ② 全部折叠 / 全部展开
+      if (this.collapseAllPlanNow().visible) {
+        Row({ space: SPACE_XS }) {
+          SymbolGlyph($r('sys.symbol.list_bullet'))
+            .fontSize(ICON_SM).fontColor([this.barTint('muted')])
+          Text(this.collapseAllPlanNow().allCollapsed ? i18nT('全部展开') : i18nT('全部折叠'))
+            .fontSize(typeOf('type.subhead').size)
+            .fontColor(this.barTint('primary'))
+            .layoutWeight(1)
+        }
         .width('100%')
         .constraintSize({ minHeight: HIT_TARGET_MIN })
-        .fontSize(typeOf('type.subhead').size)
-        .fontColor(this.pal().textPrimary)
-        .padding({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XS, bottom: SPACE_XS })
+        .padding({ left: SPACE_SM, right: SPACE_SM })
+        .alignItems(VerticalAlign.Center)
         .borderRadius(RADIUS_CHIP)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .onClick(() => {
           this.applyCollapseAll();
         })
-      Divider().strokeWidth(STROKE_HAIRLINE).color(hairlineOf(this.pal())).margin({ top: SPACE_HAIR, bottom: SPACE_HAIR })
-      Text(i18nT('任务面板'))
+      }
+
+      // ③ 归档视图切换
+      Row({ space: SPACE_XS }) {
+        SymbolGlyph($r('sys.symbol.archivebox'))
+          .fontSize(ICON_SM)
+          .fontColor([this.sessionsArchivedFilter === 'only' ? this.barTint('accentText') : this.barTint('muted')])
+        Text(this.sessionsArchivedFilter === 'only' ? i18nT('返回活跃会话') : i18nT('已归档会话'))
+          .fontSize(typeOf('type.subhead').size)
+          .fontColor(this.sessionsArchivedFilter === 'only' ? this.barTint('accentText') : this.barTint('primary'))
+          .layoutWeight(1)
+        if (this.sessionsArchivedCount > 0) {
+          Text(`${this.sessionsArchivedCount}`)
+            .fontSize(typeOf('type.caption').size)
+            .fontColor(this.barTint('textMuted'))
+        }
+      }
+      .width('100%')
+      .constraintSize({ minHeight: HIT_TARGET_MIN })
+      .padding({ left: SPACE_SM, right: SPACE_SM })
+      .alignItems(VerticalAlign.Center)
+      .borderRadius(RADIUS_CHIP)
+      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+      .onClick(() => {
+        const st: ChatStore | null = this.store;
+        if (st !== null) {
+          void st.setSessionsArchivedFilter(this.sessionsArchivedFilter === 'only' ? 'exclude' : 'only');
+        }
+      })
+
+      // ④ 按项目目录筛选（Web SessionFilterMenu 同源 `projects`）
+      if (this.sessionsProjects.length > 0) {
+        Divider().strokeWidth(STROKE_HAIRLINE).color(this.barTint('rule')).margin({ top: SPACE_HAIR, bottom: SPACE_HAIR })
+        Text(i18nT('按项目筛选'))
+          .fontSize(typeOf('type.micro').size)
+          .fontColor(this.barTint('textMuted'))
+          .width('100%')
+          .padding({ left: SPACE_SM, right: SPACE_SM, top: 2, bottom: 2 })
+        Row({ space: SPACE_XS }) {
+          SymbolGlyph($r('sys.symbol.folder'))
+            .fontSize(ICON_SM)
+            .fontColor([this.sessionsWorkDirFilter.length === 0 ? this.barTint('accentText') : this.barTint('muted')])
+          Text(i18nT('全部项目'))
+            .fontSize(typeOf('type.caption').size)
+            .fontColor(this.sessionsWorkDirFilter.length === 0 ? this.barTint('accentText') : this.barTint('primary'))
+            .layoutWeight(1)
+          if (this.sessionsWorkDirFilter.length === 0) {
+            SymbolGlyph($r('sys.symbol.checkmark'))
+              .fontSize(ICON_SM).fontColor([this.barTint('accentText')])
+          }
+        }
         .width('100%')
-        .constraintSize({ minHeight: HIT_TARGET_MIN })
-        .fontSize(typeOf('type.subhead').size)
-        .fontColor(this.pal().textPrimary)
-        .padding({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XS, bottom: SPACE_XS })
+        .constraintSize({ minHeight: 36 })
+        .padding({ left: SPACE_SM, right: SPACE_SM })
+        .alignItems(VerticalAlign.Center)
         .borderRadius(RADIUS_CHIP)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .onClick(() => {
-          this.openSurface(SURF_TASKS);
+          const st: ChatStore | null = this.store;
+          if (st !== null) {
+            void st.setSessionsWorkDirFilter('');
+          }
         })
-      Text(i18nT('插件管理'))
-        .width('100%')
-        .constraintSize({ minHeight: HIT_TARGET_MIN })
-        .fontSize(typeOf('type.subhead').size)
-        .fontColor(this.pal().textPrimary)
-        .padding({ left: SPACE_SM, right: SPACE_SM, top: SPACE_XS, bottom: SPACE_XS })
-        .borderRadius(RADIUS_CHIP)
-        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-        .onClick(() => {
-          this.openPlugins();
-        })
+        ForEach(this.sessionsProjects.slice(0, 8), (proj: SessionProjectStat) => {
+          Row({ space: SPACE_XS }) {
+            SymbolGlyph($r('sys.symbol.folder'))
+              .fontSize(ICON_SM)
+              .fontColor([this.sessionsWorkDirFilter === proj.work_dir ? this.barTint('accentText') : this.barTint('muted')])
+            Text(basename(proj.work_dir))
+              .fontSize(typeOf('type.caption').size)
+              .fontColor(this.sessionsWorkDirFilter === proj.work_dir ? this.barTint('accentText') : this.barTint('primary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            Text(`${proj.count}`)
+              .fontSize(typeOf('type.micro').size)
+              .fontColor(this.barTint('textMuted'))
+            if (this.sessionsWorkDirFilter === proj.work_dir) {
+              SymbolGlyph($r('sys.symbol.checkmark'))
+                .fontSize(ICON_SM).fontColor([this.barTint('accentText')])
+            }
+          }
+          .width('100%')
+          .constraintSize({ minHeight: 36 })
+          .padding({ left: SPACE_SM, right: SPACE_SM })
+          .alignItems(VerticalAlign.Center)
+          .borderRadius(RADIUS_CHIP)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .onClick(() => {
+            const st: ChatStore | null = this.store;
+            if (st !== null) {
+              void st.setSessionsWorkDirFilter(this.sessionsWorkDirFilter === proj.work_dir ? '' : proj.work_dir);
+            }
+          })
+        }, (proj: SessionProjectStat) => `proj-${proj.work_dir}#${proj.count}`)
+      }
+
+      // ⑤ 批量归档 + 原生快捷面板
+      Divider().strokeWidth(STROKE_HAIRLINE).color(this.barTint('rule')).margin({ top: SPACE_HAIR, bottom: SPACE_HAIR })
+      Row({ space: SPACE_XS }) {
+        SymbolGlyph($r('sys.symbol.clock'))
+          .fontSize(ICON_SM).fontColor([this.barTint('muted')])
+        Text(i18nT('归档 30 天前闲置'))
+          .fontSize(typeOf('type.caption').size)
+          .fontColor(this.barTint('text'))
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 38 })
+      .padding({ left: SPACE_SM, right: SPACE_SM })
+      .alignItems(VerticalAlign.Center)
+      .borderRadius(RADIUS_CHIP)
+      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+      .onClick(() => {
+        const st: ChatStore | null = this.store;
+        if (st !== null) {
+          st.batchArchiveIdleSessions(30).then((n: number) => {
+            this.toast(n > 0 ? `已归档 ${n} 个闲置会话` : i18nT('没有超过 30 天未活跃的会话'));
+          }).catch((e: Object) => {
+            this.toast(`归档失败: ${errText(e)}`);
+          });
+        }
+      })
+      Divider().strokeWidth(STROKE_HAIRLINE).color(this.barTint('rule')).margin({ top: SPACE_HAIR, bottom: SPACE_HAIR })
+      Row({ space: SPACE_XS }) {
+        Text(i18nT('任务面板'))
+          .fontSize(typeOf('type.caption').size)
+          .fontColor(this.barTint('primary'))
+          .layoutWeight(1)
+          .textAlign(TextAlign.Center)
+          .height(36)
+          .borderRadius(RADIUS_CHIP)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .onClick(() => {
+            this.openSurface(SURF_TASKS);
+          })
+        Column().width(STROKE_HAIRLINE).height(16).backgroundColor(this.barTint('rule'))
+        Text(i18nT('插件管理'))
+          .fontSize(typeOf('type.caption').size)
+          .fontColor(this.barTint('primary'))
+          .layoutWeight(1)
+          .textAlign(TextAlign.Center)
+          .height(36)
+          .borderRadius(RADIUS_CHIP)
+          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .onClick(() => {
+            this.openPlugins();
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
     }
-    .padding(SPACE_HAIR)
-    // 菜单宽度**显式给**（同 `ChannelPickerMenu`：不给会被 ArkUI 按浮层最大宽解析 ⇒ 撑到 ~375vp）。
-    .width(160)
+    .padding(SPACE_XS)
+    .width(232)
   }
 
-  /**
-   * 抽屉分区**组头**（`ListItemGroup.header`）。
-   *
-   * ⚠️ 为什么独立成构件而不是内联成 `ListItem`：只有 `header` 能配 `List().sticky(StickyStyle.Header)`
-   *    ⇒ 组头**吸顶**（Apple 列表语义：滚动长会话列表时「今天 / 昨天」始终可见；web 侧栏**不吸顶**
-   *    ⇒ 这是原生**超越**项）。普通 `ListItem` 写了 `.sticky()` 也**静默无效**。
-   * ⚠️ **吸顶必须自带不透明底**，否则行会从组头下面透出来。这里用**与抽屉根同一材质**
-   *    （实底 `surface.overlay`）⇒ 吸顶时与周围**逐像素无缝**（⛔ 别换成玻璃或别的 surface
-   *    角色：抽屉根已于 15o·d 统一为实底 overlay，玻璃会重新"透字成脏"并在吸顶时露色差接缝）。
-   * ⚠️ 组间距（非首组 `SPACE_MD`）由 `margin` 改 `padding` **且被底色覆盖**：未吸顶时观感**逐像素不变**
-   *    （仍是"60vp = 留白 + 标题"），吸顶时那段留白不再是透明缝（否则行会在缝里露出来）。
-   * ⚠️ 折叠态在 builder 体内读 `this.isGroupCollapsed(...)`，而 `header` 参数是**调用那一刻的快照**
-   *    （本仓 `@Builder` 快照陷阱）⇒ 外层 ForEach 的**键必须带折叠态**（见 `DrawerSheet` 内注释），
-   *    否则 chevron 旋转会**卡在初值**。
-   */
-  /**
-   * 会话行**状态点**的语义色 role（**唯一判据** = `core/sessiongroup.sessionStatusRole`）：
-   * 跑着=蓝 / 等回答=琥珀 / 失败=红；idle·未知 ⇒ 空串 ⇒ **不画点**（原生克制，见纯函数注释）。
-   * ⚠️ 2026-10-13：原实现只在 `running === true` 画**绿**点 ⇒ `waiting_input`（该你说话了）
-   * 与 `error` **完全不可见**，且绿 ≠ web `--status-running`。
-   */
   private sessDotRole(s: SessionItem): string {
     return sessionStatusRole(s.status, s.running === true);
   }
 
-  /** 状态点色值（role → 色；未知名回落 transparent，与 `colorOf` 兜底同向）。 */
-  private sessDotColor(s: SessionItem): string {
-    return colorOf(this.palOnce(), this.sessDotRole(s));
-  }
-
   @Builder
   DrawerGroupHeader(g: DrawerGroup, gIdx: number) {
-    Row({ space: SPACE_XS }) {
-      // 折叠箭头住进**与行内标记同一个槽**（`MARKER_GUTTER`）⇒ 组头标题与行标题落在
-      // **同一条竖轴**上（此前组头标题 x≈22vp、行标题 x≈58vp ⇒ 差 36vp，读起来像两套排版）。
-      Row() {
-        SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(typeOf('type.micro').size).fontColor([colorOf(this.pal(), 'iconMuted')])
-          .rotate({ angle: this.isGroupCollapsed(this.sessionCategory(), g.key) ? 0 : 90 })
-          // 折叠/展开的箭头旋转**要有过渡**（此前瞬变 ⇒ 观感"跳"）。
-          // 属性动画走底座 `animFast()`（⛔ 不自造时长/曲线）；`.animation()` 作用于其**之前**的属性。
-          .animation(animFast())
+    Row({ space: SPACE_XXS }) {
+      SymbolGlyph($r('sys.symbol.chevron_right'))
+        .fontSize(10)
+        .fontColor([this.barTint('muted')])
+        .rotate({ angle: this.isGroupCollapsed(this.sessionCategory(), g.key) ? 0 : 90 })
+        .animation(animFast())
+        .margin({ right: 2 })
+      if (g.key === 'live') {
+        Row()
+          .width(6).height(6).borderRadius(3)
+          .backgroundColor(this.barTint('success'))
+          .margin({ right: 2 })
       }
-      .width(MARKER_GUTTER)
-      .justifyContent(FlexAlign.Center)
-      .alignItems(VerticalAlign.Center)
       Text(g.title)
-        // Apple 侧栏分区头节奏：次级字号 + 半档字重（中文无大小写 ⇒ 以字重补 web `uppercase`
-        // 的层次）。⚠️ 2026-10-12：原 `type.micro`(10) 与行标题 15 的落差过大 ⇒ 真机读不动。
-        .fontSize(typeOf('type.caption').size).fontWeight(typeOf('type.subhead').weight).fontColor(this.palOnce().textSecondary)
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .fontSize(typeOf('type.caption').size)
+        .fontWeight(typeOf('type.subhead').weight)
+        .fontColor(g.key === 'live' ? this.barTint('primary') : this.barTint('textMuted'))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
-      // 计数 = **纯数字**（⛔ 不做胶囊底）：原实现的 `surfaceAlt` 药丸底 + 内边距把它读成一枚**按钮**，
-      // 与组头的折叠箭头抢注意力（Apple 分组列表的计数就是一行次级文字）。字号提 caption ⇒ 仍可读。
       Text(`${g.items.length}`)
-        .fontSize(typeOf('type.caption').size).fontColor(this.palOnce().textMuted)
+        .fontSize(typeOf('type.micro').size)
+        .fontColor(this.barTint('textMuted'))
     }
-    .width('100%').constraintSize({ minHeight: HIT_TARGET_MIN })
-    // 组头左右内边距 = **行内边距**（`INSET_ROW_X`）：此前组头用 `SPACE_XXS`(4) 而行用
-    // `INSET_ROW_X`(12) ⇒ 组头文字与行标题再多差 8vp（叠加箭头差 ⇒ 合计 36vp）。
-    .padding({ left: INSET_ROW_X, right: INSET_ROW_X, top: gIdx > 0 ? SPACE_MD : 0 })
-    // ⚠️ **居中 + 仅非首组留白**（2026-10-12 二次修，原为「44 盒底对齐」）：底对齐把 44 盒里 ~26vp
-    //    的空气全堆在组头上方，而**首个组**上方没有"上一组" ⇒ 那 26vp 顶在筛选条下面，真机量测
-    //    「筛选条底(y≈700) → 首组标题(y≈852)」= ~150px 空带（看起来像布局断了）。
+    .width('100%')
+    .constraintSize({ minHeight: 34 })
+    .padding({ left: SPACE_XS, right: SPACE_XS, top: gIdx > 0 ? SPACE_SM : 2, bottom: 4 })
     .alignItems(VerticalAlign.Center)
-    // 吸顶底：与抽屉根**同材质**（实底 overlay，见上方注释）。
-    .backgroundColor(surfaceFillOf(this.pal(), 'surface.overlay'))
-    // ⚡ 2026-10-20 视觉分隔：吸顶时底缘发丝线（Apple 列表吸顶头同款）——与内容同底色时
-    //    无分隔线会让用户看不出"内容滚到头了"；发丝线 = 清晰但不喧宾夺主的视觉边界。
-    .border({ width: { bottom: STROKE_HAIRLINE }, color: hairlineOf(this.palOnce()) })
+    .backgroundColor(surfaceFillOf(this.palOnce(), 'surface.overlay'))
     .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
     .onClick(() => {
       this.toggleGroup(this.sessionCategory(), g.key);
@@ -14042,38 +14732,63 @@ struct Index {
   @Builder
   DrawerSheet() {
     Column() {
-      // ── 头部（44 命中区 = Apple 导航栏高度）────────────────────────────────
-      // 层级：标题 = 本面板**唯一**「页标题级」（`type.title`，主航面档；见下）；「新建」= 次要动作文字
-      // （`type.subhead` + accentSoft，⛔ 不用实心色块抢占层级）；关闭 = 44×44 热区。
-      Row({ space: SPACE_XS }) {
-        // 品牌标识：xbot 徽标 + 字标（对齐 Web V3 Editorial 侧边栏品牌头）
+      // ── 极简单行顶栏（1:1 对齐 Web V5 Editorial `SessionSidebar.tsx`）──────────
+      // 左：xbot 品牌 + 幽灵渠道筛选下拉（全部/Web/CLI/飞书）；
+      // 右：搜索开关 + 视图与筛选菜单（含项目/归档/分组/折叠）+ 新建 + 关闭。
+      Row({ space: SPACE_HAIR }) {
+        // 品牌标志 + 渠道幽灵下拉（合并于左侧，腾出全部纵向高度给会话流）
         Row({ space: SPACE_XS }) {
           Row() {
             Text('X')
-              .fontSize(typeOf('type.subhead').size)
+              .fontSize(typeOf('type.caption').size)
               .fontWeight(FontWeight.Bold)
-              .fontColor(this.pal().onAccent)
+              .fontColor(this.barTint('onAccent'))
           }
-          .width(26).height(26)
+          .width(24).height(24)
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
           .backgroundColor(this.barTint('accent'))
           .borderRadius(RADIUS_CHIP)
           Text('xbot')
-            .fontSize(typeOf('type.title').size)
-            .fontWeight(typeOf('type.title').weight)
-            .fontColor(this.pal().textPrimary)
+            .fontSize(typeOf('type.headline').size)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.barTint('primary'))
         }
         .alignItems(VerticalAlign.Center)
-        .layoutWeight(1)
-        // 搜索展开/收起开关（对齐 Web SessionSearchToggle，默认收起为列表腾出呼吸空间）
+
+        // 渠道幽灵触发器（Web `ChannelPicker.tsx` 同款：无底色、无描边）
+        Row({ space: 2 }) {
+          Text(activeChannelLabel(this.activeChannel))
+            .fontSize(typeOf('type.caption').size)
+            .fontWeight(this.activeChannel.length > 0 ? FontWeight.Medium : FontWeight.Regular)
+            .fontColor(this.activeChannel.length > 0 ? this.barTint('accentText') : this.barTint('textMuted'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          SymbolGlyph($r('sys.symbol.chevron_down'))
+            .fontSize(10)
+            .fontColor([this.activeChannel.length > 0 ? this.barTint('accentText') : this.barTint('muted')])
+        }
+        .height(HIT_TARGET_MIN)
+        .padding({ left: SPACE_XS, right: SPACE_XS })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .backgroundColor(Color.Transparent)
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+        .bindMenu(this.ChannelPickerMenu, {
+          placement: Placement.BottomLeft,
+          enableArrow: false,
+        })
+
+        Blank().layoutWeight(1)
+
+        // 搜索展开/收起开关
         Row() {
           SymbolGlyph($r('sys.symbol.magnifyingglass'))
             .fontSize(ICON_LG)
             .fontColor([this.drawerSearchOpen || this.sessQuery.length > 0
               ? this.barTint('accent') : this.barTint('muted')])
         }
-        .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
+        .width(38).height(HIT_TARGET_MIN)
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
@@ -14083,76 +14798,61 @@ struct Index {
             this.drawerSearchOpen = !this.drawerSearchOpen;
             if (!this.drawerSearchOpen && this.sessQuery.length > 0) {
               this.sessQuery = '';
+              this.sessSearchHits = [];
+              this.sessSearchLoading = false;
             }
           });
         })
-        // ── 「分组显示」= **视图选项**（全部折叠/全部展开）⇒ 归**顶栏**（Apple：视图/排序类选项在导航栏）
-        //    2026-10-14（目标③）：原先它挤在**筛选条**里，与「分段维度」「渠道值」两个*筛选*控件并排
-        //    ⇒ 三个等重胶囊让"筛选"与"视图"语义分不开、且把分段控件挤到只剩 65% 宽。移到顶栏后：
-        //    顶栏 = 标题 + 视图选项 + 新建 + 关闭（标准 Apple 导航栏），筛选条 = **只装筛选**。
-        //    ⛔ 形态与接线**逐字未变**（`collapse_all_wiring` 的形态契约照旧）：单枚 `ellipsis_circle`
-        //    + `bindMenu`（ArkUI 自管开合）+ 真实 44 布局盒 + a11y 文案。
-        if (this.collapseAllPlanNow().visible) {
+
+        // 视图与筛选菜单（对齐 Web `SessionFilterMenu`：分组/折叠/归档/项目筛选/批量归档；激活时显示角标点）
+        Stack({ alignContent: Alignment.TopEnd }) {
           Row() {
-            Row() {
-              // ⛔ 弃用"两枚箭头叠成 ⇅"：HarmonyOS **没有** `chevrons_up_down` 单字形，叠出来的
-              //    2×10vp 双箭头挤在 44 盒中央，真机观感像**渲染故障**。改用平台标准「更多动作」
-              //    原语 `ellipsis_circle` + `bindMenu` ⇒ 语义自解释，⛔ 不必再"猜字形"。
-              SymbolGlyph($r('sys.symbol.ellipsis_circle'))
-                // ⚠️ 2026-10-14（目标③「侧边栏对标 Apple」· 控件类型自洽）：字形 `ICON_MD`(14)
-                //    与**同一导航行**的 `新建`(`ICON_SM` 图标)/`✕`(`SHEET_ACTION_GLYPH`) 不同档，
-                //    再叠一层灰底方块 ⇒ 这一行里出现"唯一一枚填充控件"，读起来像**误留的按钮**。
-                //    Apple 导航栏的"更多动作"是**裸字形**（无底、无描边），与创建/关闭同权 ⇒ 走到 `ICON_XL`。
-                .fontSize(ICON_XL).fontColor([colorOf(this.pal(), 'iconMuted')])
-            }
-            .justifyContent(FlexAlign.Center)
-            .alignItems(VerticalAlign.Center)
+            SymbolGlyph($r('sys.symbol.ellipsis_circle'))
+              .fontSize(ICON_LG)
+              .fontColor([this.hasActiveDrawerFilter() ? this.barTint('accent') : this.barTint('muted')])
           }
-          // ⛔ 真机实测：`responseRegion` 负偏移外扩**无效** ⇒ 热区靠**真实 ≥44 布局盒**。
-          .width(HIT_TARGET_MIN)
-          .height(HIT_TARGET_MIN)
+          .width(38).height(HIT_TARGET_MIN)
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
-          // a11y：**图标-only、无可见文案** ⇒ 必须给读屏文案（对齐 web `SessionViewBar.tsx:39`
-          // 的 `aria-label`/`title`；动作文案逐字对齐 web `i18n/zh-CN.ts:108-109`）。
-          .accessibilityText(i18nT('分组显示'))
-          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-          // ⛔ `bindMenu` 由 ArkUI 自管开合 ⇒ **不写 `onClick`**（写了会与锚点处理竞态）。
-          .bindMenu(this.CollapseMenu, { placement: Placement.BottomRight, enableArrow: false })
+          if (this.hasActiveDrawerFilter()) {
+            Row()
+              .width(6).height(6).borderRadius(3)
+              .backgroundColor(this.barTint('accent'))
+              .margin({ top: 10, right: 6 })
+          }
         }
-        // 「新建」= Apple 导航栏动作键形态：**图标 + accent 文字**（⛔ 不用实心色块抢占列表层级；
-        // 调色板无 accent 底档 ⇒ 上色只能走前景）。图标 `plus`。
-        // ⛔ 两个坑都**真机实测**过：① 全角「＋」——其字面宽度/基线与其他字形不同，观感是"+ 新建"
-        //    被拉开成两块；② `square_and_pencil` —— 本仓把它当**重命名**用（`components/MenuSheets.ets:99`），
-        //    且只给到 `ICON_SM`(12) 时方框细节糊掉 ⇒ 真机读成"☑ 新建"（勾选框），语义与观感双错。
-        //    `plus` 在本仓既有使用（本文件 `:9100`）⇒ SDK21 上确实存在；给到 `ICON_LG`(16) 才有
-        //    导航栏动作键的光学重量（Apple 的 `+` 与标题同视觉量级）。
-        Row({ space: SPACE_HAIR }) {
+        .width(38).height(HIT_TARGET_MIN)
+        .accessibilityText(i18nT('筛选与视图选项'))
+        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+        .bindMenu(this.CollapseMenu, { placement: Placement.BottomRight, enableArrow: false })
+
+        // 新建会话紧凑胶囊
+        Row({ space: 3 }) {
           SymbolGlyph($r('sys.symbol.plus'))
-            .fontSize(ICON_MD)
-            .fontColor([this.pal().accentText])
+            .fontSize(13)
+            .fontColor([this.barTint('accentText')])
           Text(i18nT('新建'))
             .fontSize(typeOf('type.caption').size)
             .fontWeight(FontWeight.Medium)
-            .fontColor(this.pal().accentText)
+            .fontColor(this.barTint('accentText'))
         }
-        .height(SEG_PILL_H)
-        .padding({ left: SPACE_SM, right: SPACE_SM })
-        .backgroundColor(this.pal().accentDeep)
-        .border({ width: STROKE_HAIRLINE, color: this.barTint('rule') })
+        .height(30)
+        .padding({ left: SPACE_XS + 2, right: SPACE_XS + 4 })
+        .backgroundColor(this.barTint('accentDeep'))
         .borderRadius(RADIUS_PILL)
         .alignItems(VerticalAlign.Center)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
         .onClick(() => {
-          // 走「新建会话」弹层（可选用工作目录）；web `SessionSidebar.tsx:529` 同款。
           this.openNewSession();
         })
+
+        // 关闭抽屉
         Row() {
           SymbolGlyph($r('sys.symbol.xmark'))
             .fontSize(SHEET_ACTION_GLYPH)
-            .fontColor([colorOf(this.pal(), 'iconMuted')])
+            .fontColor([this.barTint('muted')])
         }
-        .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
+        .width(38).height(HIT_TARGET_MIN)
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
         .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
@@ -14164,294 +14864,186 @@ struct Index {
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
-      .padding({ bottom: SPACE_SM })
+      .padding({ bottom: SPACE_XXS })
 
-      if (this.drawerSearchOpen || this.sessQuery.length > 0) {
-      Row({ space: SPACE_XS }) {
-        // 命中层 44（透明）→ 视觉层 36（Apple 搜索框高度）：与同排 chip 同高 ⇒ 整条搜索带读成一排。
-        // ⚠️ 清空键仍是**真实 44×44 布局盒**（`hit_target_gate` 只认链上 `HIT_TARGET_MIN`）；它比
-        //    视觉行高 8vp 但**居中溢出**（ArkUI 默认不裁剪、图标居中 ⇒ 观感零差、命中只多不少）。
-        Row() {
-          // 输入面（**内层容器**）：承载放大镜 + 透明 `TextInput`（+ 条件清空键）⇒ 图标真正"在框里"。
-          Row({ space: SPACE_XS }) {
-            SymbolGlyph($r('sys.symbol.magnifyingglass'))
-              .fontSize(ICON_MD).fontColor([colorOf(this.pal(), 'iconMuted')])
-              .margin({ left: SPACE_SM })
-            TextInput({ placeholder: i18nT('筛选会话…'), text: this.sessQuery })
-              .onChange((v: string) => {
-                this.sessQuery = v;
-              })
-              .onEditChange((isEditing: boolean) => {
-                this.searchFocused = isEditing;
-              })
-              .layoutWeight(1)
-              .backgroundColor(Color.Transparent)
-              .fontColor(this.palOnce().textPrimary)
-              .fontSize(typeOf('type.subhead').size)
-              .padding({ left: 0, right: 0 })
-            // 清空键：仅非空时渲染（零噪音）；**真实 44×44 布局盒**（⛔ 不用 responseRegion 外扩）。
-            if (this.sessQuery.length > 0) {
-              Row() {
-                SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
-                  .fontSize(ICON_MD).fontColor([colorOf(this.pal(), 'iconMuted')])
+      // ── 激活态筛选胶囊条（Web `SessionViewBar.tsx`：无筛选时 0px 零占位！）────────
+      if (this.hasActiveDrawerFilter()) {
+        Row({ space: SPACE_XS }) {
+          if (this.sessionsArchivedFilter === 'only') {
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.archivebox'))
+                .fontSize(11).fontColor([this.barTint('accentText')])
+              Text(i18nT('已归档'))
+                .fontSize(typeOf('type.micro').size)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.barTint('accentText'))
+              SymbolGlyph($r('sys.symbol.xmark'))
+                .fontSize(10).fontColor([this.barTint('accentText')])
+            }
+            .height(26)
+            .padding({ left: SPACE_XS, right: SPACE_XS })
+            .backgroundColor(this.barTint('accentDeep'))
+            .borderRadius(RADIUS_PILL)
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+            .accessibilityText(i18nT('退出归档视图'))
+            .onClick(() => {
+              const st: ChatStore | null = this.store;
+              if (st !== null) {
+                void st.setSessionsArchivedFilter('exclude');
               }
-              .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
-              .justifyContent(FlexAlign.Center)
-              .alignItems(VerticalAlign.Center)
-              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-              .accessibilityText(i18nT('清空筛选'))
-              .onClick(() => {
-                this.sessQuery = '';
-              })
+            })
+          }
+          if (this.sessionsWorkDirFilter.length > 0) {
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.folder'))
+                .fontSize(11).fontColor([this.barTint('primary')])
+              Text(basename(this.sessionsWorkDirFilter))
+                .fontSize(typeOf('type.micro').size)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.barTint('primary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 150 })
+              SymbolGlyph($r('sys.symbol.xmark'))
+                .fontSize(10).fontColor([this.barTint('muted')])
             }
+            .height(26)
+            .padding({ left: SPACE_XS, right: SPACE_XS })
+            .backgroundColor(this.barTint('chip'))
+            .borderRadius(RADIUS_PILL)
+            .alignItems(VerticalAlign.Center)
+            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+            .accessibilityText(i18nT('清除项目筛选'))
+            .onClick(() => {
+              const st: ChatStore | null = this.store;
+              if (st !== null) {
+                void st.setSessionsWorkDirFilter('');
+              }
+            })
           }
-          .width('100%')
-          .height(SEG_TRACK_H)
-          .backgroundColor(surfaceFillOf(this.pal(), 'surface.overlayRow'))
-          // 与右侧「搜本会话」chip **同一面语言**：填充 + 内凹发丝。此前只有 chip 有边框、搜索框裸填充
-          // ⇒ 同排两种"面"读起来一个像输入框一个像按钮（`insetHairlineOf` 深色才有值、浅色透明）。
-          // ⚡ 2026-10-20 丝滑动画：获焦时边框变 accent 色（Apple 搜索框聚焦反馈）。
-          .animation(animBase())
-          .border({ width: STROKE_HAIRLINE, color: this.searchFocused ? this.palOnce().accent : insetHairlineOf(this.pal()) })
-          .borderRadius(RADIUS_CARD)
-          .alignItems(VerticalAlign.Center)
+          Blank().layoutWeight(1)
         }
-        .layoutWeight(1)
-        .constraintSize({ minHeight: HIT_TARGET_MIN })
-        .justifyContent(FlexAlign.Center)
+        .width('100%')
+        .padding({ top: 2, bottom: SPACE_XS })
         .alignItems(VerticalAlign.Center)
-        // 「搜索消息」（服务端 `/api/search`，**仅当前会话**）——与左边"本地即时筛选会话列表"是
-        // **两件事** ⇒ 必须是**看起来像按钮**的独立控件：图标 + 明示动宾（`搜本会话`，避免被读成
-        // "全局搜会话名"）+ **空查询时置灰**（Apple：无效果的动作不能看起来可点）+ a11y 写清作用域。
-        // 命中层 44（透明）→ 视觉层 36 chip（与搜索框、分段轨道同高）。上色/转圈逻辑逐字不变。
-        Row() {
-          Row({ space: SPACE_XXS }) {
-            if (this.searchBusy) {
-              LoadingProgress().width(SPACE_MD).height(SPACE_MD).color(this.pal().accent)
-            } else {
-              // ⛔ 字形**必须区别于筛选框的 `magnifyingglass`**：同排两个放大镜会让用户以为
-              // 这是第二个搜索框。`text_and_magnifyingglass`（"搜索正文"）语义精确、外形可辨。
-              SymbolGlyph($r('sys.symbol.text_and_magnifyingglass'))
-                .fontSize(ICON_SM)
-                // ⚡ 2026-10-20 丝滑动画：查询有/无内容时图标颜色缓动
-                .animation(animBase())
-                .fontColor([this.sessQuery.trim().length > 0
-                  ? this.palOnce().accentSoft
-                  : colorOf(this.palOnce(), 'iconMuted')])
-              Text(i18nT('搜本会话'))
-                .fontSize(typeOf('type.caption').size)
-                // ⚡ 2026-10-20 丝滑动画：查询有/无内容时文字颜色缓动
-                .animation(animBase())
-                .fontColor(this.sessQuery.trim().length > 0 ? this.palOnce().accentSoft : this.palOnce().textSecondary)
-            }
-          }
-          .height(SEG_TRACK_H)
-          .padding({ left: SPACE_XS, right: SPACE_XS })
-          .justifyContent(FlexAlign.Center)
-          .alignItems(VerticalAlign.Center)
-          // ── 视觉：**幽灵动作键**（2026-10-15，目标③「对标 Apple」第三批）──────────────────
-          // 原实现是 chip 面（填充 + 内凹发丝）——与左边搜索框**同一种面**并排 ⇒ 两个等重量的
-          // 填充控件抢焦点，整条搜索带读起来"两个输入框"（真机截图实锤）。Apple 工具栏范式是
-          // **一个填充字段 + 一个裸字形文字动作**（`.searchable` 的 cancel 就是裸文字）。
-          // ⛔ 与同排下面那条筛选工具条的渠道触发器**同一口径**（那里已按 web 权威落成幽灵按钮：
-          //    `web/src/components/session/ChannelPicker.tsx:93-101` 原文「无边框、无底色…塞一个
-          //    描边方块会喧宾夺主」）⇒ 本仓同一工具栏内**只有一种动作键语言**。
-          // 激活/置灰仍靠前景色表达（`accentSoft` / `iconMuted` + `textSecondary`），承载"当前能否生效"。
-          .backgroundColor(Color.Transparent)
-        }
-        .height(HIT_TARGET_MIN)
-        .justifyContent(FlexAlign.Center)
-        .alignItems(VerticalAlign.Center)
-        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-        .accessibilityText(i18nT('在当前会话的消息中搜索（服务端）'))
-        .onClick(() => {
-          if (!this.searchBusy) {
-            this.runSearch();
-          }
-        })
-      }
-      .width('100%').padding({ bottom: SPACE_SM })
       }
 
-      // ── 筛选工具条（**单行**；2026-10-12 目标③ 第二批）─────────────────────────
-      // ① 分段控件**只装互斥选项**：原实现把「全部折叠/展开」的动作键塞进轨道当第 4 段 ⇒
-      //    **控制类型混用**（点它会以为切换了分组维度）⇒ 已移到轨道**之外**。
-      // ② 渠道筛选对齐 web 的**下拉**语义：`ChannelPicker.tsx:90-119` 的触发器 = `label` + `ChevronDown`
-      //    （内容 = 「全部」+ 各渠道项，`:120-142`）。此前把同一份数据画成**第二条 chips 行**与分段控件
-      //    并列 ⇒ 两条并列筛选条（IA 重复、~250px 纵向 chrome）⇒ 收成**一个触发器**。
-      //    ⛔ 绝不动 `channelForChat`（真机事故：否则点开非 web 会话报 `session not found`）。
-      Row({ space: SPACE_XS }) {
-        // ① 分类切换器（iOS 分段控件）：下沉轨道（`surface.chip`）+ 选中段浮起。
-        //    清单**只从** `SESSION_CATEGORIES` 渲染（组件里不再列一遍分类）。
-        //    ⚠️ 尺寸：**轨道 36 / 选中芯 32 / 命中外盒 44**（`SEG_TRACK_H`/`SEG_PILL_H` 见文件头）
-        //    —— 视觉按 Apple、热区仍 `HIT_TARGET_MIN`（⛔ 不能靠 `responseRegion` 外扩：真机无效）。
-        //    结构 = `Stack[ 轨道层 | 命中层 ]`：轨道是**画**出来的背景（垂直居中），命中层承载点击。
-        Stack() {
-          Row()
-            .width('100%').height(SEG_TRACK_H)
-            // 测试钩子（同 `xbot-empty-state`/`xbot-skeleton` 口径）：真机 `uitest dumpLayout` 能取到
-            // 这一层的 bounds ⇒ **可观测量出**视觉高度（用户报的就是"视觉太高"，必须可量）。
-            .id('xbot-seg-track')
-            .backgroundColor(surfaceFillOf(this.pal(), 'surface.chip'))
-            // §15：chip 面补**内凹发丝**（深色才有值、浅色 transparent ⇒ 浅色逐字节不变）
-            .border({ width: STROKE_HAIRLINE, color: insetHairlineOf(this.pal()) })
-            .borderRadius(RADIUS_CARD)
-          Row({ space: SPACE_HAIR }) {
-            ForEach(SESSION_CATEGORIES, (c: string) => {
-              Row() {
+      // ── 可收起搜索框（本地即时筛选 + 服务端跨会话全历史搜索 + 搜本会话）──────────
+      if (this.drawerSearchOpen || this.sessQuery.length > 0) {
+        Row({ space: SPACE_XS }) {
+          Row() {
+            Row({ space: SPACE_XS }) {
+              SymbolGlyph($r('sys.symbol.magnifyingglass'))
+                .fontSize(ICON_MD).fontColor([this.barTint('muted')])
+                .margin({ left: SPACE_SM })
+              TextInput({ placeholder: i18nT('搜索会话或历史…'), text: this.sessQuery })
+                .onChange((v: string) => {
+                  this.sessQuery = v;
+                  this.scheduleCrossSessionSearch(v);
+                })
+                .onEditChange((isEditing: boolean) => {
+                  this.searchFocused = isEditing;
+                })
+                .layoutWeight(1)
+                .backgroundColor(Color.Transparent)
+                .fontColor(this.barTint('primary'))
+                .fontSize(typeOf('type.subhead').size)
+                .padding({ left: 0, right: 0 })
+              if (this.sessQuery.length > 0) {
                 Row() {
-                  Text(sessionCategoryLabel(c))
-                    .fontSize(typeOf('type.caption').size)
-                    .fontWeight(c === this.sessionCategory() ? FontWeight.Medium : FontWeight.Regular)
-                    // ⚡ 2026-10-20 丝滑动画：选中态文字颜色缓动（与选中芯背景色缓动同步）
-                    .animation(animBase())
-                    .fontColor(c === this.sessionCategory() ? this.pal().textPrimary : this.pal().textSecondary)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+                    .fontSize(ICON_MD).fontColor([this.barTint('muted')])
                 }
-                .width('100%').height(SEG_PILL_H)
+                .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN)
                 .justifyContent(FlexAlign.Center)
                 .alignItems(VerticalAlign.Center)
-                // 选中芯 = **RUNG_ACTIVE**（`surface.pillSelected` = "选中的 pill" 专属语义面）。
-                // ⚠️ 2026-10-13 真机取色实证（sips→BMP 采样 `dr1.jpeg`）：原用 `surface.card`（RUNG_CARD）
-                //    ⇒ 深色下选中芯 `#0d0f14` 压轨道 `#0b0a0e`，**Δ≈0.8% ⇒ 选中态肉眼不可见**（只剩文字
-                //    变白）——这是用户报「侧边栏丑」的硬根因之一。`surface.pillSelected` = `#1c1d27`
-                //    ⇒ 明确浮在凹槽轨道上（与设计系统自身判据 `design.ets:1424` 的
-                //    `['surface.pillSelected','surface.chip']` 同源，⛔ 不是新造对照）。
-                .backgroundColor(c === this.sessionCategory()
-                  ? surfaceFillOf(this.pal(), 'surface.pillSelected')
-                  : Color.Transparent)
-                .borderRadius(RADIUS_PILL)
-                // 选中态缓动（Apple `UISegmentedControl` 的选中是**渐变**、不是硬切）：走底座
-                // `animBase()`（⛔ 不新建曲线对象，受 `anim*()` ≤20 预算约束）。只动底色
-                // => 不碰不透明度语义、失败方向安全（门禁⑨ 无关）。
-                .animation(animBase())
+                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                .accessibilityText(i18nT('清空筛选'))
+                .onClick(() => {
+                  this.sessQuery = '';
+                  this.sessSearchHits = [];
+                  this.sessSearchLoading = false;
+                })
               }
-              .layoutWeight(1)
-              .height(HIT_TARGET_MIN)
-              .justifyContent(FlexAlign.Center)
-              .alignItems(VerticalAlign.Center)
-              .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-              .onClick(() => {
-                this.setSessionCategory(c);
-              })
-            }, (c: string) => `cat-${c}`)
+            }
+            .width('100%')
+            .height(SEG_TRACK_H)
+            .backgroundColor(this.barTint('overlayRow'))
+            .animation(animBase())
+            .border({ width: STROKE_HAIRLINE, color: this.searchFocused ? this.barTint('accent') : insetHairlineOf(this.palOnce()) })
+            .borderRadius(RADIUS_CARD)
+            .alignItems(VerticalAlign.Center)
           }
-          .width('100%').height(HIT_TARGET_MIN)
-        }
-        .layoutWeight(1)
-        .height(HIT_TARGET_MIN)
-
-        // ② 渠道筛选**下拉触发器**（web `ChannelPicker.tsx:90-119` 同构）。中性治装：选中「全部」
-        //    = 凹槽面（`surface.pillSelected`）；选中具体渠道 = 中性 chip + 内凹发丝。**当前值显示在
-        //    触发器上** ⇒ 删掉 chips 行后信息不减（用户一眼看得出"正在按渠道过滤"）。
-        // 命中层 44（透明）→ 视觉层 36 chip：与分段轨道、同排「分组显示」chip **同高**。
-        Row() {
-          Row({ space: SPACE_HAIR }) {
-            Text(activeChannelLabel(this.activeChannel))
-              // ⚠️ 2026-10-12：此前 `type.micro`(10) 而**同一行的分段控件**用 `type.caption`(12)
-              // ⇒ 两个并列筛选控件的标签竟不同档（真机量测：分段文字高 47px、chip 文字高 40px）。
-              // 同排控件标签**必须同档**（Apple：工具栏上的并列控件共用一个字阶）⇒ 提 caption(12)。
-              .fontSize(typeOf('type.caption').size)
-              // ⚡ 2026-10-20 丝滑动画：渠道切换时文字颜色缓动
-              .animation(animBase())
-              .fontColor(this.activeChannel.length === 0 ? this.pal().textPrimary : this.pal().textSecondary)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            SymbolGlyph($r('sys.symbol.chevron_down'))
-              .fontSize(typeOf('type.caption').size)
-              .fontColor([colorOf(this.pal(), 'iconMuted')])
-          }
-          .height(SEG_TRACK_H)
-          .padding({ left: SPACE_XS, right: SPACE_XS })
+          .layoutWeight(1)
+          .constraintSize({ minHeight: HIT_TARGET_MIN })
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
-          // ── 控件类型自洽（2026-10-14，目标③「侧边栏对标 Apple」）────────────────────────
-          // **权威 = web**（本仓铁律：不许发明）：`web/src/components/session/ChannelPicker.tsx:93-101`
-          // 的触发器是**幽灵按钮** —— 注释原文「幽灵按钮：与面板标题行/工具条的极简风格一致
-          // （无边框、无底色，hover 才浮起）」，并记录了用户原话：「**之前做成带 border+bg 的方形
-          // 按钮**，用户 2026-09-15：「你觉得这好看？」—— 标题行里只有图标+文字，塞一个描边方块会喧宾夺主」。
-          // ⛔ 本仓此前把它做成 `surface.pillSelected` 填充（+内凹发丝）—— **正是 web 已否决的形态**，
-          //    且 `pillSelected` 是**左侧分段轨道**同族凹槽面 ⇒ 真机观感"分段控件有**第 4 段**"。
-          // ⇒ 回到 web 口径：**无底、无边框**（只保留 44 命中层与「当前值」文字；激活时用
-          //    `accentSoft` 文字表达"正在按渠道过滤"，⛔ 不新造第三种面）。
-          .backgroundColor(Color.Transparent)
-        }
-        .height(HIT_TARGET_MIN)
-        .justifyContent(FlexAlign.Center)
-        .alignItems(VerticalAlign.Center)
-        .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-        // ③ 渠道筛选**下拉**（平台菜单原语 `bindMenu`）：ArkUI **自管开合**（点锚点开/关、点外部收起）
-        //    ⇒ 页面**不自持**开合态、⛔ 不写 `onClick`（否则与 ArkUI 的锚点处理打架）。
-        //    ⚠️ 真机实测：`bindPopup` + 自持 `@State` + `onClick` toggle 与 ArkUI 的 dismiss 回调
-        //    会竞态 —— "从关到开"约 25% 漏点，不可交付；`mask: true` 又会吃掉锚点点击（4/4 打不开）。
-        .bindMenu(this.ChannelPickerMenu, {
-          placement: Placement.BottomRight,
-          enableArrow: false,
-        })
-        if (this.sessionsArchivedCount > 0 || this.sessionsArchivedFilter === 'only') {
+
           Row() {
-            Text(this.sessionsArchivedFilter === 'only'
-              ? i18nT('返回活跃')
-              : `${i18nT('归档')} ${this.sessionsArchivedCount}`)
-              .fontSize(typeOf('type.caption').size)
-              .fontColor(this.sessionsArchivedFilter === 'only'
-                ? this.pal().accentText : this.barTint('muted'))
-              .padding({ left: SPACE_XS, right: SPACE_XS })
+            Row({ space: SPACE_XXS }) {
+              if (this.searchBusy) {
+                LoadingProgress().width(SPACE_MD).height(SPACE_MD).color(this.barTint('accent'))
+              } else {
+                SymbolGlyph($r('sys.symbol.text_and_magnifyingglass'))
+                  .fontSize(ICON_SM)
+                  .fontColor([this.sessQuery.trim().length > 0 ? this.barTint('accentSoft') : this.barTint('muted')])
+                Text(i18nT('搜本会话'))
+                  .fontSize(typeOf('type.caption').size)
+                  .fontColor(this.sessQuery.trim().length > 0 ? this.barTint('accentSoft') : this.barTint('text'))
+              }
+            }
+            .height(SEG_TRACK_H)
+            .padding({ left: SPACE_XXS, right: SPACE_XXS })
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
+            .backgroundColor(Color.Transparent)
           }
           .height(HIT_TARGET_MIN)
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
           .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+          .accessibilityText(i18nT('在当前会话的消息中搜索（服务端）'))
           .onClick(() => {
-            const st: ChatStore | null = this.store;
-            if (st !== null) {
-              void st.setSessionsArchivedFilter(this.sessionsArchivedFilter === 'only' ? 'exclude' : 'only');
+            if (!this.searchBusy) {
+              this.runSearch();
             }
           })
         }
+        .width('100%')
+        .padding({ bottom: SPACE_XS })
       }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-      .padding({ bottom: SPACE_SM })
 
-      // ── 结构性发丝：工具条（标题 + 搜索 + 筛选）与内容区的分界 ──────────────────────
-      // 2026-10-14（目标③「抽屉对标 Apple」）：Apple 的侧栏/列表在工具栏与内容之间有一条发丝
-      // （`UINavigationBar` 底边 / macOS 侧栏顶部 divider）⇒ chrome 读成一个**工具条**、内容自成一区。
-      // 此前两者同底同色、边界只靠留白 ⇒ 观感是"一堆控件浮在灰面上"。⛔ 只加一条**结构性**发丝
-      // （`hairlineOf`；⛔ 不引入卡片/色块/第二层底色）。
       Divider()
         .strokeWidth(STROKE_HAIRLINE)
-        .color(hairlineOf(this.pal()))
-        .margin({ bottom: SPACE_SM })
+        .color(this.barTint('rule'))
+        .margin({ bottom: SPACE_XXS })
 
-      // ── 列表 / 空态 ────────────────────────────────────────────────────────
-      // 空态判据走 `core/indicators.ets`（与骨架/占位同族，⛔ 页面不写第二套 `if`）。
+      // ── 会话流列表 / 空态（V5 Quiet Editorial Chrono-Stream）───────────────────
       if (this.drawerEmpty() !== DRAWER_EMPTY_NONE) {
         Column({ space: SPACE_SM }) {
           SymbolGlyph($r('sys.symbol.square_grid_2x2'))
             .fontSize(typeOf('type.display').size)
-            .fontColor([colorOf(this.pal(), 'iconMuted')])
+            .fontColor([this.barTint('muted')])
           Text(drawerEmptyHint(this.drawerEmpty()))
             .fontSize(typeOf('type.subhead').size)
-            .fontColor(this.pal().textPrimary)
-            // ⛔ H3：提示文案可能含不可断长串（路径/命令）⇒ 词内断行（⛔ 必须**限定名** WordBreak.BREAK_ALL）
+            .fontColor(this.barTint('primary'))
             .wordBreak(WordBreak.BREAK_ALL)
           if (this.drawerEmpty() === DRAWER_EMPTY_NO_SESSIONS) {
             Text(i18nT('新建一个会话，开始对话'))
               .fontSize(typeOf('type.caption').size)
-              .fontColor(this.pal().textSecondary)
+              .fontColor(this.barTint('text'))
               .textAlign(TextAlign.Center)
             Row() {
               Text(i18nT('＋ 新建会话'))
                 .fontSize(typeOf('type.subhead').size)
-                .fontColor(this.pal().onAccent)
+                .fontColor(this.barTint('onAccent'))
             }
             .constraintSize({ minHeight: HIT_TARGET_MIN })
             .padding({ left: SPACE_MD, right: SPACE_MD })
             .justifyContent(FlexAlign.Center)
             .alignItems(VerticalAlign.Center)
-            .backgroundColor(this.pal().accent)
+            .backgroundColor(this.barTint('accent'))
             .borderRadius(RADIUS_PILL)
             .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
             .onClick(() => {
@@ -14461,7 +15053,7 @@ struct Index {
             Row() {
               Text(i18nT('清除筛选'))
                 .fontSize(typeOf('type.subhead').size)
-                .fontColor(this.pal().accentSoft)
+                .fontColor(this.barTint('accentText'))
             }
             .constraintSize({ minHeight: HIT_TARGET_MIN })
             .padding({ left: SPACE_MD, right: SPACE_MD })
@@ -14480,209 +15072,295 @@ struct Index {
       } else {
         List() {
           ForEach(this.drawerGroups(), (g: DrawerGroup, gIdx: number) => {
-            // 组头 = `ListItemGroup` 的 `header`（⛔ 不再是普通 `ListItem`）：只有 `header` 能配
-            // `.sticky(StickyStyle.Header)` ⇒ 组头**吸顶**（Apple 列表语义：滚动长会话列表时
-            // 「今天 / 昨天」始终可见；web 侧栏不吸顶 ⇒ 这是原生**超越**项）。构件见 `DrawerGroupHeader`。
             ListItemGroup({ header: this.DrawerGroupHeader(g, gIdx) }) {
-              // ⚠️ 组头**移出**本 builder 体（改为 `header`），故这里只剩行；缩进沿用原层级（ArkTS 不看缩进）。
-            // 仅当"末段目录名重名"时补一行完整路径（web 靠 hover tooltip，原生端没有 hover）
-            if (g.tip.length > 0) {
-              ListItem() {
-                Text(g.tip)
-                  .fontSize(typeOf('type.micro').size).fontColor(this.pal().textMuted)
-                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .width('100%').padding({ left: SPACE_LG, bottom: SPACE_HAIR })
-              }
-            }
-            if (!this.isGroupCollapsed(this.sessionCategory(), g.key)) {
-              LazyForEach(g.ds, (s: SessionItem, sIdx: number) => {
+              if (g.tip.length > 0) {
                 ListItem() {
-                  Column() {
-                    // 行体：**扁平行**（无卡片/无描边/无阴影）—— 结构靠发丝线，选中靠一档填充。
-                    // 层级：标题 = `type.body`（最重）；渠道 chip / id = `type.micro`（次级）。
-                    Column({ space: GAP_BLOCK }) {
-                      if (this.renamingId === s.chat_id) {
-                        Row({ space: SPACE_XS }) {
-                          TextInput({ text: this.renameText })
-                            .onChange((v: string) => {
-                              this.renameText = v;
-                            })
-                            .layoutWeight(1).constraintSize({ minHeight: 36 })
-                            .backgroundColor(surfaceFillOf(this.palOnce(), 'surface.overlayRow'))
-                            .fontColor(this.palOnce().textPrimary)
-                            .fontSize(typeOf('type.body').size)
-                            .borderRadius(RADIUS_PILL)
-                          Text(i18nT('保存')).fontSize(typeOf('type.subhead').size).fontColor(this.palOnce().accentSoft).padding(SPACE_XS).onClick(() => {
-                            const store: ChatStore | null = this.store;
-                            if (store !== null && s.chat_id !== undefined) {
-                              store.renameSession(s.chat_id, this.renameText);
+                  Text(g.tip)
+                    .fontSize(typeOf('type.micro').size).fontColor(this.barTint('textMuted'))
+                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%').padding({ left: SPACE_MD, bottom: SPACE_HAIR })
+                }
+              }
+              if (!this.isGroupCollapsed(this.sessionCategory(), g.key)) {
+                LazyForEach(g.ds, (row: DrawerRow) => {
+                  ListItem() {
+                    if (row.kind === 'pinned-toggle') {
+                      Row({ space: SPACE_XXS }) {
+                        Text(row.pinnedExpanded
+                          ? i18nT('收起置顶 ▴')
+                          : `展开其余 ${row.hiddenCount} 条置顶 ▾`)
+                          .fontSize(typeOf('type.caption').size)
+                          .fontColor(this.barTint('textMuted'))
+                      }
+                      .width('100%')
+                      .height(34)
+                      .padding({ left: SPACE_MD, right: SPACE_SM })
+                      .alignItems(VerticalAlign.Center)
+                      .borderRadius(RADIUS_PILL)
+                      .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                      .onClick(() => {
+                        this.pinnedExpanded = !this.pinnedExpanded;
+                      })
+                    } else if (row.session !== null) {
+                      Column() {
+                        if (this.renamingId === row.session.chat_id) {
+                          Row({ space: SPACE_XS }) {
+                            TextInput({ text: this.renameText })
+                              .onChange((v: string) => {
+                                this.renameText = v;
+                              })
+                              .layoutWeight(1).constraintSize({ minHeight: 36 })
+                              .backgroundColor(this.barTint('overlayRow'))
+                              .fontColor(this.barTint('primary'))
+                              .fontSize(typeOf('type.subhead').size)
+                              .borderRadius(RADIUS_PILL)
+                            Text(i18nT('保存'))
+                              .fontSize(typeOf('type.caption').size)
+                              .fontWeight(FontWeight.Medium)
+                              .fontColor(this.barTint('accentText'))
+                              .padding(SPACE_XS)
+                              .onClick(() => {
+                                const store: ChatStore | null = this.store;
+                                const s: SessionItem | null = row.session;
+                                if (store !== null && s !== null && s.chat_id !== undefined) {
+                                  void store.renameSession(s.chat_id, this.renameText, s.channel);
+                                }
+                                this.renamingId = '';
+                              })
+                            Text(i18nT('取消'))
+                              .fontSize(typeOf('type.caption').size)
+                              .fontColor(this.barTint('text'))
+                              .padding(SPACE_XS)
+                              .onClick(() => {
+                                this.renamingId = '';
+                              })
+                          }
+                          .width('100%')
+                          .padding({ left: SPACE_XS, right: SPACE_XS, top: 4, bottom: 4 })
+                        } else {
+                          // ── V5 Quiet Editorial 会话行（1:1 对齐 Web `SessionItem.tsx`）──
+                          // · 选中态 = 柔和低饱和色块 `overlayRowHover` + Medium 字重（无边框/无阴影/无重竖条）；
+                          // · 静息态无状态点（dotless），仅 running（转圈）/ waiting_input（琥珀点）/ error（红点）显式呈现；
+                          // · 子代理 / Fork 子会话带 `╰` 弯折连线与阶梯缩进；
+                          // · 标星金星在「置顶」分组内隐藏（避免满屏黄星噪音）；
+                          // · 单行高密度：`[连线/状态] 标题 [#turn] [★] [紧凑时间] [⋯]`。
+                          Row({ space: SPACE_XXS + 2 }) {
+                            // 子代理 / Fork 缩进 + 弯折连线 `╰`
+                            if (row.depth > 0) {
+                              Row() {
+                                Row()
+                                  .width(9)
+                                  .height(14)
+                                  .border({
+                                    width: { left: 1, bottom: 1 },
+                                    color: this.barTint('rule'),
+                                    radius: { bottomLeft: 5 },
+                                  })
+                                  .margin({ bottom: 6 })
+                              }
+                              .padding({ left: (row.depth - 1) * 14 + 4 })
+                              .alignItems(VerticalAlign.Center)
+                              if (row.isSubAgent) {
+                                SymbolGlyph($r('sys.symbol.person_2'))
+                                  .fontSize(12)
+                                  .fontColor([this.barTint('muted')])
+                              } else if (row.isForkChild) {
+                                SymbolGlyph($r('sys.symbol.split'))
+                                  .fontSize(12)
+                                  .fontColor([this.barTint('muted')])
+                              }
                             }
-                            this.renamingId = '';
-                          })
-                          Text(i18nT('取消'))
-                            .fontSize(typeOf('type.subhead').size)
-                            // ⛔ 不做无条件 `textSecondary`：本行底 = **当前会话**时 `surface.overlayRowHover`
-                            // （= `RUNG_ACTIVE` = `surfaceHi`，语义别名掩盖的落点）——porcelain 下
-                            // `textSecondary` 压它仅 **4.337 < AA 4.5**（文字 role，13）。
-                            // 修法 = **只改当前会话这一支**的 fg 到 `textPrimary`（各主题 ≥12：
-                            // 另见 `tools/tests/surface_alias.test.ts`）；⛔ 不改行底 —— 当前会话的
-                            // 填充强调必须保留（porcelain 的 RUNG_RAISED 仅 1.009 vs 画布 ≈ 不可见）。
-                            .fontColor(this.isCurrentSession(s.chat_id) ? this.pal().textPrimary : this.pal().textSecondary)
-                            .padding(SPACE_XS)
-                            .onClick(() => {
-                              this.renamingId = '';
-                            })
-                        }.width('100%')
-                      } else {
-                        // ── 单行行体（web `SessionItem.tsx:1-8` 权威：`[状态点] 标题 相对时间`）──
-                        // 移除三处"开发者噪音"：渠道 chip、裸 `chat_id`、两行排版。⛔ 它们对用户无信息量，
-                        // 却各占视线（原实现第二行恒显示 `Web` + `chat_026B326DE4C4`）。
-                        // 超越 web：行内动作收进**尾部拇指区**（星标 + ⋯），各自真实 44×44 布局盒。
-                        Row({ space: SPACE_XS }) {
-                          // 选中态左指示条（固定 3px 槽位，确保选中与未选中会话标题左缘 100% 对齐同一竖轴）
-                          Row()
-                            .width(3).height(20)
-                            .backgroundColor(this.isCurrentSession(s.chat_id)
-                              ? this.barTint('accent')
-                              : Color.Transparent)
-                            .borderRadius(1.5)
-                            .animation(animBase())
-                          // 前导**标记槽**（`MARKER_GUTTER`）：恒定占位、内容可空。
-                          // 为什么：标记此前是**条件渲染** ⇒ 「有状态的会话」标题被顶右、「无状态的」贴左，
-                          // 真机同屏量到标题左缘 **80px vs 134px（差 16vp）** ⇒ 整列参差（Apple 列表的
-                          // 行文字恒在同一条竖轴上）。槽内**居中** ⇒ 点/星/空三种情形的标题左缘完全一致。
-                          Row({ space: SPACE_HAIR }) {
-                            // 状态点（**唯一判据** = `core/sessiongroup.sessionStatusRole`，与 web
-                            // `SessionItem.tsx:57-64` 的 `STATUS_COLOR` + `:92-94` 的 `executing` 同源）：
-                            // 跑着=蓝 / 等回答=琥珀 / 失败=红；idle·未知 ⇒ 空串 ⇒ 不画（原生克制）。
-                            // ⚠️ 2026-10-13 修：原只在 `running===true` 画绿点 ⇒ `waiting_input`（该你说话了）
-                            // 与 `error` 完全不可见。
-                            if (this.sessDotRole(s).length > 0) {
-                              // 运行中 = **静态** 状态点 + 光晕（⛔ 不呼吸：唯一在飞动效 = 光球）。
+
+                            // 仅活跃/需关注会话渲染状态槽（静息行无点，标题左对齐最清爽）
+                            if (this.sessDotRole(row.session) === 'statusRunning') {
+                              LoadingProgress()
+                                .width(13).height(13)
+                                .color(this.barTint('running'))
+                            } else if (this.sessDotRole(row.session) === 'statusWaiting') {
                               Row()
-                                .width(SPACE_XS).height(SPACE_XS).borderRadius(SPACE_XS / 2)
-                                .backgroundColor(this.sessDotColor(s))
-                                .shadow({ radius: DOT_GLOW_R, color: this.sessDotColor(s), offsetX: 0, offsetY: 0 })
+                                .width(7).height(7).borderRadius(3.5)
+                                .backgroundColor(this.barTint('statusWaiting'))
+                            } else if (this.sessDotRole(row.session) === 'statusError') {
+                              Row()
+                                .width(7).height(7).borderRadius(3.5)
+                                .backgroundColor(this.barTint('statusError'))
                             }
-                            // 标星 = **非交互小标记**（Apple 旗标式；⛔ 不占 44 热区 —— 真机量测：星标盒吃
-                            // 149px（15% 行宽），把当前会话标题截成 `harmony-ui…`）。仅**已标星**才渲染
-                            // （未标星不显示空星 ⇒ 零噪音）；交互入口统一在 `⋯` 菜单的「标星/取消标星」
-                            // （对齐 web `SessionItem.tsx` 把 star 放进 context menu 的口径）。
-                            // ⚠️ 三元保留 `isStarredChat` 真判据（`star_contrast.test.ts` §1 钉"恰好 1 处"）。
-                            if (this.isStarredChat(s.chat_id)) {
-                              SymbolGlyph(this.isStarredChat(s.chat_id)
-                                ? $r('sys.symbol.star_fill') : $r('sys.symbol.star'))
+
+                            // 标题（单行，吃满剩余空间）
+                            Text(this.drawerRowLabel(row))
+                              .fontSize(row.depth > 0 ? typeOf('type.caption').size : typeOf('type.subhead').size)
+                              .fontWeight(this.isCurrentSession(row.session.chat_id) ? FontWeight.Medium : FontWeight.Regular)
+                              .fontColor(this.isCurrentSession(row.session.chat_id)
+                                ? this.barTint('primary')
+                                : (row.depth > 0 ? this.barTint('text') : this.barTint('primary')))
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .layoutWeight(1)
+
+                            // Fork `#turn` 微标
+                            if (row.isForkChild && row.session.fork_turn_id !== undefined && row.session.fork_turn_id > 0) {
+                              Text(`#${row.session.fork_turn_id}`)
+                                .fontSize(10)
+                                .fontColor(this.barTint('textMuted'))
+                                .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+                                .backgroundColor(this.barTint('chip'))
+                                .borderRadius(4)
+                            }
+
+                            // 金星标（在「置顶」分组内隐藏，避免满屏黄星）
+                            if (!row.isSubAgent && !row.inPinnedGroup
+                              && (row.session.pinned === true || this.isStarredChat(row.session.chat_id))) {
+                              SymbolGlyph($r('sys.symbol.star_fill'))
+                                .fontSize(11)
+                                .fontColor([this.barTint('accent')])
+                            }
+
+                            // 紧凑相对时间（对齐 Web V5 右侧静默时间注记）
+                            if (this.compactRelTimeOf(row.session.last_active).length > 0) {
+                              Text(this.compactRelTimeOf(row.session.last_active))
+                                .fontSize(typeOf('type.micro').size)
+                                .fontColor(this.barTint('textMuted'))
+                                .maxLines(1)
+                            }
+
+                            // 尾部操作菜单键（非子代理显示）
+                            if (!row.isSubAgent) {
+                              Text('⋯')
                                 .fontSize(typeOf('type.subhead').size)
-                                .fontColor([this.isStarredChat(s.chat_id) ? this.pal().accent : this.pal().textSecondary])
+                                .fontColor(this.isCurrentSession(row.session.chat_id)
+                                  ? this.barTint('primary') : this.barTint('textMuted'))
+                                .width(34).height(HIT_TARGET_MIN).textAlign(TextAlign.Center)
+                                .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                                .accessibilityText(i18nT('更多操作'))
+                                .onClick(() => {
+                                  const s: SessionItem | null = row.session;
+                                  if (s !== null) {
+                                    this.anim(() => {
+                                      this.sessMenuId = s.chat_id;
+                                    });
+                                    this.sessConfirmDelete = '';
+                                  }
+                                })
                             }
                           }
-                          .width(MARKER_GUTTER)
-                          .justifyContent(FlexAlign.Center)
+                          .width('100%')
+                          .constraintSize({ minHeight: row.depth > 0 ? 38 : HIT_TARGET_MIN })
+                          .padding({ left: SPACE_SM - 2, right: row.isSubAgent ? SPACE_SM : 2 })
                           .alignItems(VerticalAlign.Center)
-                          // ── 标题 + 时间：**两行**（Apple「文件」列表形态）────────────────────
-                          // ⚠️ 2026-10-12（真机量测，`dumpLayout` 实得）：单行时行宽 999px 被
-                          //    `[点槽 81][标题 509][时间 179][⋯ 149]` 切走 —— 标题只拿 **51%**
-                          //    ⇒ `手机NPU部署30B-MoE`（需 ~712px）被截成 `手机NPU部署30B-…`。
-                          //    把时间降到**第二行**：标题拿 999-81-149-8 ≈ **761px**（+50%）⇒ 15 字标题不再截断；
-                          //    两行合计 59+47 = 106px < 行高 149px(44vp) ⇒ **密度零损失**、行高仍 = Apple 单行高度。
-                          //    次级信息降行 = 原生列表惯例（Apple Files/Notes 同款），⛔ 不是"复刻 web"（web 是单行）。
-                          Column({ space: SPACE_HAIR }) {
-                            Text(this.tabLabel(s.chat_id))
-                              .fontSize(typeOf('type.body').size)
-                              // 选中态 = 填充 + **中黑**（Apple 列表选中项的字重提升；深色下仅靠
-                              // `surface.overlayRowHover` 填充区分度不足）。⛔ 不改字号/字形 ⇒ 行高不变。
-                              .fontWeight(this.isCurrentSession(s.chat_id) ? FontWeight.Medium : FontWeight.Regular)
-                              .fontColor(this.isCurrentSession(s.chat_id) ? this.palOnce().accentText : this.palOnce().textPrimary)
-                              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                              .width('100%').textAlign(TextAlign.Start)
-                            // 相对时间（web `SessionItem.tsx:332-347`；`last_active` 缺失 ⇒ 空串 ⇒ 不渲任何字符）。
-                            // ⚠️ 空串时**整行不渲染**（两行布局下渲染空串会白留一行高 ⇒ 行高参差）。
-                            if (this.relTimeOf(s.last_active).length > 0) {
-                              Text(this.relTimeOf(s.last_active))
-                                // ⚠️ 2026-10-12：`type.micro`(10) 读不动 ⇒ caption(12)（iOS 列表元信息档）。
-                                .fontSize(typeOf('type.caption').size).fontColor(this.palOnce().textMuted)
-                                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                                .width('100%').textAlign(TextAlign.Start)
-                            }
-                          }
-                          .layoutWeight(1).alignItems(HorizontalAlign.Start)
-                          // 行内次级动作折成一个 `⋯` + 菜单（标星入口已在菜单里 ⇒ 行体只剩一个动作键）。
-                          // ⛔ 前景是 **`Text`**（文字字形，⛔ 不是 `SymbolGlyph`）⇒ 地板 = AA_TEXT(4.5)，
-                          // 而 porcelain 下 `textSecondary` 压本行**当前会话**底（`surface.overlayRowHover`
-                          // = `surfaceHi`）仅 **4.337 < 4.5** ⇒ 当前会话支改 `textPrimary`（各主题 ≥12）；
-                          // 非当前会话底 = `transparent`（画布）⇒ 仍用 `textSecondary`（porcelain 5.07 ✓）。
-                          Text('⋯')
-                            .fontSize(typeOf('type.headline').size)
-                            .fontColor(this.isCurrentSession(s.chat_id) ? this.palOnce().textPrimary : this.palOnce().textSecondary)
-                            .width(HIT_TARGET_MIN).height(HIT_TARGET_MIN).textAlign(TextAlign.Center)
-                            .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-                            .accessibilityText(i18nT('更多操作'))
-                            .onClick(() => {
+                          .backgroundColor(this.isCurrentSession(row.session.chat_id)
+                            ? this.barTint('overlayRowHover')
+                            : Color.Transparent)
+                          .borderRadius(10)
+                          .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                          .gesture(LongPressGesture().onAction(() => {
+                            const s: SessionItem | null = row.session;
+                            if (s !== null && !row.isSubAgent) {
                               this.anim(() => {
                                 this.sessMenuId = s.chat_id;
                               });
                               this.sessConfirmDelete = '';
-                            })
+                            }
+                          }))
+                          .onClick(() => {
+                            const s: SessionItem | null = row.session;
+                            if (s !== null && s.chat_id !== undefined && this.renamingId.length === 0) {
+                              const ch: string = row.isSubAgent ? 'agent'
+                                : (s.channel !== undefined ? s.channel : '');
+                              this.switchSession(s.chat_id, ch);
+                            }
+                          })
                         }
-                        .width('100%').alignItems(VerticalAlign.Center)
+                      }
+                      .width('100%')
+                      .padding({ top: 1, bottom: 1 })
+                    }
+                  }
+                }, (row: DrawerRow) => row.session !== null
+                  ? `${row.key}#${row.session.label ?? ''}#${row.session.running === true ? 1 : 0}#${row.session.status ?? ''}#${row.session.pinned === true ? 1 : 0}#${this.isCurrentSession(row.session.chat_id) ? 1 : 0}`
+                  : row.key)
+              }
+            }
+          }, (g: DrawerGroup) => `${this.sessionCategory()}#${g.key}#${g.items.length}#${g.rows.length}#${this.isGroupCollapsed(this.sessionCategory(), g.key)}`)
+
+          // ── 跨会话服务端全历史搜索结果（找回尚未分页加载的任意历史会话）──────────
+          if (this.sessQuery.trim().length >= 2 && (this.sessSearchLoading || this.sessSearchHits.length > 0)) {
+            ListItem() {
+              Column({ space: 2 }) {
+                Row({ space: SPACE_XS }) {
+                  Text(i18nT('全历史匹配'))
+                    .fontSize(typeOf('type.caption').size)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.barTint('textMuted'))
+                    .layoutWeight(1)
+                  if (this.sessSearchLoading) {
+                    LoadingProgress().width(14).height(14).color(this.barTint('accent'))
+                  } else {
+                    Text(`${this.sessSearchHits.length}`)
+                      .fontSize(typeOf('type.micro').size)
+                      .fontColor(this.barTint('textMuted'))
+                  }
+                }
+                .width('100%')
+                .padding({ left: SPACE_XS, right: SPACE_XS, top: SPACE_SM, bottom: 4 })
+
+                ForEach(this.sessSearchHits, (hit: SessionSearchHit) => {
+                  Column({ space: 2 }) {
+                    Row({ space: SPACE_XS }) {
+                      Text(sessionTitle(
+                        hit.session.label !== undefined ? hit.session.label : '',
+                        hit.session.chat_id,
+                        hit.session.preview !== undefined ? hit.session.preview : '',
+                      ))
+                        .fontSize(typeOf('type.subhead').size)
+                        .fontWeight(this.isCurrentSession(hit.session.chat_id) ? FontWeight.Medium : FontWeight.Regular)
+                        .fontColor(this.barTint('primary'))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+                      if (this.compactRelTimeOf(hit.session.last_active).length > 0) {
+                        Text(this.compactRelTimeOf(hit.session.last_active))
+                          .fontSize(typeOf('type.micro').size)
+                          .fontColor(this.barTint('textMuted'))
                       }
                     }
                     .width('100%')
-                    // V5 悬浮会话卡片：去掉旧式通栏分割线，当前会话呈现抬升镜面卡 + 左侧强调指示条
-                    .padding({ left: SPACE_SM, right: SPACE_XXS, top: 3, bottom: 3 })
-                    .backgroundColor(this.isCurrentSession(s.chat_id)
-                      ? this.barTint('card')
-                      : Color.Transparent)
-                    .border({
-                      width: STROKE_HAIRLINE,
-                      color: this.isCurrentSession(s.chat_id)
-                        ? {
-                            top: this.barTint('rim'),
-                            left: this.barTint('rule'),
-                            right: this.barTint('rule'),
-                            bottom: this.barTint('rule'),
-                          }
-                        : Color.Transparent,
-                    })
-                    .shadow({
-                      radius: this.isCurrentSession(s.chat_id) ? 6 : 0,
-                      color: this.isCurrentSession(s.chat_id) ? elevationColorOf(this.pal(), ELEV_RAISED) : Color.Transparent,
-                      offsetX: 0,
-                      offsetY: this.isCurrentSession(s.chat_id) ? 1 : 0,
-                    })
-                    .borderRadius(RADIUS_CARD)
-                    .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
-                    .gesture(LongPressGesture().onAction(() => {
-                      this.anim(() => {
-                        this.sessMenuId = s.chat_id;
-                      });
-                      this.sessConfirmDelete = '';
-                    }))
-                    .onClick(() => {
-                      if (s.chat_id !== undefined && this.renamingId.length === 0) {
-                        this.switchSession(s.chat_id, s.channel !== undefined ? s.channel : '');
-                      }
-                    })
+                    if (hit.snippet !== undefined && hit.snippet.trim().length > 0) {
+                      Text(hit.snippet.trim())
+                        .fontSize(typeOf('type.micro').size)
+                        .fontColor(this.barTint('textMuted'))
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .width('100%')
+                    }
                   }
                   .width('100%')
-                  .padding({ left: SPACE_XXS, right: SPACE_XXS, top: 2, bottom: 2 })
-                }
-              }, (s: SessionItem) => `${s.chat_id}#${s.label}#${s.running}#${s.status}`)
+                  .padding({ left: SPACE_SM - 2, right: SPACE_SM - 2, top: SPACE_XS, bottom: SPACE_XS })
+                  .backgroundColor(this.isCurrentSession(hit.session.chat_id)
+                    ? this.barTint('overlayRowHover') : Color.Transparent)
+                  .borderRadius(10)
+                  .stateStyles({ pressed: { .opacity(PRESS_OPACITY) }, normal: { .opacity(1) } })
+                  .onClick(() => {
+                    this.switchSession(
+                      hit.session.chat_id,
+                      hit.session.channel !== undefined ? hit.session.channel : '',
+                    );
+                  })
+                }, (hit: SessionSearchHit) => `sh-${hit.session.channel ?? 'web'}:${hit.session.chat_id}#${hit.message_id ?? 0}`)
+              }
+              .width('100%')
             }
-            // ↑ 关闭 `if (!isGroupCollapsed…)`；↓ 关闭本组 `ListItemGroup`
-            }
-          // ⚠️ 键里**必须**带上折叠态：`ListItemGroup.header` 的参数是"调用那一刻的快照"（本仓
-          //    `@Builder` 快照陷阱）⇒ 折叠态不进键（或不经 `@State` 读取）时，chevron 旋转会**卡在初值**。
-          }, (g: DrawerGroup) => `${this.sessionCategory()}#${g.key}#${this.isGroupCollapsed(this.sessionCategory(), g.key)}`)
-          if (this.sessionsHasMore) {
+          }
+
+          // ── 分页尾项（滚动自动触发 + 手动兜底）────────────────────────────────────
+          if (this.sessionsHasMore && this.sessQuery.trim().length === 0) {
             ListItem() {
               Row({ space: SPACE_XS }) {
                 if (this.loadingMoreSessions) {
-                  LoadingProgress().width(SPACE_MD).height(SPACE_MD).color(this.barTint('accent'))
+                  LoadingProgress().width(14).height(14).color(this.barTint('accent'))
                 }
-                Text(this.loadingMoreSessions ? i18nT('加载中…') : i18nT('加载更多会话'))
+                Text(this.loadingMoreSessions ? i18nT('正在加载更多…') : i18nT('加载更多会话'))
                   .fontSize(typeOf('type.caption').size)
-                  .fontColor(this.pal().accentText)
+                  .fontColor(this.barTint('textMuted'))
               }
               .width('100%')
               .height(HIT_TARGET_MIN)
@@ -14699,11 +15377,24 @@ struct Index {
           }
         }
         .layoutWeight(1).width('100%')
-        .cachedCount(3)
+        .cachedCount(6)
         .scrollBar(BarState.Off)
-        // 组头吸顶：⛔ 只有 `ListItemGroup.header` 才吸，普通 `ListItem` 写了**静默无效**。
         .sticky(StickyStyle.Header)
-        // ⚡ P0：侧边栏滚动时也跳过 syncFrom（与主列表同源修复）
+        .onScrollIndex((_start: number, end: number) => {
+          const gs: DrawerGroup[] = this.drawerGroups();
+          if (
+            this.sessionsHasMore
+            && !this.loadingMoreSessions
+            && this.sessQuery.trim().length === 0
+            && gs.length > 0
+            && end >= gs.length - 1
+          ) {
+            const st: ChatStore | null = this.store;
+            if (st !== null) {
+              void st.loadSessionsPage(false);
+            }
+          }
+        })
         .onTouch((event: TouchEvent) => {
           if (event.type === TouchType.Down) {
             this.userTouchActive = true;

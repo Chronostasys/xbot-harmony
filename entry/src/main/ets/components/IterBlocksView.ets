@@ -46,6 +46,7 @@ import { ThinkingLine } from './ThinkingLine';
 import { ToolPill, statusColorOf } from './ToolVisual';
 import { extractDiffStats } from '../core/diffparse';
 import { extractToolFilePath, formatApplyPatchPillLabel } from '../core/filelang';
+import { formatWriteArtifactPillParam } from '../core/turnartifact';
 import { SyntheticCard } from './SyntheticCard';
 import { SystemEventCard } from './SystemEventCard';
 import { NotificationEnvelope } from '../core/notification';
@@ -917,7 +918,9 @@ export struct IterBlocksView {
   ToolPillItem(it: HistoryIteration, t: ToolProgress, ti: number, wide: boolean) {
     Stack() {
       ToolPill({
-        label: formatApplyPatchPillLabel(t.name, this.toolLabelText(t), t.args, t.summary, t.tool_hints),
+        label: t.name === 'WriteArtifact' && formatWriteArtifactPillParam(t).length > 0
+          ? `WriteArtifact ${formatWriteArtifactPillParam(t)}`
+          : formatApplyPatchPillLabel(t.name, this.toolLabelText(t), t.args, t.summary, t.tool_hints),
         toolName: t.name,
         filePath: this.toolFilePath(t),
         labelSpans: this.toolLabelSpans(t),

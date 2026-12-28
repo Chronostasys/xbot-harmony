@@ -66,5 +66,7 @@ export function probePhaseActive(phase: string | undefined | null): boolean {
     // 缺 phase：保守当"有在飞"（只会多一次判定，不会漏 stall）。
     return true;
   }
-  return phase !== 'done';
+  return phase !== 'done' && phase !== 'idle' && phase !== 'frozen'
+    && phase !== 'error' && phase !== 'failed'
+    && phase !== 'cancelled' && phase !== 'canceled';
 }

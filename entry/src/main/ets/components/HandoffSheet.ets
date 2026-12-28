@@ -340,6 +340,7 @@ export struct HandoffSheet {
         .borderRadius(RADIUS_FULL)
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
+        .accessibilityText('关闭')
         .onClick(() => {
           this.onClose();
         })

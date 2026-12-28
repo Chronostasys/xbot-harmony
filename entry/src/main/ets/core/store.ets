@@ -98,7 +98,7 @@ import { ResumeLive, ResumeMark, resumeVerdict, RESUME_GAP, RESUME_RELOAD, Resum
 import { gapIterationEvents, gapTailEvent } from './resume_fill';
 import { PromoteShellParams, PromoteShellResult, promoteSessionKey } from './toolshell';
 import { TerminalInfo } from './termproto';
-import { serverKey, toLocalSettings, KEY_ACCENT } from './settings';
+import { serverKey, toLocalSettings, KEY_ACCENT, KEY_STARRED } from './settings';
 import { setAppAccent } from './theme';
 import { FsEntry } from './composer';
 import { FsListBody, FsReadResult, FsSearchBody, FsSearchEntry, fsListBody, fsSearchBody } from './files';
@@ -132,6 +132,8 @@ import {
 } from './notify';
 import {
   AskRespondReq,
+  ArchiveBatchReq,
+  ArchiveChatReq,
   ChannelReq,
   CreateChatReq,
   CronRemoveReq,
@@ -144,6 +146,7 @@ import {
   LlmModelReq,
   MaxContextReq,
   MessageReq,
+  PinChatReq,
   QueueCancelReq,
   QueueReorderReq,
   RegionsReq,
@@ -177,6 +180,7 @@ import {
   SseEnvelope,
   SseEventType,
   ToolProgress,
+  TurnArtifactRef,
   WebPluginInfo,
   WebPluginListData,
 } from './types';
@@ -363,6 +367,8 @@ export class ChatStore {
    *   ⇒ 用户看到"输入框一直是 cancel / 思考中不消失"，直到再发一条消息或切前后台。
    */
   private pendingIdleTimer: number = -1;
+  /** busy=true 但无 live turn 时的静默自愈定时器（3.2s 后轻量探针校准，消除卡 busy）。 */
+  private busyWithoutLiveTimer: number = -1;
   /**
    * 最近一次历史加载的**失败原因**（已可读化；空 = 无错）。
    *
@@ -469,6 +475,12 @@ export class ChatStore {
   private compactionSig: string = '';
   /** 最近一次 SSE/store 事件时刻（毫秒）—— 非权威 idle 的"事件静默"闸门用。 */
   lastEventAtMs: number = 0;
+  /** 最近一次真实活动事件时刻（仅 turn_started/stream/iteration/compaction/session(busy) 刷新；不被 history_replaced/session_running 污染）。 */
+  private lastLiveEventAtMs: number = 0;
+  /** 最近一次收到任意 SSE 帧（含 heartbeat）的时刻 —— 防止 15s 正常心跳反复误触发 `silence-gap`。 */
+  private lastSseFrameAtMs: number = 0;
+  /** 静默 busy 兜底看门狗节流时刻。 */
+  private lastBusyWatchdogAt: number = 0;
   // ── 连续性（后台恢复 / SSE 重连的唯一判据底座）────────────────────────────────
   //   用户 2026-10-22：「转后台要记录当前 iter + turn id，转回来请求 live 信息对比，
   //   gap 补 hole、换 turn 重加载」+「重新连接也必须看情况触发 resync」。
@@ -476,10 +488,11 @@ export class ChatStore {
   private bgMark: ResumeMark | null = null;
   /**
    * 「帧间隔 ≥ 这个值」⇒ 判定为**恢复边沿**（被冻结/断流过），触发一次连续性对账。
-   * 取值依据：SSE 心跳 15s 一发 ⇒ 10s 保证"解锁后第一帧必命中"，又不会把正常抖动当恢复。
+   * 取值依据：服务端 SSE 心跳 15s 一发 ⇒ 必须大于 15s（取 25s = 15s 心跳 + 10s 抖动宽限），
+   * 否则健康连接上的每次 15s 心跳都会误触发 `silence-gap` 对账风暴。
    * ⛔ 这是**阈值**，不是轮询周期：没有任何定时器按这个周期醒来。
    */
-  private static readonly SSE_GAP_RESUME_MS: number = 10000;
+  private static readonly SSE_GAP_RESUME_MS: number = 25000;
   /**
    * 用户**按下取消**时正在跑的那一轮（turn-less cancel ack 的**唯一**合法归属）。
    * ⛔ 2026-10-24：归属不明时"取最早未收尾"会杀掉刚出队的新轮（排队消息静默消失）。
@@ -492,6 +505,8 @@ export class ChatStore {
   private snapCacheAt: number = 0;
   private snapCacheFor: string = '';
   private snapCacheVal: ProgressEvent | null = null;
+  /** 本次 `get_active_progress` 是否成功返回（网络失败/旧服务端为 false，绝不把失败误判为 idle）。 */
+  private snapCacheOk: boolean = false;
   /** **最近一次 busy/running 迁移的原因**（事件类型或路径名）—— 页面迁移日志用它。 */
   lastBusyCause: string = '';
   /** `busy-without-live-turn` 只读重载的冷却时间戳（30s 一次，防与重载形成抽搐）。 */
@@ -544,6 +559,8 @@ export class ChatStore {
   // ── Unified v6 Interaction State (AskCard / Artifact / ReviewComments / Lineage / Side / Memory / PlanMode) ──
   v6Asks: V6AskCard[] = [];
   v6Artifacts: V6Artifact[] = [];
+  /** 是否已完成至少一次当前会话的 `/api/artifacts` 拉取（用于已删除产物守卫）。 */
+  v6ArtifactsLoaded: boolean = false;
   v6Comments: V6ReviewComment[] = [];
   v6Branches: V6LineageBranch[] = [];
   v6SideSessions: V6LineageBranch[] = [];
@@ -816,59 +833,61 @@ export class ChatStore {
    * ⛔ 发送意图窗内 activeTurn 尚未由 turn_started 建立，这是合法的本地反馈，
    * 不能 resync（否则每次发送都会多打一次 history）。
    */
+  private clearBusyWithoutLiveTimer(): void {
+    if (this.busyWithoutLiveTimer >= 0) {
+      clearTimeout(this.busyWithoutLiveTimer);
+      this.busyWithoutLiveTimer = -1;
+    }
+  }
+
   private watchBusyWithoutLiveTurn(next: ChatState): void {
     if (!next.sessionRunning) {
-      // ⛔ 不能在这里清 `finalizedAwaitingTurnStart`：排队发送会先发 `user_sent`，
-      //   此时 `sessionRunning` 仍为 false；若清掉，紧接着 ack 的
-      //   `session_running(true)` 就被 sendIntentActive 豁免吞掉 ⇒ 永不 resync。
-      //   只在权威 `turn_started` / `session_running(false)` 时清（见 settle）。
+      this.clearBusyWithoutLiveTimer();
       return;
     }
-    // ⛔ 重置后的 15s 内豁免：这是"已知的 busy 等待 turn_started"状态，不是漏事件，
-    //   重载整段 history 纯属浪费（store-audit 4）。
     if (Date.now() - this.resetAwaitingTurnStartAt < 15000) {
       return;
     }
-    // 普通发送窗（还没有任何 turn 结束）是合法的本地即时反馈；但**上一 turn 已
-    // finalizer、用户又发/排队下一条消息**时不能豁免——截图里的「content 后思考中」
-    // 正是这个状态：sessionRunning=true + activeTurn=null + sendIntentActive=true。
-    // ⛔ 用户 2026-10-21 P0（日志实证 busy/idle 每 2s 抽搐）：这里原本
-    //   `sendIntentActive() && !finalizedAwaitingTurnStart` —— 上一回合刚 finalize 后用户
-    //   **立刻再发**一条时 `finalizedAwaitingTurnStart` 仍为 true ⇒ 豁免失效 ⇒ 看门狗在
-    //   **意图窗口内**（turn_started 还没到）就判"busy 但没有 live turn" ⇒ 权威重载 ⇒
-    //   对账把 running 关掉 ⇒ 下一帧快照又打开 ⇒ 抽搐。
-    //   正确语义：**用户刚发消息的意图窗口内，没有 live turn 是正常的**（在等 turn_started），
-    //   与上一回合是否 finalize 无关。幽灵 busy 由另一条（无意图窗口时）判据拦截。
     if (this.sendIntentActive()) {
       return;
     }
     let hasLive: boolean = false;
     if (next.activeTurn !== null) {
       const t = next.turns.get(next.activeTurn);
-      // ⛔ 只有**仍在 streaming** 的 live turn 才能解释 busy；`session_idle`/
-      //   `session_running(false)` 只停流、保留 activeTurn（为了不丢同迭代后续帧），
-      //   若这里把“live 但已停流”也算作有效 busy，turn 已结束却仍 busy 的幽灵
-      //   会再次出现（用户 2026-10-20 亲报）。
       hasLive = t !== undefined && t.phase.kind === 'live' && t.phase.data.streaming === true;
     }
-    if (!hasLive) {
-      // ⛔ 用户 2026-10-21（「busy without live turn 看起来完全是错的，这个判断是防什么的」）：
-      //   它只防"**漏收事件**"⇒ 动作必须是**只读重载**，且：
-      //   ① **绝不写状态机**（busy 只能由两种证据改变，看门狗一律不许改 —— 所以这里只能
-      //      调 `resyncAfterResume`，而后者内部的 `applyLocalIdle` 已加发送意图窗守卫、
-      //      对账轮询已完全不写状态机）；
-      //   ② **必须事件静默**才触发（`Date.now() - lastEventAtMs >= 3000`）—— 否则两次迭代
-      //      之间"没有在飞内容"会被误判（旧实现每 3 拍触发一次 ⇒ 与重载形成 2s 抽搐）；
-      //   ③ **有冷却**（30s 一次）—— 漏事件是低频故障，重载是重操作，不能成轮询。
-      const silent: boolean = Date.now() - this.lastEventAtMs >= 3000;
-      const cooled: boolean = Date.now() - this.busyWithoutLiveReloadAt >= 30000;
-      if (silent && cooled) {
-        this.busyWithoutLiveReloadAt = Date.now();
-        log('resync', `会话 busy 但没有 live turn chat=${this.currentChatId} active=${String(next.activeTurn)}`
-          + ` silent=${silent ? 1 : 0}（只读重载，不改 busy）`);
-        this.resyncAfterResume('busy-without-live-turn');
-      }
+    if (hasLive) {
+      this.clearBusyWithoutLiveTimer();
       return;
+    }
+    const silent: boolean = Date.now() - this.lastEventAtMs >= 3000;
+    const cooled: boolean = Date.now() - this.busyWithoutLiveReloadAt >= 15000;
+    if (silent && cooled) {
+      this.clearBusyWithoutLiveTimer();
+      this.busyWithoutLiveReloadAt = Date.now();
+      log('resync', `会话 busy 但没有 live turn chat=${this.currentChatId} active=${String(next.activeTurn)} ⇒ 轻量探针校准`);
+      this.probeActiveStall('busy-without-live-turn').catch(() => {});
+      return;
+    }
+    if (this.busyWithoutLiveTimer < 0) {
+      const gen: number = this.chatGen;
+      const chat: string = this.currentChatId;
+      this.busyWithoutLiveTimer = setTimeout(() => {
+        this.busyWithoutLiveTimer = -1;
+        if (this.disposed || !this.stillSame(gen, chat)) {
+          return;
+        }
+        if (!this.state.sessionRunning || this.hasLiveTurn() || this.sendIntentActive()) {
+          return;
+        }
+        if (Date.now() - this.lastEventAtMs < 3000) {
+          this.watchBusyWithoutLiveTurn(this.state);
+          return;
+        }
+        this.busyWithoutLiveReloadAt = Date.now();
+        log('resync', `静默 3s 后仍 busy 且无 live turn chat=${chat} ⇒ 轻量探针校准`);
+        this.probeActiveStall('busy-without-live-turn').catch(() => {});
+      }, 3200);
     }
   }
 
@@ -902,12 +921,30 @@ export class ChatStore {
     return false;
   }
 
+  /** 仅真实服务端活动事件才刷新 `lastLiveEventAtMs`，防止 `history_replaced`/`session_running` 污染静默判定。 */
+  private static isLiveActivityEvent(ev: DomainEvent): boolean {
+    if (ev.type === 'turn_started' || ev.type === 'stream' || ev.type === 'iteration'
+      || ev.type === 'turn_compacted' || ev.type === 'notification_injected') {
+      return true;
+    }
+    if (ev.type === 'session' && ev.busy === true) {
+      return true;
+    }
+    return false;
+  }
+
   private pushEvents(evs: readonly DomainEvent[] | null): void {
     // ⛔ 审计确证（确证-1）：主 SSE 入口是**批量** `pushEvents`（单条 `pushEvent` 只是其中一支）。
     //   此前只有单条入口刷新 `lastEventAtMs` ⇒ 三处「事件静默」闸门（探针/看门狗/迟到 idle）
     //   在事件正在流时也恒判"静默" ⇒ 会误关 busy、每 30s 重拉整段 history。
     if (evs !== null && evs.length > 0) {
       this.lastEventAtMs = Date.now();
+      for (let k = 0; k < evs.length; k++) {
+        if (ChatStore.isLiveActivityEvent(evs[k])) {
+          this.lastLiveEventAtMs = this.lastEventAtMs;
+          break;
+        }
+      }
     }
     if (evs === null) {
       return;
@@ -980,6 +1017,9 @@ export class ChatStore {
     //   ① `watchBusyWithoutLiveTurn` 的静默判据失效；② 探针的"服务端明确 idle 才收尾"
     //   在事件正流时也会生效（会误关 busy）。必须在这里（所有事件的唯一入口）刷新。
     this.lastEventAtMs = Date.now();
+    if (ChatStore.isLiveActivityEvent(ev)) {
+      this.lastLiveEventAtMs = this.lastEventAtMs;
+    }
     const prev: ChatState = this.state;
     const wasRunning: boolean = prev.sessionRunning;
     const goalSuppressed: boolean = this.pendingGoalUntilMs > Date.now();
@@ -1199,6 +1239,10 @@ export class ChatStore {
         if (cf !== undefined && cf.length > 0) {
           r.changedFiles = cf;
         }
+        const artRefs: TurnArtifactRef[] | undefined = r.turnID > 0 ? this.turnArtifactsMap.get(r.turnID) : undefined;
+        if (artRefs !== undefined && artRefs.length > 0) {
+          r.artifacts = artRefs;
+        }
         const ts: string | undefined = r.turnID > 0 ? this.turnTimestampMap.get(r.turnID) : undefined;
         if (ts !== undefined && ts.length > 0 && r.timestamp.length === 0) {
           r.timestamp = ts;
@@ -1259,6 +1303,7 @@ export class ChatStore {
     this.state = initialChatState(this.currentChatId);
     this.rowCache = new Map();
     this.turnChangedFilesMap = new Map();
+    this.turnArtifactsMap = new Map();
     this.turnTimestampMap = new Map();
     this.feedbackRatings = new Map();
     this.rows = [];
@@ -1276,13 +1321,20 @@ export class ChatStore {
   outlineTotal: number = 0;
   outlineHasMore: boolean = false;
   loadingOutline: boolean = false;
-  /** 侧边栏会话分页与归档筛选（`POST /api/sessions/list`） */
+  /** 侧边栏会话分页与筛选（唯一真源：`POST /api/sessions/list`，对齐 Web `useSessionStore.ts`） */
   sessionsHasMore: boolean = false;
   sessionsNextCursor: SessionsListCursorData | null = null;
   sessionsArchivedCount: number = 0;
   sessionsProjects: SessionProjectStat[] = [];
   sessionsArchivedFilter: string = 'exclude';
+  sessionsWorkDirFilter: string = '';
   loadingMoreSessions: boolean = false;
+  /** 已通过分页加载的深页会话：刷新第 1 页时保留，防止后台刷新清空已翻页内容（Web `deeperPagesRef`）。 */
+  private sessionsDeeperPages: SessionItem[] = [];
+  /** 侧边栏会话刷新代号（单调递增，淘汰乱序回包）。 */
+  private sessionsRefreshSeq: number = 0;
+  /** 第 1 页刷新并发去重句柄。 */
+  private sessionsPageInflight: Promise<void> | null = null;
   /**
    * `loadMore` 的**真结果**（空串 = 无错误；`LOADMORE_ERR_NOCURSOR` = 游标失效；其余 = 可读原因）。
    *
@@ -1345,6 +1397,7 @@ export class ChatStore {
   constructor(baseUrl: string) {
     this.http = new XbotHttp(baseUrl);
     this.sse = new SseClient(baseUrl);
+    this.sse.cookieProvider = (): string => this.http.cookieHeaderForStream();
     this.sse.onState = (state: string) => {
       this.connState = state;
       // 应用日志（用户要求）：连接态变化是排障第一条线索（重连风暴 / 静默死一眼可辨）。
@@ -1431,38 +1484,68 @@ export class ChatStore {
     this.onUpdate();
   }
 
-  async loadSessions(): Promise<void> {
-    if (this.demoMode) {
-      this.sessions = demoSessions();
-      this.onUpdate();
+  /** 跨 store 切换时继承侧边栏会话目录与分页/筛选态，彻底消除切换瞬间 `sessions=0` 闪空。 */
+  seedSessionCatalogFrom(prev: ChatStore | null): void {
+    if (prev === null || prev === this) {
       return;
     }
-    // 会话代数 + 身份快照：await 期间 store 可能被重开到另一个 chat（新建/池 rekey）⇒
-    // 旧会话树的 running/subagents 绝不能写进新会话（会冻结新会话在飞的 turn）。
-    const gen: number = this.chatGen;
-    const forChat: string = this.currentChatId;
-    const forChannel: string = this.channel;
-    const data: SessionTreeData = await this.fetchSessionsOnce();
-    if (gen !== this.chatGen || forChat !== this.currentChatId) {
-      return;
+    this.sessions = prev.sessions.slice();
+    this.sessionsDeeperPages = prev.sessionsDeeperPages.slice();
+    this.sessionsHasMore = prev.sessionsHasMore;
+    this.sessionsNextCursor = prev.sessionsNextCursor;
+    this.sessionsArchivedCount = prev.sessionsArchivedCount;
+    this.sessionsArchivedFilter = prev.sessionsArchivedFilter;
+    this.sessionsWorkDirFilter = prev.sessionsWorkDirFilter;
+    this.sessionsProjects = prev.sessionsProjects.slice();
+    this.sessionsFetchedAt = prev.sessionsFetchedAt;
+    if (prev.settingsFresh) {
+      const copied: Record<string, string> = {};
+      const sk: string[] = Object.keys(prev.settings);
+      for (let i = 0; i < sk.length; i++) {
+        copied[sk[i]] = prev.settings[sk[i]];
+      }
+      this.settings = copied;
+      this.settingsFresh = true;
     }
-    // sessions/chats 同为服务端返回 ⇒ 均可能为 null（曾 `sessions !== undefined && sessions.length` 崩溃）。
-    const sessionList: SessionItem[] = arrOrEmpty(data.sessions);
-    const list: SessionItem[] = sessionList.length > 0 ? sessionList : arrOrEmpty(data.chats);
-    // ⛔ 审计确证（F12）：Go nil slice → JSON `null`；旧实现把它当"没有会话" ⇒ 侧栏瞬时清空。
-    if (data.sessions === null || data.sessions === undefined) {
-      return;   // 缺字段/ null = 未携带 ⇒ 保留旧列表（与 todos 三态同纪律）
+  }
+
+  /** 侧边栏会话唯一复合键（`channel:canonicalChatId`，避免跨渠道同 id 误去重丢会话）。 */
+  private sessionItemCompositeKey(s: SessionItem): string {
+    const ch: string = s.channel !== undefined && s.channel.length > 0 ? s.channel : 'web';
+    const rawId: string = s.full_key !== undefined && s.full_key.length > 0 ? s.full_key : s.chat_id;
+    return `${ch}\u0000${canonicalChatId(ch, rawId)}`;
+  }
+
+  /** 合并并按复合键去重会话数组（保持先见顺序）。 */
+  private appendUniqueSessionItems(base: SessionItem[], extra: SessionItem[] | undefined): SessionItem[] {
+    const arr: SessionItem[] = arrOrEmpty(extra);
+    if (arr.length === 0) {
+      return base;
     }
-    this.sessions = list;
-    // 子代理 = **当前会话节点的 children**（只取活跃者）—— web `TasksPanel.tsx:36-40` 同源。
-    //  ⛔ 15h 实锤（用户「任务管理做的很差」的第二处）：旧实现取 `orphan_subagents`（孤立根），
-    //     而后端对当前会话**恒返回 `null`** ⇒ 面板「子代理」tab **结构性永远空**；
-    //     web 列的是当前会话的子代理树（后端实测 `harmony-ui-dev` 有 19 个 `type=agent` 子项）。
-    //  ⚠️ 服务端 Go 的 nil slice → JSON `null` ⇒ 一律 `arrOrEmpty`/三态取值（历史 P0 形态）。
-    //  ⚠️ 必须在 `list` 声明**之后**（否则 TS2448 块级变量先用后声明 —— 本轮编译真红过）。
-    //  ⛔ 用**规范化**解析器（`resolveSessionNode`）而非按原值精确比对：会话树实测同时给出
-    //     「幽灵行」（`chat_id='web:chat_X'`、`children=0`）与「真身行」（`chat_id='chat_X'`、
-    //     `children=19`），而本仓 `currentChatId` 是全键 ⇒ 精确比对**恰好命中幽灵** ⇒ 本 tab 恒空。
+    const out: SessionItem[] = base.slice();
+    const seen: Set<string> = new Set<string>();
+    for (let i = 0; i < out.length; i++) {
+      const k: string = this.sessionItemCompositeKey(out[i]);
+      if (k.length > 0) {
+        seen.add(k);
+      }
+    }
+    for (let i = 0; i < arr.length; i++) {
+      const item: SessionItem = arr[i];
+      if (item.chat_id === undefined || item.chat_id.length === 0) {
+        continue;
+      }
+      const k: string = this.sessionItemCompositeKey(item);
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
+  /** 按会话树刷新当前会话的子代理列表（无论来源是 `/api/sessions/list` 还是兜底 `/api/session-tree`）。 */
+  private syncSubAgentsFromSessions(list: SessionItem[], orphans?: SessionItem[]): void {
     const node: SessionItem | null = resolveSessionNode(list, this.channel, this.currentChatId);
     const actives: SessionItem[] = activeSubAgentNodes(node);
     const subs: SubAgentRow[] = [];
@@ -1470,51 +1553,43 @@ export class ChatStore {
       subs.push(subAgentRowOf(actives[i]));
     }
     this.subagents = subs;
-    // 全量（含 idle）+ 层级：面板「代理」tab 用这一份（`allSubAgentRows` 内做稳定排序）
-    // ⛔ 必须同时传 `orphan_subagents`：后端可能给出**没有父亲的子代理**（或脏数据里
-    //   某节点不在任何 children 下）⇒ 只从 `root.children` 出发会把它们整条丢掉。
-    this.subagentsAll = allSubAgentRows(node, data.orphan_subagents);
-    // 会话树的 `running` 是服务端权威忙碌标记 —— 本地 busy 只是 SSE 事件的快路径，
-    // 错过一条 idle（断线重连/切后台）就会永远显示"运行中"。每次拉到会话树都对账一次。
-    // 例外：刚发送的 3 秒内不对账（乐观 busy 先行，服务端标记 running 有一个 RTT 窗口）。
-    this.sessionsFetchedAt = Date.now();
-    // ⛔ 会话树的 `running` 是**服务端 reconcile 后的权威**忙态（对齐 web
-    //   `AgentPanel.tsx:433` `sessionRunning: currentSession?.running ?? false`）。
-    //   它经状态机 `session_running` 事件落进 `state.sessionRunning`：
-    //     · running=true  ⇒ 只更新闸门（迟到的 coarse idle 不得冻结在飞 turn）；
-    //     · running=false ⇒ 把仍在 live 的 turn 定格收尾（内容保留，绝不 wipe）。
-    //   busy 本身由 AgentPanel 三元公式**计算**（get busy），不再在此手写对账 ——
-    //   手写"对账窗口"正是「busy 残留 / 切会话几秒不对」的根源（真机 2026-10-10）。
-    //  ⛔ 与子代理同一解析器（`resolveSessionNode`）：按原值精确比对会命中幽灵行
-    //     （`running` 字段缺失 ⇒ 恒 false）⇒ 真身 `running=true` 永远丢。
-    const runNode: SessionItem | null = resolveSessionNode(list, this.channel, this.currentChatId);
-    // ⛔ 2026-10-17 P0（用户亲报「busy 会话时不时变 idle 又迅速变回 busy + 历史消息闪烁」）：
-    //    服务端 /api/session-tree 实测不回 running 字段（curl 全文 0 次）——
-    //    runNode.running === true 对 undefined 恒 false ⇒ 每次 loadSessions 都发
-    //    session_running(false) ⇒ 状态机把仍 live 的 turn 定格（行键变整行重建）⇒
-    //    下一帧 SSE delta 又翻回 busy ⇒ 双重翻转 = 闪烁。修：字段缺失 ≠ false——
-    //    只有服务端显式给出 boolean 才对账；缺失 ⇒ 跳过（SSE session(idle) 是唯一 idle 来源）。
-    // ⛔ 2026-10-17 P0（用户亲报「卡在 busy 态」）——上一版这里写的是
-    //    `typeof runNode.running === 'boolean'` 才对账（把"缺字段"当 unknown 跳过），
-    //    但**服务端 `/api/session-tree` 的 `running` 是 `omitempty`**（实测：running 行有
-    //    `running:true`，idle 行**没有该字段**）⇒ 缺字段**就是 false**（AGENTS.md 已记此契约）。
-    //    按旧写法 ⇒ idle 永远灌不回去 ⇒ 一旦某条 idle 被闸门挡掉/丢失 ⇒ **busy 永久卡住**
-    //    （截图实证：最后工具已完成，界面还挂「思考中…」+ 输入框排队）。
-    //    对齐 web：HTTP 是权威（缺字段=false），但**新鲜 busy 意图(≤15s)** 可覆盖矛盾的 HTTP
-    //    （刚发送时树数据落后一个 RTT ⇒ 否则会"刚发就变 idle"再翻回 = 闪烁）。
-    if (runNode !== null) {
-      // ⛔ 判据收敛到 `core/streammerge.runningAfterReconcile`（与状态机同源、可脱机单测）。
-      //    服务端 `running` 是 omitempty ⇒ 缺字段**就是 false**（已折好再传入）。
-      // ⛔ 用户 2026-10-21 规则（原话）：「**session tree 是整体的粗粒度状态，它根本就不能
-      //   影响单个会话的状态**，你不能让它影响，**变 busy 也不行**」。
-      //   所以这里**完全不写状态机**：会话树的 `running` 只用于侧边栏列表的视觉（`sessions[i]`），
-      //   单会话 busy 的唯一来源是本会话的 SSE 事件（turn_started / stream / iteration /
-      //   PhaseDone / session(idle)）。
-      //   历史教训：这里曾经无条件 push ⇒ 轮询快照（滞后一个 RTT、omitempty⇒false）把正在
-      //   跑的会话关成 idle，下一帧 SSE 又打开 ⇒ busy/idle 每 2s 抽搐（用户 2026-10-21 日志实证）。
-      //   `runningAfterReconcile` 仍保留给**别的**消费点（若将来需要），此处不再使用。
-      void runningAfterReconcile;
+    this.subagentsAll = allSubAgentRows(node, orphans);
+  }
+
+  /**
+   * 侧边栏会话刷新统一入口（唯一真源）：
+   * 此前 `loadSessions()` 打 `/api/session-tree`（750 条）、`loadSessionsPage(true)` 打 `/api/sessions/list`
+   * （40 条）互相覆盖同一份 `this.sessions`，造成会话时隐时现。现全部收敛到 `loadSessionsPage(true)`
+   * （与 Web `useSessionStore.ts` 单一真源完全一致：60 条/页 + 保留深页 + 404 回退 `/api/session-tree`）。
+   */
+  async loadSessions(): Promise<void> {
+    const gen: number = this.chatGen;
+    await this.loadSessionsPage(true);
+    if (gen !== this.chatGen) {
+      return;
     }
+  }
+
+  /** 旧版服务端（无 `/api/sessions/list`）兜底走 `/api/session-tree`。 */
+  private async loadSessionsLegacyTree(seq: number, gen: number, forChat: string): Promise<void> {
+    const data: SessionTreeData = await this.fetchSessionsOnce();
+    if (seq !== this.sessionsRefreshSeq) {
+      return;
+    }
+    const sessionList: SessionItem[] = arrOrEmpty(data.sessions);
+    const list: SessionItem[] = sessionList.length > 0 ? sessionList : arrOrEmpty(data.chats);
+    if (data.sessions === null || data.sessions === undefined) {
+      return;
+    }
+    this.sessions = list;
+    this.sessionsDeeperPages = [];
+    this.sessionsHasMore = false;
+    this.sessionsNextCursor = null;
+    if (gen === this.chatGen && forChat === this.currentChatId) {
+      this.syncSubAgentsFromSessions(list, data.orphan_subagents);
+    }
+    this.sessionsFetchedAt = Date.now();
+    void runningAfterReconcile;
     this.onUpdate();
   }
 
@@ -1720,13 +1795,17 @@ export class ChatStore {
     const forChat: string = this.currentChatId;
     const raw: Record<string, Object> = await this.http.postAs<Record<string, Object>>(
       '/api/settings', new EmptyReq());
-    if (gen !== this.chatGen || forChat !== this.currentChatId) {
+    // settings 是账号级（含 web:session:starred / 主题 / 语言），冷启动时在 openSession 之前发起
+    // （forChat === ''）；仅在已绑定具体会话且随后切走时才丢弃旧响应。
+    if (forChat.length > 0 && (gen !== this.chatGen || forChat !== this.currentChatId)) {
       return;
     }
     const srv: Object | undefined = raw['settings'];
     // 服务端 nil map → JSON null；只判 undefined 会把 null 交下去（toLocalSettings(null) 崩）。
     const map: Record<string, string> = isPresent(srv) ? srv as Record<string, string> : {};
     this.settings = toLocalSettings(map);
+    const starredVal: string = this.settings[KEY_STARRED] !== undefined ? this.settings[KEY_STARRED] : '';
+    log('settings', `loaded keys=${Object.keys(this.settings).length} starredLen=${starredVal.length} starred=${starredVal.slice(0, 160)}`);
     // 服务端设置里的语言是权威：启动/刷新设置时同步运行时语言（与 web `xbot-locale` 同键）。
     setLocale(normalizeLocale(this.settings['xbot-locale']));
     this.settingsFresh = true;
@@ -1767,12 +1846,18 @@ export class ChatStore {
   /** 保存若干设置项（本地键 → 服务端键后批量写；本地缓存同步更新，界面立即生效）。 */
   async saveSettings(pairs: Record<string, string>): Promise<void> {
     const srv: Record<string, string> = {};
+    const nextMap: Record<string, string> = {};
+    const curKeys: string[] = Object.keys(this.settings);
+    for (let i = 0; i < curKeys.length; i++) {
+      nextMap[curKeys[i]] = this.settings[curKeys[i]];
+    }
     const keys: string[] = Object.keys(pairs);
     for (let i = 0; i < keys.length; i++) {
       const k: string = keys[i];
       srv[serverKey(k)] = pairs[k];
-      this.settings[k] = pairs[k];
+      nextMap[k] = pairs[k];
     }
+    this.settings = nextMap;
     this.syncAppAccent();
     this.syncNotifyPrefs();
     const body: SettingsReq = new SettingsReq(srv);
@@ -1823,9 +1908,9 @@ export class ChatStore {
    * 权威契约 = 服务端 `channel/web/web_fs.go:fsReadResponse`（⛔ 不是 `/api/files/*`）。
    * 文件管理面板用；`isBinary` 为真时 `content` 无意义（面板改走图片/字节通道）。
    */
-  async readFs(path: string): Promise<FsReadResult> {
+  async readFs(path: string, silent: boolean = false): Promise<FsReadResult> {
     const body: Record<string, string> = { 'path': path };
-    return await this.http.postAs<FsReadResult>('/api/fs/read', body);
+    return await this.http.postAs<FsReadResult>('/api/fs/read', body, HTTP_READ_TIMEOUT_MS, !silent);
   }
 
   /**
@@ -2225,16 +2310,93 @@ export class ChatStore {
       //   ⇒ 身份变更只有一条路：`beginSwitch`（自增代数 + `initialChatState` + 清缓存/队列/游标）。
       this.beginSwitch('');
     }
+    // 同步从深页缓存剔除，避免刷新合并时把刚删掉的会话复活
+    const victimKey: string = `${ch}\u0000${id}`;
+    this.sessionsDeeperPages = this.sessionsDeeperPages.filter((s: SessionItem) => this.sessionItemCompositeKey(s) !== victimKey);
     // 权威列表刷新（侧栏据此移除该行；页面另有乐观移除，失败时会再拉回来）
     await this.loadSessions();
   }
 
-  async renameSession(chatId: string, label: string): Promise<void> {
+  async renameSession(chatId: string, label: string, channelHint?: string): Promise<void> {
+    const ch: string = channelHint !== undefined && channelHint !== null && channelHint.length > 0
+      ? channelHint : this.channel;
+    const id: string = canonicalChatId(ch, chatId);
     // 服务端 handleChatRename 只认 `{channel, label}`（chat_id 在路径上）——
     // 严格解码下多发 chat_id 就是 400（真机事故）
-    await this.http.post('/api/chats/' + encodeURIComponent(chatId) + '/rename',
-      new RenameReq(this.channel, label));
+    await this.http.post('/api/chats/' + encodeURIComponent(id) + '/rename',
+      new RenameReq(ch, label));
+    const key: string = `${ch}\u0000${id}`;
+    for (let i = 0; i < this.sessionsDeeperPages.length; i++) {
+      if (this.sessionItemCompositeKey(this.sessionsDeeperPages[i]) === key) {
+        this.sessionsDeeperPages[i].label = label;
+      }
+    }
     await this.loadSessions();
+  }
+
+  /** 置顶 / 取消置顶会话（`POST /api/chats/{id}/pin`，与 Web `toggleStar` 同步）。 */
+  async pinSession(chatId: string, channelHint: string, pinned: boolean): Promise<void> {
+    const ch: string = channelHint.length > 0 ? channelHint : this.channel;
+    const id: string = canonicalChatId(ch, chatId);
+    const key: string = `${ch}\u0000${id}`;
+    const patchList = (list: SessionItem[]): SessionItem[] => {
+      const next: SessionItem[] = list.slice();
+      for (let i = 0; i < next.length; i++) {
+        if (this.sessionItemCompositeKey(next[i]) === key) {
+          next[i].pinned = pinned;
+          if (!pinned) {
+            next[i].sort_order = 0;
+          }
+        }
+      }
+      return next;
+    };
+    this.sessions = patchList(this.sessions);
+    this.sessionsDeeperPages = patchList(this.sessionsDeeperPages);
+    this.onUpdate();
+    await this.http.post('/api/chats/' + encodeURIComponent(id) + '/pin', new PinChatReq(ch, pinned));
+    void this.loadSessions().catch(() => {
+      // 置顶已乐观更新，后台对账失败静默保留
+    });
+  }
+
+  /** 归档 / 取消归档会话（`POST /api/chats/{id}/archive`，对齐 Web `archiveSession`）。 */
+  async archiveSession(chatId: string, channelHint: string, archived: boolean): Promise<boolean> {
+    const ch: string = channelHint.length > 0 ? channelHint : this.channel;
+    const id: string = canonicalChatId(ch, chatId);
+    await this.http.post('/api/chats/' + encodeURIComponent(id) + '/archive', new ArchiveChatReq(ch, archived));
+    const key: string = `${ch}\u0000${id}`;
+    const removeFromCurrentView: boolean =
+      (archived && this.sessionsArchivedFilter === 'exclude')
+      || (!archived && this.sessionsArchivedFilter === 'only');
+    if (removeFromCurrentView) {
+      this.sessionsDeeperPages = this.sessionsDeeperPages.filter((s: SessionItem) => this.sessionItemCompositeKey(s) !== key);
+      this.sessions = this.sessions.filter((s: SessionItem) => this.sessionItemCompositeKey(s) !== key);
+    }
+    const delta: number = archived ? 1 : -1;
+    this.sessionsArchivedCount = Math.max(0, this.sessionsArchivedCount + delta);
+    this.onUpdate();
+    await this.loadSessions();
+    return true;
+  }
+
+  /** 批量归档闲置会话（`POST /api/sessions/archive-batch`，默认 30 天，对齐 Web `batchArchiveIdleSessions`）。 */
+  async batchArchiveIdleSessions(idleDays: number = 30): Promise<number> {
+    const res: Record<string, Object> = await this.http.postAs<Record<string, Object>>(
+      '/api/sessions/archive-batch',
+      new ArchiveBatchReq(idleDays),
+    );
+    this.sessionsDeeperPages = [];
+    this.sessionsNextCursor = null;
+    this.sessionsHasMore = false;
+    this.sessionsPageInflight = null;
+    await this.loadSessionsPage(true);
+    const n1: Object | undefined = res['archived_count'];
+    if (typeof n1 === 'number') {
+      return n1 as number;
+    }
+    const n2: Object | undefined = res['updated'];
+    return typeof n2 === 'number' ? (n2 as number) : 0;
   }
 
   /**
@@ -2280,6 +2442,13 @@ export class ChatStore {
     // **空闲的新会话**误判 running（最长 15s 显示 cancel）。
     this.intentBusyAt = 0;
     this.intentIdleAt = 0;
+    this.lastLiveEventAtMs = 0;
+    this.lastSseFrameAtMs = 0;
+    this.lastBusyWatchdogAt = 0;
+    this.snapCacheAt = 0;
+    this.snapCacheFor = '';
+    this.snapCacheVal = null;
+    this.snapCacheOk = false;
     if (!keepState) {
       this.rows = [];
       this.rowCache = new Map();
@@ -2338,6 +2507,8 @@ export class ChatStore {
     this.lastBgOutputSeq = -1;
     this.pendingGoalUntilMs = 0;
     this.answeredAskId = '';
+    this.clearBusyWithoutLiveTimer();
+    this.v6ArtifactsLoaded = false;
     // 切会话身份：settings 旧缓存「不算数」——loadSettings 完成前主题不动（防旧深值回写）。
     this.settingsFresh = false;
     this.onUpdate();
@@ -2350,6 +2521,7 @@ export class ChatStore {
     this.state = initialChatState(chatId);
     this.rowCache = new Map();
     this.turnChangedFilesMap = new Map();
+    this.turnArtifactsMap = new Map();
     this.turnTimestampMap = new Map();
     this.feedbackRatings = new Map();
     this.rows = [];
@@ -2497,6 +2669,7 @@ export class ChatStore {
     this.state = initialChatState(chatId);
     this.rowCache = new Map();
     this.turnChangedFilesMap = new Map();
+    this.turnArtifactsMap = new Map();
     this.turnTimestampMap = new Map();
     this.feedbackRatings = new Map();
     this.rows = [];
@@ -3043,10 +3216,23 @@ export class ChatStore {
     this.history = ChatStore.toChatMessages(data.messages, 0);
     this.applyHistoryMeta(data, false);
     this.pushEvent(historyToReplaced(this.history, data.active_progress));
+    // ⛔ 权威收敛：`/api/history` 的 `processing` 来自服务端纯内存 `IsProcessingByChannel`。
+    //   当服务端明确声明 `processing === false` 且 `active_progress` 无在飞态、本端不在发送意图窗
+    //   且最近 2s 无真实活动帧时，任何残留的 `sessionRunning` / 僵尸 `live` turn（如 `reqerr`/断连
+    //   漏 `text_final`）必须立刻收口并按 DB 权威退场，绝不允许在 idle 会话上永久卡 busy。
+    const ap: ProgressEvent | null | undefined = data.active_progress;
+    const apActive: boolean = isPresent(ap) && probePhaseActive(ap !== undefined && ap !== null ? ap.phase : undefined);
+    const liveSilentForHistory: boolean = Date.now() - this.lastLiveEventAtMs >= 2000;
+    if (data.processing === false && !apActive && !this.sendIntentActive() && liveSilentForHistory
+      && (this.state.sessionRunning || this.hasLiveTurn() || this.state.activeTurn !== null)) {
+      log('state', `history 权威校准：processing=false 且无在飞快照 ⇒ 收口残留 busy chat=${this.currentChatId}`);
+      this.applyLocalIdle(this.currentChatId, true);
+      // 再次喂入同一份权威历史快照，将刚停流的残留 live turn 归并进 DB committed 并清空 activeTurn
+      this.pushEvent(historyToReplaced(this.history, data.active_progress));
+    }
     // ⚠️ `active_progress` 在"没有在飞进度"的会话上是 **JSON null**（真机实测）⇒ 必须三态判空。
     // ⛔ 且这一支**不得**炸掉整次历史加载：它只是"顺带恢复在飞态"，失败必须降级为"无在飞态"，
     //    否则**正在跑的会话**（active_progress 非空）会整页白屏（2026-10-12 P0 的形态）。
-    const ap: ProgressEvent | null | undefined = data.active_progress;
     if (isPresent(ap)) {
       try {
         this.pickAskUserFromProgress(ap);
@@ -3150,99 +3336,194 @@ export class ChatStore {
     }
   }
 
-  /** 侧边栏会话 keyset 分页 + 归档筛选（`POST /api/sessions/list`，对齐 Web SessionSidebar）。 */
+  private async runSessionsPageOne(seq: number, gen: number, forChat: string): Promise<void> {
+    try {
+      const data: SessionsListData = await this.http.postAs<SessionsListData>(
+        '/api/sessions/list',
+        new SessionsListReq(60, undefined, '', this.sessionsWorkDirFilter, this.sessionsArchivedFilter),
+      );
+      if (seq !== this.sessionsRefreshSeq) {
+        return;
+      }
+      if (typeof data.archived_count === 'number') {
+        this.sessionsArchivedCount = data.archived_count;
+      }
+      if (Array.isArray(data.projects)) {
+        const cleanProjects: SessionProjectStat[] = [];
+        for (let i = 0; i < data.projects.length; i++) {
+          const p: SessionProjectStat = data.projects[i];
+          if (p.work_dir !== undefined && p.work_dir.trim().length > 0 && p.count > 0) {
+            cleanProjects.push(p);
+          }
+        }
+        this.sessionsProjects = cleanProjects;
+      }
+      if (this.sessionsDeeperPages.length === 0) {
+        this.sessionsHasMore = data.has_more === true;
+        this.sessionsNextCursor = data.next_cursor !== undefined && data.next_cursor !== null
+          ? data.next_cursor : null;
+      }
+      const liveRows: SessionItem[] = arrOrEmpty(data.active_live);
+      const pinnedRows: SessionItem[] = arrOrEmpty(data.pinned);
+      const streamRows: SessionItem[] = arrOrEmpty(data.sessions);
+      // 服务端 `data.pinned` 里的行可能因 `sort_order > 0` 进入（pinned 字段省略）⇒ 显式标 pinned=true
+      for (let i = 0; i < pinnedRows.length; i++) {
+        pinnedRows[i].pinned = true;
+      }
+      let page1: SessionItem[] = [];
+      page1 = this.appendUniqueSessionItems(page1, liveRows);
+      page1 = this.appendUniqueSessionItems(page1, pinnedRows);
+      page1 = this.appendUniqueSessionItems(page1, streamRows);
+      const merged: SessionItem[] = this.sessionsDeeperPages.length > 0
+        ? this.appendUniqueSessionItems(page1, this.sessionsDeeperPages)
+        : page1;
+      const pinSample: string[] = [];
+      for (let i = 0; i < pinnedRows.length && i < 6; i++) {
+        pinSample.push(`${pinnedRows[i].channel ?? 'web'}:${pinnedRows[i].chat_id}`);
+      }
+      log('sessions', `list live=${liveRows.length} pinned=${pinnedRows.length} stream=${streamRows.length} merged=${merged.length} hasMore=${this.sessionsHasMore ? 1 : 0} pins=[${pinSample.join(',')}]`);
+      this.sessions = merged;
+      if (gen === this.chatGen && forChat === this.currentChatId) {
+        this.syncSubAgentsFromSessions(merged, data.orphan_subagents);
+      }
+      this.sessionsFetchedAt = Date.now();
+      this.onUpdate();
+    } catch (err) {
+      if (seq !== this.sessionsRefreshSeq) {
+        return;
+      }
+      const msg: string = err instanceof Error ? err.message : String(err);
+      // 仅旧版服务端不支持 `/api/sessions/list`（404）时回退 `/api/session-tree`
+      if (msg.indexOf('404') >= 0) {
+        await this.loadSessionsLegacyTree(seq, gen, forChat);
+      } else {
+        throw err as Error;
+      }
+    } finally {
+      if (seq === this.sessionsRefreshSeq) {
+        this.sessionsPageInflight = null;
+      }
+    }
+  }
+
+  /** 侧边栏会话 keyset 分页 + 归档/项目筛选（`POST /api/sessions/list`，1:1 对齐 Web `useSessionStore.ts`）。 */
   async loadSessionsPage(reset: boolean): Promise<void> {
     if (this.demoMode) {
       this.sessions = demoSessions();
+      this.sessionsDeeperPages = [];
       this.sessionsHasMore = false;
       this.sessionsNextCursor = null;
       this.onUpdate();
       return;
     }
-    if (this.loadingMoreSessions) {
+    if (reset) {
+      if (this.sessionsPageInflight !== null) {
+        return this.sessionsPageInflight;
+      }
+      const seq: number = ++this.sessionsRefreshSeq;
+      const gen: number = this.chatGen;
+      const forChat: string = this.currentChatId;
+      const p: Promise<void> = this.runSessionsPageOne(seq, gen, forChat);
+      this.sessionsPageInflight = p;
+      return p;
+    }
+
+    // loadMore（下一页）
+    if (this.loadingMoreSessions || !this.sessionsHasMore || this.sessionsNextCursor === null) {
       return;
     }
-    if (!reset && (!this.sessionsHasMore || this.sessionsNextCursor === null)) {
-      return;
-    }
+    const seq: number = this.sessionsRefreshSeq;
+    const prevCursor: SessionsListCursorData = this.sessionsNextCursor;
     this.loadingMoreSessions = true;
     this.onUpdate();
     try {
-      const cur: SessionsListCursorReq | undefined = !reset && this.sessionsNextCursor !== null
-        ? new SessionsListCursorReq(
-          this.sessionsNextCursor.last_active_ns,
-          this.sessionsNextCursor.chat_id,
-          this.sessionsNextCursor.channel,
-        )
-        : undefined;
+      const cur: SessionsListCursorReq = new SessionsListCursorReq(
+        prevCursor.last_active_ns,
+        prevCursor.chat_id,
+        prevCursor.channel,
+      );
       const data: SessionsListData = await this.http.postAs<SessionsListData>(
         '/api/sessions/list',
-        new SessionsListReq(40, cur, '', '', this.sessionsArchivedFilter),
+        new SessionsListReq(60, cur, '', this.sessionsWorkDirFilter, this.sessionsArchivedFilter),
       );
-      const merged: SessionItem[] = reset ? [] : this.sessions.slice();
-      const seen: Set<string> = new Set<string>();
-      for (let i = 0; i < merged.length; i++) {
-        const cid: string = merged[i].chat_id !== undefined ? merged[i].chat_id as string : '';
-        if (cid.length > 0) { seen.add(cid); }
+      if (seq !== this.sessionsRefreshSeq) {
+        return;
       }
-      const appendUnique = (items: SessionItem[] | undefined): void => {
-        const arr: SessionItem[] = arrOrEmpty(items);
-        for (let i = 0; i < arr.length; i++) {
-          const cid: string = arr[i].chat_id !== undefined ? arr[i].chat_id as string : '';
-          if (cid.length > 0 && !seen.has(cid)) {
-            seen.add(cid);
-            merged.push(arr[i]);
-          }
-        }
-      };
-      if (reset) {
-        appendUnique(data.active_live);
-        appendUnique(data.pinned);
+      const nextCursor: SessionsListCursorData | null = data.next_cursor !== undefined && data.next_cursor !== null
+        ? data.next_cursor : null;
+      if (
+        nextCursor !== null
+        && nextCursor.last_active_ns === prevCursor.last_active_ns
+        && nextCursor.chat_id === prevCursor.chat_id
+        && (nextCursor.channel ?? '') === (prevCursor.channel ?? '')
+      ) {
+        this.sessionsHasMore = false;
+        this.onUpdate();
+        return;
       }
-      appendUnique(data.sessions);
-      this.sessions = merged;
-      this.sessionsHasMore = data.has_more === true;
-      this.sessionsNextCursor = data.next_cursor !== undefined && data.next_cursor !== null ? data.next_cursor : null;
-      if (typeof data.archived_count === 'number') {
-        this.sessionsArchivedCount = data.archived_count;
-      }
-      if (Array.isArray(data.projects)) {
-        this.sessionsProjects = data.projects;
-      }
+      this.sessionsNextCursor = nextCursor;
+      this.sessionsHasMore = data.has_more === true && nextCursor !== null;
+      let incoming: SessionItem[] = [];
+      incoming = this.appendUniqueSessionItems(incoming, data.active_live);
+      incoming = this.appendUniqueSessionItems(incoming, data.pinned);
+      incoming = this.appendUniqueSessionItems(incoming, data.sessions);
+      this.sessionsDeeperPages = this.appendUniqueSessionItems(this.sessionsDeeperPages, incoming);
+      this.sessions = this.appendUniqueSessionItems(this.sessions, incoming);
       this.sessionsFetchedAt = Date.now();
       this.onUpdate();
-    } catch {
-      if (reset) {
-        // 兼容旧版服务端（未暴露 /api/sessions/list）时回退 /api/session-tree
-        await this.loadSessions();
-      }
     } finally {
       this.loadingMoreSessions = false;
       this.onUpdate();
     }
   }
 
-  /** 切换侧边栏归档筛选（`'exclude'` | `'only'` | `'all'`）并重拉首页。 */
+  /** 切换侧边栏归档筛选（`'exclude'` | `'only'`）并重拉首页（对齐 Web `setArchivedView`）。 */
   async setSessionsArchivedFilter(mode: string): Promise<void> {
     const next: string = mode === 'only' || mode === 'all' ? mode : 'exclude';
     if (this.sessionsArchivedFilter === next) {
       return;
     }
     this.sessionsArchivedFilter = next;
+    this.sessionsDeeperPages = [];
     this.sessionsNextCursor = null;
     this.sessionsHasMore = false;
+    this.sessionsPageInflight = null;
+    this.onUpdate();
     await this.loadSessionsPage(true);
   }
 
-  /** 跨会话全历史搜索（`POST /api/sessions/search`）。 */
-  async searchAllSessions(query: string, deep: boolean = false): Promise<SessionSearchHit[]> {
+  /** 切换侧边栏项目目录筛选（空串 = 全部项目；对齐 Web `setWorkDirFilter`）。 */
+  async setSessionsWorkDirFilter(dir: string): Promise<void> {
+    const next: string = dir.trim();
+    if (this.sessionsWorkDirFilter === next) {
+      return;
+    }
+    this.sessionsWorkDirFilter = next;
+    this.sessionsDeeperPages = [];
+    this.sessionsNextCursor = null;
+    this.sessionsHasMore = false;
+    this.sessionsPageInflight = null;
+    this.onUpdate();
+    await this.loadSessionsPage(true);
+  }
+
+  /** 跨会话全历史搜索（`POST /api/sessions/search`，对齐 Web `SessionSearchBox`）。 */
+  async searchAllSessions(query: string, deep: boolean = false, channel: string = ''): Promise<SessionSearchHit[]> {
     const q: string = query.trim();
     if (q.length === 0 || this.demoMode) {
       return [];
     }
     const data: SessionsSearchData = await this.http.postAs<SessionsSearchData>(
       '/api/sessions/search',
-      new SessionsSearchReq(q, 20, deep, '', this.sessionsArchivedFilter !== 'exclude'),
+      new SessionsSearchReq(
+        q,
+        24,
+        deep,
+        channel,
+        this.sessionsArchivedFilter !== 'exclude',
+        this.sessionsWorkDirFilter,
+        this.sessionsArchivedFilter === 'only',
+      ),
     );
     return arrOrEmpty(data.hits);
   }
@@ -4103,6 +4384,7 @@ export class ChatStore {
 
   /** 按 turnID 缓存折叠历史下发的轻量 `changed_files` 摘要与时间戳（切会话复位）。 */
   private turnChangedFilesMap: Map<number, ChangedFileStat[]> = new Map<number, ChangedFileStat[]>();
+  private turnArtifactsMap: Map<number, TurnArtifactRef[]> = new Map<number, TurnArtifactRef[]>();
   private turnTimestampMap: Map<number, string> = new Map<number, string>();
   /** 当前会话每条助手消息的点赞/点踩评分（1 / -1 / 0），与 `/api/feedback` 同步。 */
   feedbackRatings: Map<string, number> = new Map<string, number>();
@@ -4119,6 +4401,9 @@ export class ChatStore {
       }
       if (m.changed_files !== undefined && m.changed_files !== null && m.changed_files.length > 0) {
         this.turnChangedFilesMap.set(tid, m.changed_files);
+      }
+      if (m.artifacts !== undefined && m.artifacts !== null && m.artifacts.length > 0) {
+        this.turnArtifactsMap.set(tid, m.artifacts);
       }
       if (m.timestamp !== undefined && m.timestamp !== null && m.timestamp.length > 0) {
         this.turnTimestampMap.set(tid, m.timestamp);
@@ -4214,29 +4499,30 @@ export class ChatStore {
       if (turnID > 0) {
         q = `${q}&turn_id=${turnID}`;
       }
-      res = await this.http.getAs<TurnFileContext>(q);
+      res = await this.http.getAs<TurnFileContext>(q, false);
     } catch {
       res = { available: false };
     }
-    // 若 /api/turn-diff 未返回完整文件 after（例如远程 runner / 非 shadow.git 工作区），
-    // 回退调用 /api/fs/read 取当前文件内容，确保 Review 面板的上下「加载更多行」按钮始终可用。
-    if (res.binary !== true && (res.after === undefined || res.after.length === 0)) {
+    // 若 /api/turn-diff 未返回完整文件 after，或被 256KiB 截断（res.truncated === true），
+    // 静默回退调用 /api/fs/read（上限 2MB，silent=true 不弹 404 错误窗），确保 Review「加载更多行」可用。
+    if (res.binary !== true && (res.after === undefined || res.after.length === 0 || res.truncated === true)) {
       try {
         let candidate: string = filePath;
         if (!candidate.startsWith('/') && this.cwd.length > 0) {
           const base: string = this.cwd.endsWith('/') ? this.cwd.slice(0, this.cwd.length - 1) : this.cwd;
           candidate = `${base}/${candidate}`;
         }
-        const fsRes: FsReadResult = await this.readFs(candidate);
+        const fsRes: FsReadResult = await this.readFs(candidate, true);
         if (!fsRes.isBinary && fsRes.content !== undefined && fsRes.content.length > 0) {
           res.after = fsRes.content;
           res.available = true;
+          res.truncated = false;
           if (res.source === undefined || res.source.length === 0) {
             res.source = 'fs_read';
           }
         }
       } catch {
-        // 文件可能已被删除或无权读取，保留已有 diff
+        // 文件可能已被删除、移动或不在本地工作区，静默保留已有 diff，绝不弹 404 报错窗
       }
     }
     return res;
@@ -4311,6 +4597,7 @@ export class ChatStore {
       const q: string = `/api/artifacts?channel=${encodeURIComponent(this.channel)}&chat_id=${encodeURIComponent(this.wireChatId())}`;
       const env: V6ArtifactListEnvelopeWire = await this.http.getAs<V6ArtifactListEnvelopeWire>(q, false);
       this.v6Artifacts = parseArtifactListEnvelope(env);
+      this.v6ArtifactsLoaded = true;
       this.onUpdate();
       return this.v6Artifacts;
     } catch {
@@ -4347,6 +4634,18 @@ export class ChatStore {
     }
   }
 
+  /** 按 ID + 指定版本拉取文本正文（供 ArtifactReaderSheet 展示 Diff v(N-1)→vN）。 */
+  async fetchV6ArtifactVersionText(artifactId: string, version: number): Promise<string> {
+    try {
+      const q: string = version > 0
+        ? `/api/artifacts/${encodeURIComponent(artifactId)}/content?version=${version}`
+        : `/api/artifacts/${encodeURIComponent(artifactId)}/content`;
+      return await this.http.getRaw(q, false);
+    } catch {
+      return '';
+    }
+  }
+
   /** 批准产物并通知 Agent 继续执行（`POST /api/artifacts/{id}/proceed`）。 */
   async proceedV6Artifact(artifactId: string): Promise<void> {
     await this.http.post(`/api/artifacts/${encodeURIComponent(artifactId)}/proceed`, new EmptyBody());
@@ -4377,15 +4676,41 @@ export class ChatStore {
     lineStart: number,
     lineEnd: number,
     body: string,
+    targetVersion: number = 0,
   ): Promise<void> {
     if (this.currentChatId.length === 0 || body.trim().length === 0) {
       return;
     }
     await this.http.post(
       '/api/review-comments',
-      new V6CreateCommentRequest(this.channel, this.wireChatId(), targetType, targetId, filePath, lineStart, lineEnd, body),
+      new V6CreateCommentRequest(
+        this.channel,
+        this.wireChatId(),
+        targetType,
+        targetId,
+        filePath,
+        lineStart,
+        lineEnd,
+        body,
+        targetVersion,
+      ),
     );
     await this.fetchV6ReviewComments();
+    if (targetType === 'artifact') {
+      this.fetchV6Artifacts().catch(() => {});
+    }
+  }
+
+  /** 删除一条批注草稿（`DELETE /api/review-comments/{id}`）。 */
+  async deleteV6ReviewComment(commentId: string, targetType: string = 'artifact'): Promise<void> {
+    if (commentId.length === 0) {
+      return;
+    }
+    await this.http.del(`/api/review-comments/${encodeURIComponent(commentId)}`);
+    await this.fetchV6ReviewComments();
+    if (targetType === 'artifact') {
+      this.fetchV6Artifacts().catch(() => {});
+    }
   }
 
   /** 批量提交批注给 Agent（`POST /api/review-comments/submit`）。 */
@@ -4398,6 +4723,9 @@ export class ChatStore {
       new V6SubmitCommentsRequest(this.channel, this.wireChatId(), targetType, targetId),
     );
     await this.fetchV6ReviewComments();
+    if (targetType === 'artifact') {
+      this.fetchV6Artifacts().catch(() => {});
+    }
   }
 
   /** 拉取 Rewind 分支树与旁白会话谱系（`POST /api/chats/lineage`）。 */
@@ -4546,7 +4874,7 @@ export class ChatStore {
     }
   }
 
-  /** 共享的 `get_active_progress` 快照（1s TTL + 按会话缓存；失败也缓存，避免风暴）。 */
+  /** 共享的 `get_active_progress` 快照（1s TTL + 按会话缓存；记录成功/失败，避免把网络失败误判为 idle）。 */
   private async activeSnapshotCached(): Promise<ProgressEvent | null> {
     const key: string = this.wireChatId();
     const now: number = Date.now();
@@ -4554,15 +4882,19 @@ export class ChatStore {
       return this.snapCacheVal;
     }
     let snap: ProgressEvent | null = null;
+    let ok: boolean = false;
     try {
       snap = await rpc<ProgressEvent | null>(this.http, RPC_GET_ACTIVE_PROGRESS,
         new ActiveProgressReq(this.channel, key), false);
+      ok = true;
     } catch (e) {
-      snap = null;   // 旧服务端/弱网：当作"无快照"（判据会保守 NONE）
+      snap = null;   // 旧服务端/弱网：当作"无快照"（判据会保守 NONE，且 snapCacheOk=false 绝不强制 idle）
+      ok = false;
     }
     this.snapCacheFor = key;
     this.snapCacheAt = now;
     this.snapCacheVal = snap;
+    this.snapCacheOk = ok;
     return snap;
   }
 
@@ -4672,6 +5004,12 @@ export class ChatStore {
         return;
       }
     }
+    const resumeSilent: boolean = Date.now() - this.lastLiveEventAtMs >= 3000;
+    if (this.snapCacheOk && !hasActive && !this.sendIntentActive() && resumeSilent
+      && (this.state.sessionRunning || this.hasLiveTurn())) {
+      log('resume', `连续性校准：服务端已无在飞 ⇒ 收口残留 busy chat=${this.currentChatId}`);
+      this.applyLocalIdle(this.currentChatId, true);
+    }
     // 会话树仍然对账（running / 子代理 / 列表）——轻量，且与历史无关
     this.loadSessions().catch(() => {
       // 对账失败不影响连续性本身
@@ -4738,6 +5076,9 @@ export class ChatStore {
     if (gen !== this.chatGen || forChat !== this.currentChatId) {
       return;
     }
+    if (!this.snapCacheOk) {
+      return;
+    }
     // ⛔ 审计发现：`resync_required` 是服务端**唯一**的"你必须重载"信号
     //   （增量 gap 超上限时返回空 iteration_history + 本标记，见 `agent/active_progress_json.go`）。
     //   客户端此前**完全没读**该字段 ⇒ 那段历史永远缺失。这里优先处理。
@@ -4759,24 +5100,20 @@ export class ChatStore {
         localIter = t.phase.data.iter;
       }
     }
-    // ⛔ 审计确证（2026-10-21，state-audit-9）：删掉"会话树对账写状态"后，一旦**唯一那条
-    //   `session(idle)` 事件丢失**（SSE 抖动/切换），busy 就只能靠"用户再发一条消息"才关得掉。
-    //   这不是"对账兜底"，而是**用户规则 (b)：后端明确告诉你 idle** —— `get_active_progress`
-    //   是**本会话**的权威快照（不是会话树的粗粒度全局态）。判据三重收紧：
-    //     ① 服务端明确"无在飞"（phase=done / 空快照）；
-    //     ② 本地以为在跑；
-    //     ③ **事件流已静默 ≥3s**（有新鲜事件说明只是快照滞后，绝不能据此关 busy）。
-    const silentNow: boolean = Date.now() - this.lastEventAtMs >= 3000;
+    // ⛔ 权威 idle 判据（`get_active_progress` 成功返回且无在飞态 + 真实活动流已静默 ≥3s）：
+    //   服务端在任意工具执行期间 `lastProgressSnapshot` 恒在内存且 `phase="tool_exec"`，
+    //   只有 `Run()` 完全结束后才返回 `null` 或 `phase="done"`。
+    //   此前按 `activeTools.length === 0` 降级为非权威导致 `reqerr`/异常残留工具时永久被 `hasLiveTurn()` 拒死；
+    //   且旧代码用 `lastEventAtMs` 会被 `history_replaced` 不断重置。现统一以 `lastLiveEventAtMs` + 权威收尾，
+    //   若本地仍挂着未提交的 `activeTurn`/`shadow.live`，同时拉一次权威历史对齐 DB 终态。
+    const silentNow: boolean = Date.now() - this.lastLiveEventAtMs >= 3000;
     if (!hasActive && this.busy && silentNow) {
-      log('state', `探针：服务端明确 idle（${reason}）⇒ 收尾 busy（事件静默已满 3s）`);
-      // ⛔ 审计确证（C4）：`authoritative=true` 会**绕过** live-turn 闸 ⇒ 长工具执行期（没有新帧）
-      //   一次"快照缺失"就把 busy 关掉，下一帧又拉回（抽搐）。
-      // ⛔ 审计确证（state-gate-8-9）：但走**非权威**路径时它又被 `hasLiveTurn()` 恒拒（本会话
-      //   有 live 且 streaming）⇒ **漏掉 true idle 后永久「思考中」**，探针打枪也无用。
-      //   ⇒ 判据收敛成一条可验证的条件：**本地没有在飞工具**（`activeTools` 为空）时，服务端
-      //   "明确无在飞 + 静默 ≥3s"就是权威收尾证据；有在飞工具时仍走非权威路径（保护长工具）。
-      const probeAuth: boolean = this.liveProgress().activeTools.length === 0;
-      this.applyLocalIdle(this.currentChatId, probeAuth, serverTurn);
+      const hadStaleLive: boolean = this.state.activeTurn !== null || this.shadow.live !== null;
+      log('state', `探针：服务端明确 idle（${reason}）⇒ 权威收尾 busy（活动流静默已满 3s, staleLive=${hadStaleLive ? 1 : 0}）`);
+      this.applyLocalIdle(this.currentChatId, true, serverTurn);
+      if (hadStaleLive) {
+        this.resyncAfterResume(`probe-${reason}`, true);
+      }
       return;
     }
     const verdict: string = liveProbeVerdict(this.busy, localTurn, localIter,
@@ -5400,6 +5737,7 @@ export class ChatStore {
       clearTimeout(this.pendingIdleTimer);
       this.pendingIdleTimer = -1;
     }
+    this.clearBusyWithoutLiveTimer();
     try {
       this.sse.close();
     } catch (e) {
@@ -5498,6 +5836,18 @@ export class ChatStore {
         if (this.disposed) {
           return;   // 在飞期间被 dispose ⇒ 不再复活轮询链（F6）
         }
+        // ⛔ 独立驱动 SSE 看门狗（即使系统 Freeze 丢掉 SSE 内部定时器，轮询链仍能救活）
+        this.sse.probeNow(Date.now());
+        // ⛔ 静默 busy 兜底看门狗：本地以为 busy 且真实活动流已静默 ≥10s 时，
+        //   打一枪 O(1) 轻量 `get_active_progress` 探针确认服务端真实状态，
+        //   彻底根除 SSE 丢尾帧 / `reqerr` / 僵尸 live turn 导致永久卡 busy。
+        const wdNow: number = Date.now();
+        if (this.busy && !this.sendIntentActive()
+          && wdNow - this.lastLiveEventAtMs >= 10000
+          && wdNow - this.lastBusyWatchdogAt >= 10000) {
+          this.lastBusyWatchdogAt = wdNow;
+          this.probeActiveStall('busy-watchdog').catch(() => {});
+        }
         this.scheduleSessionPoll();
       });
     }, this.sessionPollDelayMs());
@@ -5551,8 +5901,10 @@ export class ChatStore {
     //   第一帧即命中）⇒ **这一次事件就是恢复边沿**，立刻对账一次；无事时零唤醒、零定时器。
     //   ⛔ 天然限频：判定后本帧会刷新 `lastEventAtMs`（下方统一入口），下次触发必须再隔一个长静默。
     const gapNow: number = Date.now();
-    if (this.lastEventAtMs > 0 && gapNow - this.lastEventAtMs >= ChatStore.SSE_GAP_RESUME_MS) {
-      log('resume', `帧间隔 ${gapNow - this.lastEventAtMs}ms ≥ ${ChatStore.SSE_GAP_RESUME_MS}ms ⇒ 视为恢复边沿，对账`);
+    const prevSseAt: number = this.lastSseFrameAtMs;
+    this.lastSseFrameAtMs = gapNow;
+    if (prevSseAt > 0 && gapNow - prevSseAt >= ChatStore.SSE_GAP_RESUME_MS) {
+      log('resume', `帧间隔 ${gapNow - prevSseAt}ms ≥ ${ChatStore.SSE_GAP_RESUME_MS}ms ⇒ 视为恢复边沿，对账`);
       this.resumeContinuity('silence-gap').catch(() => {
         // 失败静默：下一帧仍会按同一判据重试（长静默窗口已重置）
       });
@@ -5755,14 +6107,13 @@ export class ChatStore {
           // 重载失败不影响主链路；下一次事件/切会话会再兜底
         });
       } else if (isIdleAction(action)) {
-        // ⛔ 判据**必须**走 `core/streammerge.isIdleAction`（同一纯函数）：此前这里内联
-        //    `action === 'idle' || action === 'agent-idle'` ⇒ 那个导出函数**生产 0 消费**
-        //    （"死消费"形态：判据与状态机不同源，改一处另一处不跟）。语义逐字不变。
-        // ★ 本地**立即**置 idle（web `useSessionStore` 内存内 `setStatus('idle')` —— 不刷 REST）。
-        //   服务端 `session(idle)` 是权威"本会话已停"信号（归属已由 `normalizeEvent` 的
-        //   `extractEventChatID` 按 chat 过滤）⇒ 立即清权威闸门 + 会话树 running；下面的
-        //   REST 对账仍照跑（拉权威 todos/用量/running，覆盖本地乐观值的漂移）。
-        this.applyLocalIdle(this.currentChatId);
+        // 服务端 `session(idle)` 已在入口按 chat_id 过滤归属本会话；
+        // 若本地已无在飞流（如 text_final 刚提交），立刻权威收口 busy，绝不因 2s 静默窗拖延后被丢弃。
+        const authIdle: boolean = !this.hasLiveTurn();
+        this.applyLocalIdle(this.currentChatId, authIdle);
+        this.fetchV6Artifacts().catch(() => {
+          // 补齐本轮新发布的产物状态
+        });
         this.loadStatus().catch(() => {
           // 状态非关键路径
         });

@@ -8,13 +8,32 @@
  * 纯函数 ⇒ 可脱机单测（`tools/tests/stars.test.ts`）。
  */
 
-/** 解析存储串 ⇒ id 列表（去空白、去空项、**保序去重**）。 */
+/** 解析存储串 ⇒ id 列表（同时兼容 Web JSON 数组 `["web:web-4",...]` 与旧版逗号分隔 `a,b,c`；去空白、去空项、保序去重）。 */
 export function parseStarred(v: string | undefined): string[] {
   if (v === undefined) { return []; }
-  const parts: string[] = v.split(',');
+  const trimmed: string = v.trim();
+  if (trimmed.length === 0) { return []; }
+  let rawParts: string[] = [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed: Object = JSON.parse(trimmed) as Object;
+      if (Array.isArray(parsed)) {
+        const arr: Object[] = parsed as Object[];
+        for (let i = 0; i < arr.length; i++) {
+          if (typeof arr[i] === 'string') {
+            rawParts.push(arr[i] as string);
+          }
+        }
+      }
+    } catch {
+      rawParts = trimmed.split(',');
+    }
+  } else {
+    rawParts = trimmed.split(',');
+  }
   const out: string[] = [];
-  for (let i = 0; i < parts.length; i++) {
-    const id: string = parts[i].trim();
+  for (let i = 0; i < rawParts.length; i++) {
+    const id: string = rawParts[i].trim();
     if (id.length === 0) { continue; }
     let dup: boolean = false;
     for (let j = 0; j < out.length; j++) {
@@ -25,15 +44,25 @@ export function parseStarred(v: string | undefined): string[] {
   return out;
 }
 
-/** 序列化 ⇒ 存储串。 */
+/** 序列化 ⇒ 存储串（兼容旧单测）。 */
 export function serializeStarred(ids: string[]): string {
   return ids.join(',');
 }
 
-/** 是否已星标。 */
+/** Web 兼容序列化 ⇒ JSON 数组串（`web:session:starred` 与 Web `useSessionStore.ts:249` 同格式）。 */
+export function serializeStarredJson(ids: string[]): string {
+  return JSON.stringify(ids);
+}
+
+/** 是否已星标（支持精确匹配 `chatId`、`channel:chatId` 以及剥去渠道前缀后的裸 id 匹配）。 */
 export function isStarred(ids: string[], chatId: string): boolean {
   for (let i = 0; i < ids.length; i++) {
-    if (ids[i] === chatId) { return true; }
+    const entry: string = ids[i];
+    if (entry === chatId) { return true; }
+    const colon: number = entry.indexOf(':');
+    if (colon > 0 && entry.substring(colon + 1) === chatId) {
+      return true;
+    }
   }
   return false;
 }

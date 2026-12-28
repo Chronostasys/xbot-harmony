@@ -67,5 +67,46 @@ eq('⑤ 会话级字段不被历史覆盖（todos）', s.sess.todos.length, 1);
 eq('⑤ 会话级字段不被历史覆盖（goal）', s.sess.goal.kind, 'value');
 eq('⑤ live 不被历史清掉', s.live === null ? null : s.live.iteration, 3);
 
+// ⑥ catchup / 历史重载必须退役已落库的 user_echo（requestID=null）与已落库乐观行，防止底部残留错序用户气泡
+{
+  const proceedText = 'Approved artifact **Isotope Center 设计稿 v0.2** (`isotope-redesign-v0.2.html`, v1) — please proceed.';
+  const withPendingEcho: State = {
+    ...emptyState('web-4', 1, 10),
+    local: {
+      pending: [
+        {
+          id: 'echo-1',
+          content: proceedText,
+          timestamp: '2026-12-23T03:29:00Z',
+          isNotification: false,
+          queued: false,
+          sending: false,
+          requestID: null,
+        },
+        {
+          id: 'unsent-2',
+          content: '全新尚未落库的消息',
+          timestamp: '2026-12-23T03:30:00Z',
+          isNotification: false,
+          queued: false,
+          sending: true,
+          requestID: 'req-99',
+        },
+      ],
+    },
+  };
+  const catchupMsgs: readonly WireHistoryMessage[] = [
+    { id: 'u10', role: 'user', content: proceedText, turnID: 10, dbID: 100 },
+    {
+      id: 'a10', role: 'assistant', content: 'PR #35 仍 stacked 在 #34 之上。', turnID: 10, dbID: 101,
+      iterations: [{ iteration: 1, content: 'PR #35 仍 stacked 在 #34 之上。' }],
+    },
+  ];
+  const hydrated = hydrate(withPendingEcho, catchupMsgs, 50, null);
+  eq('⑥ catchup 后已落库的 user_echo 必须从 local.pending 退役', hydrated.local.pending.map((u) => u.id), ['unsent-2']);
+  eq('⑥ turn 10 正确绑定 user 行', hydrated.turns.get(10)?.user?.content, proceedText);
+  eq('⑥ turn 10 正确绑定 assistant 终稿', hydrated.turns.get(10)?.final?.content, 'PR #35 仍 stacked 在 #34 之上。');
+}
+
 console.log(`\nmodel_hydrate: ${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

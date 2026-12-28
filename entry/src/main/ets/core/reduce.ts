@@ -1671,16 +1671,24 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
         // ⇒ 唯一载体丢失 ⇒ 最后迭代内容永久缺失，只有下一次完整 fetch（F5）才补回。
         //
         // 修复：把 incoming progressHistory **增量并入**已 committed 的 payload
-        // （同号以权威覆盖、append-only）；无实际变化时仍返回原 state（幂等、零渲染）。
+        // （同号以权威覆盖、append-only）；同时若当前没有更新的 activeTurn 占位且
+        // sessionRunning 仍残留 true，一并收口为 false（防已结束 turn 永久卡 busy）。
+        const clearStuckBusy: boolean = s.sessionRunning && (s.activeTurn === null || s.activeTurn === target)
+        const nextActiveAfterCommitted = s.activeTurn === target ? null : s.activeTurn
         const prevIts = t.phase.payload.iterations ?? []
         const mergedIts = mergeIterations(prevIts, ev.progressHistory ?? [])
         // ⛔ 引用判等（O(1)）+ 结构等价（O(N) 整数，不做全文字符串比较）：
         //   权威重放再送同一份 progress_history 时必须返回原引用（零渲染）。
-        if (mergedIts === prevIts || sameIterationShapes(prevIts, mergedIts)) return s
+        if (mergedIts === prevIts || sameIterationShapes(prevIts, mergedIts)) {
+          if (!clearStuckBusy && nextActiveAfterCommitted === s.activeTurn) return s
+          return { ...s, activeTurn: nextActiveAfterCommitted, sessionRunning: false, busy: false }
+        }
         const payload = { ...t.phase.payload, iterations: mergedIts } as typeof t.phase.payload
         const turnsPatched = new Map(s.turns)
         turnsPatched.set(target, { ...t, phase: { kind: 'committed', payload } })
-        return { ...s, turns: turnsPatched }
+        return clearStuckBusy
+          ? { ...s, turns: turnsPatched, activeTurn: nextActiveAfterCommitted, sessionRunning: false, busy: false }
+          : { ...s, turns: turnsPatched, activeTurn: nextActiveAfterCommitted }
       }
 
       // live / frozen → committed。cancelled 时保留 cancel 定格内容作为 fold content。
@@ -1768,8 +1776,14 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
           // 即使无产出也要结束该 turn（性质测试 seed=777 抓出：activeTurn
           // 残留指向 frozen turn，后续 iteration 事件因 kind!=='live' 被静默
           // 丢弃，而 I3 断言失败）。
+          const clearBusyFrozen: boolean = s.activeTurn === target || s.activeTurn === null
           if (t.phase.kind === 'frozen') {
-            return s.activeTurn === target ? { ...s, activeTurn: null } : s
+            if (s.activeTurn !== target && !(clearBusyFrozen && s.sessionRunning)) return s
+            return {
+              ...s,
+              activeTurn: s.activeTurn === target ? null : s.activeTurn,
+              sessionRunning: clearBusyFrozen ? false : s.sessionRunning,
+            }
           }
           const frozenTurns = new Map(s.turns)
           frozenTurns.set(target, { ...t, phase: { kind: 'frozen', data: live } })
@@ -1777,7 +1791,12 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
           // ⛔ 定格时刻复核「live 是否明显领先于已持有窗口」：落后窗口一旦定格，渲染层的
           //    在飞合成块消失（用户实录："turn 结束后又只剩旧窗口"）⇒ 此处必须触发权威
           //    重载，而不是把短窗口当最终形态。
-          return withLiveAhead({ ...s, turns: frozenTurns, activeTurn }, target, live)
+          return withLiveAhead({
+            ...s,
+            turns: frozenTurns,
+            activeTurn,
+            sessionRunning: clearBusyFrozen ? false : s.sessionRunning,
+          }, target, live)
         }
         payload = commitViaFold(nonEmptyIts, live.content, 0, live.compactions, live.regionsBefore)
       }
@@ -1789,11 +1808,12 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
       // session_running(false) 会让 composer 永久卡 busy（用户 2026-10-18 截图）。
       const endedActive: boolean = s.activeTurn === target
       const activeTurn = endedActive ? null : s.activeTurn
+      const clearBusyCommitted: boolean = endedActive || s.activeTurn === null
       // ⛔ 提交时刻复核同一判据（提交行的 iterations 就是这份窗口 —— 若它落后于计数器，
       //    界面会在 turn 结束后退回旧窗口，必须触发权威重载）。
       return withLiveAhead({
         ...s, turns, activeTurn,
-        sessionRunning: endedActive ? false : s.sessionRunning,
+        sessionRunning: clearBusyCommitted ? false : s.sessionRunning,
       }, target, live)
     }
 
@@ -1913,6 +1933,12 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
       // 逐 turn 比较「本地窗口」与「权威窗口」——合并后仍有洞、且洞在权威窗口之外（服务端
       // 历史按 turn 尾部有界，那段再也取不回来）⇒ 本地视图永久断裂 ⇒ 触发整会话重载。
       let gapSig = ''
+      let incomingMaxTurn = 0
+      for (const h of ev.turns) {
+        if ((h.id as number) > incomingMaxTurn) {
+          incomingMaxTurn = h.id as number
+        }
+      }
       for (const h of ev.turns) {
         const cur = s.turns.get(h.id)
         if (cur) {
@@ -1932,7 +1958,12 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
               : undefined
           gapSig = joinSig(gapSig, unreachableGapSig(h.id, curIts, incIts, incRb))
         }
-        if (cur && cur.phase.kind === 'live') {
+        const liveOvertaken: boolean = ev.active === null && cur !== undefined
+          && cur.phase.kind === 'live' && incomingMaxTurn > (cur.id as number)
+        const liveAlreadyStopped: boolean = ev.active === null && cur !== undefined
+          && cur.phase.kind === 'live' && !cur.phase.data.streaming && !s.sessionRunning
+          && (h.phase.kind === 'committed' || (h.phase.kind === 'frozen' && hasOutput(h.phase.data)))
+        if (cur && cur.phase.kind === 'live' && !liveOvertaken && !liveAlreadyStopped) {
           // live 胜（SSE 比 DB 快照新）—— 但 live 只含【增量】迭代（重启
           // resume 后 SSE 先到的 lazy 采纳只带 resume Run 的迭代 k+1..；DB
           // committed 携带全量 1..k）。不 union 会竞态性丢失 1..k（SSE 先到
@@ -2017,6 +2048,13 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
       //    frozen-with-output；空壳 frozen 舍弃）。
       for (const [id, t] of s.turns) {
         if (incomingIds.has(id)) continue
+        if (t.phase.kind === 'live' && ev.active === null && incomingMaxTurn > (id as number)) {
+          // 已有更新回合落库且服务端无 active ⇒ 这条本地 live 必然已被越过，折叠收尾以免永久卡 busy
+          if (hasOutput(t.phase.data) || t.user !== null) {
+            turns.set(id, { ...t, phase: foldPhase(t.phase.data) })
+          }
+          continue
+        }
         const keep =
           t.phase.kind === 'live' ||
           t.phase.kind === 'committed' ||
@@ -2328,7 +2366,7 @@ function reduceInner(s: ChatState, ev: DomainEvent): ChatState {
       //   web `reduce.ts:1729-1731` 的历史快照对 busy **零写入**；本仓需要"清幽灵 busy"这条
       //   能力，因此保留降级、只加硬条件：**只有"没有活动轮次"时才允许降级**。
       const authoritativeRunning: boolean =
-        ev.active !== null || hasLiveTurn || (s.sessionRunning && s.activeTurn !== null);
+        ev.active !== null || hasLiveTurn || (s.sessionRunning && activeTurn !== null);
 
       if (
         sameTurnMap(turns, s.turns) &&

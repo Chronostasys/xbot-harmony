@@ -195,6 +195,8 @@ export class SessionsSearchReq {
     deep: boolean = false,
     channel?: string,
     includeArchived?: boolean,
+    workDir?: string,
+    archivedOnly?: boolean,
   ) {
     this.query = query;
     this.limit = limit;
@@ -204,9 +206,50 @@ export class SessionsSearchReq {
     if (channel !== undefined && channel.length > 0) {
       this.channel = channel;
     }
+    if (workDir !== undefined && workDir.length > 0) {
+      this.work_dir = workDir;
+    }
     if (includeArchived === true) {
       this.include_archived = true;
     }
+    if (archivedOnly === true) {
+      this.archived_only = true;
+    }
+  }
+}
+
+/** `/api/chats/{id}/pin`：{channel?, pinned}。 */
+export class PinChatReq {
+  channel?: string;
+  pinned: boolean = false;
+
+  constructor(channel: string, pinned: boolean) {
+    if (channel.length > 0) {
+      this.channel = channel;
+    }
+    this.pinned = pinned;
+  }
+}
+
+/** `/api/chats/{id}/archive`：{channel?, archived}。 */
+export class ArchiveChatReq {
+  channel?: string;
+  archived: boolean = false;
+
+  constructor(channel: string, archived: boolean) {
+    if (channel.length > 0) {
+      this.channel = channel;
+    }
+    this.archived = archived;
+  }
+}
+
+/** `/api/sessions/archive-batch`：{idle_days}。 */
+export class ArchiveBatchReq {
+  idle_days: number = 30;
+
+  constructor(idleDays: number = 30) {
+    this.idle_days = idleDays;
   }
 }
 

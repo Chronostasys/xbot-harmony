@@ -31,6 +31,7 @@ import { AssistantOrb, ORB_MODE_THINKING, ORB_MODE_TOOL, ORB_MODE_SECONDARY } fr
 import { ToolPill, statusColorOf } from './ToolVisual';
 import { extractDiffStats } from '../core/diffparse';
 import { extractToolFilePath, formatApplyPatchPillLabel } from '../core/filelang';
+import { formatWriteArtifactPillParam } from '../core/turnartifact';
 import { SyntheticCard } from './SyntheticCard';
 import { GenuiPanelCard } from './GenuiPanelCard';
 import { genuiCardSubtitle, genuiCardTitle, genuiCode, genuiRenderable } from '../core/genui';
@@ -994,7 +995,9 @@ return renderKind(t.status, t.exit_code, true);
                   // 与 committed 块**共用同一套 pill 视觉**（状态标记 + 名称 + 状态 chip）。
                   // ⛔ 组件（@Prop 值变化通道）—— 带参 @Builder 会冻在第一帧（状态永不更新）。
                   ToolPill({
-                    label: formatApplyPatchPillLabel(t.name, this.labelText(t), t.args, t.summary, t.tool_hints),
+                    label: t.name === 'WriteArtifact' && formatWriteArtifactPillParam(t).length > 0
+                      ? `WriteArtifact ${formatWriteArtifactPillParam(t)}`
+                      : formatApplyPatchPillLabel(t.name, this.labelText(t), t.args, t.summary, t.tool_hints),
                     toolName: t.name,
                     filePath: this.toolFilePath(t),
                     // live pill 也逐 span 上色（与 committed 侧同款 ⇒ live/committed 视觉一致）

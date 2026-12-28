@@ -83,6 +83,8 @@ export struct SessSheet {
   @Prop confirmDelete: boolean = false;
   /** 当前会话是否已标星（页面 `isStarredChat(sessMenuId)`）—— 决定本项文案「标星/取消标星」。 */
   @Prop starred: boolean = false;
+  /** 当前会话是否已归档 —— 决定本项文案「归档/取消归档」。 */
+  @Prop archived: boolean = false;
   /** 菜单项点击（页面 `onSheetItem(code)` —— 派发留页面）。 */
   onItem: (code: string) => void = () => {
   };
@@ -119,6 +121,9 @@ export struct SessSheet {
     if (code === 'fork') {
       return $r('sys.symbol.split');
     }
+    if (code === 'archive') {
+      return $r('sys.symbol.archivebox');
+    }
     if (code === 'delete') {
       return $r('sys.symbol.trash');
     }
@@ -144,7 +149,11 @@ export struct SessSheet {
         .fontSize(ICON_MD)
         // ⚡ 2026-10-20 丝滑动画：danger 项切换时图标颜色缓动
         .animation(animBase())
-        .fontColor([this.dangerOf(code) ? colorOf(this.pal(), 'dangerText') : colorOf(this.pal(), 'iconMuted')])
+        .fontColor([
+          this.dangerOf(code)
+            ? colorOf(this.pal(), 'dangerText')
+            : (code === 'star' && this.starred ? this.pal().accent : colorOf(this.pal(), 'iconMuted')),
+        ])
       Text(label)
         .fontSize(fs('type.callout'))
         .fontWeight(fw('type.callout'))
@@ -193,16 +202,14 @@ export struct SessSheet {
           .strokeWidth(STROKE_HAIRLINE)
           .color(hairlineOf(this.pal()))
           .margin({ left: INSET_ROW_X, right: INSET_ROW_X })
-        this.CtxItem(this.canTop ? '置顶' : '置顶（已在顶部）', MOVE_TOP, !this.canTop)
-        this.CtxItem(this.canUp ? '上移' : '上移（已在顶部）', MOVE_UP, !this.canUp)
-        this.CtxItem(this.canDown ? '下移' : '下移（已在底部）', MOVE_DOWN, !this.canDown)
-        // 标星：**唯一**交互入口（行体只留一枚小标记 ⇒ 标题不再被 44 热区挤掉；对齐 web
-        // `SessionItem.tsx` 把 star 放进 context menu 的口径）。文案随状态（web `session.star/unstar`）。
-        this.CtxItem(this.starred ? '取消标星' : '标星', 'star', false)
+        // 置顶 / 取消置顶（对齐 Web `SessionItem.tsx` context menu：第一操作即 Pin/Star，同步
+        // `web:session:starred` + `/api/chats/{id}/pin`，移除与 Pin 语义冲突的旧 reorder 置顶/上移/下移）
+        this.CtxItem(this.starred ? '取消置顶' : '置顶', 'star', false)
         this.CtxItem('重命名', 'rename', false)
         // 分支：措辞对齐 web `session.fork = '分叉会话'`（⛔ 去英文开发者语 `fork`；
         // 「分叉出…」保留 web 词根、去掉 "分支（fork …）" 的英文双标）。
         this.CtxItem('分叉出新会话', 'fork', false)
+        this.CtxItem(this.archived ? '取消归档' : '归档会话', 'archive', false)
         this.CtxItem(this.confirmDelete ? '确认删除（再点一次）' : '删除', 'delete', false)
         Divider()
           .strokeWidth(STROKE_HAIRLINE)

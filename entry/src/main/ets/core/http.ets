@@ -257,6 +257,11 @@ export class XbotHttp {
     return this.sendJson(http.RequestMethod.GET, path, undefined, HTTP_READ_TIMEOUT_MS, notify);
   }
 
+  /** DELETE `/api/<path>`，返回信封里的 `data`（原始 JSON 字符串）。 */
+  async del(path: string, notify: boolean = true): Promise<string> {
+    return this.sendJson(http.RequestMethod.DELETE, path, undefined, HTTP_READ_TIMEOUT_MS, notify);
+  }
+
   /** 便捷：GET 并返回强类型对象。 */
   async getAs<T>(path: string, notify: boolean = true): Promise<T> {
     const raw: string = await this.get(path, notify);

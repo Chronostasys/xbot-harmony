@@ -183,7 +183,12 @@ export function historyToReplaced(
     typeof hp.turn_id === 'number' &&
     hp.turn_id > 0 &&
     hp.phase !== 'done' &&
-    hp.phase !== 'frozen'
+    hp.phase !== 'idle' &&
+    hp.phase !== 'frozen' &&
+    hp.phase !== 'error' &&
+    hp.phase !== 'failed' &&
+    hp.phase !== 'cancelled' &&
+    hp.phase !== 'canceled'
   ) {
     const live = historyProgressToLive(hp as never)
     active = { turnID: mkTurnID(hp.turn_id), snapshot: snapshotToLive(live) }

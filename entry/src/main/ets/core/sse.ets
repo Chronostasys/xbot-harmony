@@ -321,8 +321,12 @@ export class SseClient {
   private watchdogArmed: boolean = false;
   /** 看门狗下一次巡检的定时器句柄（`-1` = 无）。 */
   private watchdogTimer: number = -1;
+  /** 看门狗下一次巡检本应触发的时刻（`0` = 无）；用于识破系统 Freeze 丢定时器。 */
+  private watchdogDueAt: number = 0;
   /** 最近一次**终态**失败的可解释原因（页面可读；空串 = 无终态失败）。 */
   lastFailureReason: string = '';
+  /** 动态 Cookie 提供者（避免服务端轮换 session cookie 后重连仍带旧值）。 */
+  cookieProvider: (() => string) | null = null;
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
@@ -372,16 +376,43 @@ export class SseClient {
    * 这里由客户端自己巡检（不依赖页面 `onPageShow` 调 `forceReconnect`）。
    */
   private armWatchdog(): void {
-    if (this.watchdogArmed) {
+    if (this.watchdogArmed && this.watchdogTimer >= 0) {
       return;
     }
     this.watchdogArmed = true;
     this.scheduleWatchdogTick();
   }
 
+  /** 强制换掉可能被系统 Freeze 挂起/丢弃的看门狗定时器（与页面 `restartPulse` 同源）。 */
+  private rearmWatchdog(): void {
+    if (this.stopped || this.state === 'idle' || this.state === SSE_STATE_FAILED) {
+      return;
+    }
+    if (this.watchdogTimer >= 0) {
+      clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = -1;
+    }
+    this.watchdogDueAt = 0;
+    this.watchdogArmed = true;
+    this.scheduleWatchdogTick();
+  }
+
+  /** 若看门狗定时器丢失或已逾期超过宽限期，立刻重新布防（防止后台冻结后看门狗永久死亡）。 */
+  private ensureWatchdogAlive(nowMs: number): void {
+    if (this.stopped || this.state === 'idle' || this.state === SSE_STATE_FAILED) {
+      return;
+    }
+    const overdue: boolean = this.watchdogDueAt > 0
+      && nowMs >= this.watchdogDueAt + SSE_RECONNECT_TIMER_GRACE_MS;
+    if (!this.watchdogArmed || this.watchdogTimer < 0 || overdue) {
+      this.rearmWatchdog();
+    }
+  }
+
   /** 停表（`close()` 时调用；避免切会话/退出后仍有定时器在跑）。 */
   private stopWatchdog(): void {
     this.watchdogArmed = false;
+    this.watchdogDueAt = 0;
     if (this.watchdogTimer >= 0) {
       clearTimeout(this.watchdogTimer);
       this.watchdogTimer = -1;
@@ -392,8 +423,14 @@ export class SseClient {
     if (!this.watchdogArmed) {
       return;
     }
+    if (this.watchdogTimer >= 0) {
+      clearTimeout(this.watchdogTimer);
+      this.watchdogTimer = -1;
+    }
+    this.watchdogDueAt = Date.now() + SSE_WATCHDOG_TICK_MS;
     this.watchdogTimer = setTimeout(() => {
       this.watchdogTimer = -1;
+      this.watchdogDueAt = 0;
       this.watchdogTick(Date.now());
       if (this.watchdogArmed) {
         this.scheduleWatchdogTick(); // 自续期：一次巡检后安排下一次
@@ -430,6 +467,7 @@ export class SseClient {
         this.stopWatchdog();
         return WATCHDOG_IDLE;
       }
+      this.ensureWatchdogAlive(nowMs);
       const action: string = watchdogDecision(
         this.state,
         this.req !== null,
@@ -455,6 +493,71 @@ export class SseClient {
       const err: Error = e as Error;
       console.warn(`xbot sse: watchdog 失败（已忽略）: ${err.message}`);
       return WATCHDOG_IDLE;
+    }
+  }
+
+  /**
+   * 回前台即时恢复（专治系统 Freeze 丢掉退避定时器与看门狗定时器导致“永远卡在重连态”）：
+   *   1. 无条件重建看门狗定时器（防止冻结前注册的 `setTimeout` 句柄失效）；
+   *   2. 若当前正停在 `reconnecting`（退避等待中或定时器已被系统丢弃），清零退避并立刻重连；
+   *   3. 若停在 `connecting` 且已持续 ≥3s（大概率是冻结前挂死的旧 socket），拆掉旧连接立刻重开。
+   */
+  resumeFromForeground(nowMs: number = Date.now()): boolean {
+    try {
+      if (this.stopped || this.state === 'idle' || this.state === SSE_STATE_FAILED) {
+        return false;
+      }
+      this.rearmWatchdog();
+      if (this.state === 'reconnecting') {
+        if (this.reconnectTimer >= 0) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = -1;
+        }
+        this.reconnectDueAt = 0;
+        this.retry = 0;
+        this.releaseReq();
+        this.openStream();
+        return true;
+      }
+      if (this.state === 'connecting' && this.attemptAt > 0 && nowMs - this.attemptAt >= 3000) {
+        this.retry = 0;
+        this.releaseReq();
+        this.openStream();
+        return true;
+      }
+      return false;
+    } catch (e) {
+      const err: Error = e as Error;
+      console.warn(`xbot sse: resumeFromForeground 失败（已忽略）: ${err.message}`);
+      return false;
+    }
+  }
+
+  /**
+   * 显式立即重连（用户点击横幅「重试」出口）：
+   * 支持 `reconnecting` / `connecting` / `failed` / `open` 全部状态，清零退避并立刻拉起新流。
+   */
+  retryNow(): boolean {
+    try {
+      if (this.chatId.length === 0 || this.listener === null) {
+        return false;
+      }
+      this.stopped = false;
+      this.retry = 0;
+      this.lastFailureReason = '';
+      if (this.reconnectTimer >= 0) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = -1;
+      }
+      this.reconnectDueAt = 0;
+      this.releaseReq();
+      this.rearmWatchdog();
+      this.openStream();
+      return true;
+    } catch (e) {
+      const err: Error = e as Error;
+      console.warn(`xbot sse: retryNow 失败（已忽略）: ${err.message}`);
+      return false;
     }
   }
 
@@ -581,6 +684,9 @@ export class SseClient {
     if (this.stopped) {
       return;
     }
+    // 防止残留旧请求句柄未释放造成双连接/幽灵回调
+    this.releaseReq();
+    this.ensureWatchdogAlive(Date.now());
     const req: http.HttpRequest = http.createHttp();
     this.req = req;
     this.buffer = '';
@@ -599,6 +705,10 @@ export class SseClient {
     }
 
     req.on('dataReceive', (chunk: ArrayBuffer) => {
+      // ⛔ 身份守卫：旧请求的迟到帧绝不能污染新连接
+      if (this.stopped || this.req !== req) {
+        return;
+      }
       // 最后一帧（含心跳）到达时刻 —— 强制探活的静默判据（只记录时刻，不改解析语义）
       const now: number = Date.now();
       this.lastFrameAt = now;
@@ -614,16 +724,22 @@ export class SseClient {
       this.drain();
     });
     req.on('dataEnd', () => {
+      // ⛔ 身份守卫：已被替换/销毁的旧连接不得误杀新连接
+      if (this.stopped || this.req !== req) {
+        return;
+      }
       // 服务端关闭（重启/网络切换）→ 退避重连
       console.debug('xbot sse: dataEnd（服务端关闭）');
       this.scheduleReconnect();
     });
 
+    const freshCookie: string = this.cookieProvider !== null ? this.cookieProvider() : this.cookie;
+    const cookieToSend: string = freshCookie.length > 0 ? freshCookie : this.cookie;
     const headers: Record<string, string> = {
       'Accept': 'text/event-stream',
       // 刻意不声明 zstd/gzip：避免客户端解压负担（服务端按 Accept-Encoding 协商）
       'Accept-Encoding': 'identity',
-      'Cookie': this.cookie,
+      'Cookie': cookieToSend,
     };
     req.requestInStream(url, {
       method: http.RequestMethod.GET,
@@ -641,6 +757,11 @@ export class SseClient {
       // SDK 的 2300016，且无收益）。
       usingProtocol: http.HttpProtocol.HTTP1_1,
     }, (err: BusinessError, code: number) => {
+      // ⛔ 身份守卫（根治自杀重连死循环）：旧 req1 销毁后异步抛出的 CURLcode 28 / abort 回调
+      //    绝不能触发 scheduleReconnect() 把已经建好的 req2 掐死！
+      if (this.stopped || this.req !== req) {
+        return;
+      }
       // 录制状态：留下本次尝试的**错误码 / 响应码**（原生增强，排障核心 —— 对应 hilog 里
       // 的 `errCode:2300023, RespCode:200`；面板一眼可见，不必再抓日志）
       const errCode: number = err !== undefined && err !== null ? err.code : 0;
@@ -657,6 +778,7 @@ export class SseClient {
       if (code === 401) {
         this.stopped = true;
         this.stopWatchdog();
+        this.releaseReq();
         this.lastFailureReason = reasonForStreamStatus(code);
         this.setState(SSE_STATE_FAILED);
         this.onUnauthorized();
@@ -673,10 +795,8 @@ export class SseClient {
         console.warn(`xbot sse: 服务端拒绝流式连接（终态，停止重连）：${this.lastFailureReason}`);
         return;
       }
-      // ③ 瞬态（网络抖动 / 5xx / 超时 / CURLE_WRITE_ERROR 等）⇒ 既有退避重连
-      if (err !== undefined && err !== null && err.code !== 0) {
-        this.scheduleReconnect();
-      }
+      // ③ 瞬态（网络抖动 / 5xx(err=null!) / 429 / 408 / 超时 / 无 dataEnd 正常 EOF）⇒ 一律退避重连
+      this.scheduleReconnect();
     });
   }
 
@@ -697,19 +817,14 @@ export class SseClient {
     if (this.stopped) {
       return;
     }
+    this.ensureWatchdogAlive(Date.now());
     // 录制状态：进入重连（面板显示"重连 N 次" —— 弱网/半开连接的直接证据）
     sseRecorder.status.reconnectCount += 1;
     if (sseRecorder.isEnabled()) {
       sseRecorder.push(SSEE_EV_RECONNECT, `retry=${Math.min(this.retry + 1, 6)}`, Date.now());
     }
     this.setState('reconnecting');
-    if (this.req !== null) {
-      const r: http.HttpRequest = this.req;
-      this.req = null;
-      r.off('dataReceive');
-      r.off('dataEnd');
-      r.destroy();
-    }
+    this.releaseReq();
     this.retry = Math.min(this.retry + 1, 6);
     const delay: number = Math.min(1000 * Math.pow(2, this.retry - 1), 15000);
     if (this.reconnectTimer >= 0) {
