@@ -645,12 +645,12 @@ export struct SettingsLlm {
       if (uris === undefined || uris.length === 0) {
         return;   // 用户取消：不算失败
       }
-      const f: fileIo.File = fileIo.openSync(uris[0],
+      const f: fileIo.File = await fileIo.open(uris[0],
         fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
       try {
-        fileIo.writeSync(f.fd, json);
+        await fileIo.write(f.fd, json);
       } finally {
-        fileIo.closeSync(f);
+        await fileIo.close(f);
       }
       this.error = '';
       this.notice = `已导出 ${count} 个订阅`;

@@ -584,6 +584,7 @@ export struct SettingsPlugins {
     if (this.uploadBusy.length > 0) {
       return;
     }
+    this.uploadBusy = key;
     this.uploadErr = '';
     try {
       const picker: photoAccessHelper.PhotoViewPicker = new photoAccessHelper.PhotoViewPicker();
@@ -597,16 +598,15 @@ export struct SettingsPlugins {
       }
       const uri: string = uris[0];
       const name: string = pluginFilenameFromUri(uri, `image-${Date.now()}.png`);
-      const f: fileIo.File = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+      const f: fileIo.File = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
       let bytes: ArrayBuffer;
       try {
-        const st: fileIo.Stat = fileIo.statSync(f.fd);
+        const st: fileIo.Stat = await fileIo.stat(f.fd);
         bytes = new ArrayBuffer(st.size);
-        fileIo.readSync(f.fd, bytes);
+        await fileIo.read(f.fd, bytes);
       } finally {
-        fileIo.closeSync(f);
+        await fileIo.close(f);
       }
-      this.uploadBusy = key;
       const metaJson: string = await this.http.uploadBytes(
         pluginUploadPath(pid), name, bytes, pluginUploadMime(name));
       const url: string = pluginUploadUrlFromMeta(metaJson);
