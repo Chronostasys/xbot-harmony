@@ -405,9 +405,9 @@ export struct WebSurface {
     const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
     const dir: string = `${ctx.cacheDir}/webpick`;
     try {
-      fileIo.mkdirSync(dir, true);
+      await fileIo.mkdir(dir, true);
     } catch (e) {
-      // 目录已存在（mkdirSync 无 ignore-existing 语义）—— 非错误，继续。
+      // 目录已存在时继续。
       hilog.info(0x0000, PROBE_TAG, 'webpick dir exists');
     }
     const stamp: number = Date.now();
@@ -415,9 +415,12 @@ export struct WebSurface {
       const name: string = sanitizeFileName(baseName(uris[i]));
       const dest: string = `${dir}/${stamp}_${i}_${name}`;
       try {
-        const src: fileIo.File = fileIo.openSync(uris[i], fileIo.OpenMode.READ_ONLY);
-        fileIo.copyFileSync(src.fd, dest);
-        fileIo.closeSync(src);
+        const src: fileIo.File = await fileIo.open(uris[i], fileIo.OpenMode.READ_ONLY);
+        try {
+          await fileIo.copyFile(src.fd, dest);
+        } finally {
+          await fileIo.close(src);
+        }
         out.push(`file://${dest}`);
       } catch (e) {
         const be: BusinessError = e as BusinessError;
